@@ -1,6 +1,6 @@
-# plothole
+# Plothole
 
-Semantic state invariant checker for Go + `sqlc` modules (currently targeting SQLite via `modernc.org/sqlite`).
+Plothole is a semantic state invariant checker for Go + `sqlc` modules (currently targeting SQLite via `modernc.org/sqlite`). Postgres (and maybe MongoDB) are already targeted for the future.
 
 `plothole` treats the database as global program state and each exported entrypoint as a state transition. You write SQL violation queries (invariants that must return 0 rows), and `plothole` compiles and runs your real Go code via `go test -overlay` against isolated SQLite instances to find:
 
@@ -9,12 +9,52 @@ Semantic state invariant checker for Go + `sqlc` modules (currently targeting SQ
 - **Transition invariant violations**, comparing the post-state against `pre.<table>` captured before the request
 - **Concurrency races** (`RACE`), by pausing request `A` at yield points outside transactions, running request `B` to completion, resuming `A`, and filtering out violations reproducible sequentially (`A;B` or `B;A`)
 
+## Example
+
+Suppose you have an `orders` service where **an order can only reach `'shipped'` after a `'confirmed'` payment**. Write that rule as a SQL query that returns offending rows (0 rows means the rule holds):
+
+```sql
+-- invariants.sql
+-- name: shipped_requires_confirmed_payment
+-- An order can only reach 'shipped' with a confirmed payment.
+SELECT o.id FROM orders o
+WHERE o.status = 'shipped'
+  AND NOT EXISTS (
+    SELECT 1 FROM payment p
+    WHERE p.order_id = o.id AND p.status = 'confirmed'
+  );
+```
+
+Run `plothole` directly against the Go + `sqlc` module:
+
+```sh
+plothole check -C testdata/orders -inv testdata/orders/invariants.sql
+```
+
+Output (excerpt):
+
+```text
+VIOLATED (reachable)  shipped_requires_confirmed_payment — An order can only reach 'shipped' with a confirmed payment.
+  by orders.Service.Ship — 12 of 106 runs broke it (10 from reachable states)
+    reach: initial state i0 → orders.Service.Create() → orders.Service.Pay(1) → orders.Service.Refund(1)
+    pre:   orders(status=paid×1) orders(status=pending×1) payment(status=refunded order_id=1×1)
+    call:  orders.Service.Ship(1)
+    ran:   BEGIN → GetOrder → SetOrderStatus → COMMIT → ⟂   (⟂ = first commit where it fails)
+    post:  orders(status=pending×1) orders(*status=shipped×1) payment(status=refunded order_id=1×1)   (* = changed)
+    rows:  1
+    writes before ⟂: SetOrderStatus @ orders/orders.go:88
+```
+
+Each handler looks reasonable on its own (`Pay` confirms the payment and marks the order `paid`, `Ship` checks `status == "paid"`), but `Refund` marks the payment `refunded` without updating `orders.status`. Without writing a single test case, `plothole` executes the real Go code and finds the multi-step sequence `Pay(1) → Refund(1) → Ship(1)` that violates the invariant.
+
+This exact runnable example lives in `testdata/orders/` and is verified by `TestOrdersExample` (see also `testdata/toy/` for single-step, sequence, transition, and concurrency-race examples).
+
 ## Install
 
 Requires Go 1.27+ (matching `go.mod`).
 
 ```sh
-go build -o plothole .
+go install github.com/sh-lucas/plothole@v0.1.0
 ```
 
 ## Usage
@@ -71,22 +111,10 @@ The tables and `CHECK (...)` domain columns referenced by your invariants define
 | `-keep` / `-work DIR` | `false` / `""` | Keep generated harness/plan directory |
 | `-v` | `false` | Verbose progress on stderr |
 
-## Architecture
-
-| File | Responsibility |
-|---|---|
-| `project.go`, `sqlparse.go`, `schema.go` | Reads `go.mod` and `sqlc.yaml`, parses DML/queries/invariant refs, and introspects SQLite schema (`CHECK`, FKs). |
-| `analysis.go` | `go/packages` + SSA analysis mapping generated `sqlc` methods to queries and discovering state-writing entrypoints. |
-| `invariants.go` | Parses `-- name:` violation query blocks and docs. |
-| `seeds.go` | Generates pre-states in the invariant cone (DFS with `SAVEPOINT`, `CodePrefs`, pairwise coverage). |
-| `inputs.go` | Generates typed/format-aware arguments (IDs, named constants, `CHECK` domains, dates, common formats). |
-| `codegen.go`, `registry.go.txt` | Generates overlay wrappers, receiver/collaborator wiring (`*sql.DB`, constructors, stubs), and context injection. |
-| `harness_runtime.go.txt` | SQL driver wrapper, statement logging, incremental reset, coverage-guided reachability BFS, and interleaving runner. |
-| `check.go`, `report.go` | Builds/runs the `go test -overlay` harness and renders the JSONL results into a human-readable report. |
-| `testdata/toy` | Self-contained Go + `sqlc` module with four planted bugs (one-step, sequence, race, transition). |
-
 ## Tests
 
 ```sh
 go test -v ./...
 ```
+
+Common development commands (`build`, `test`, `test-short`, `vet`, `check`) are also available in the root `justfile` (`just --list`).
