@@ -228,7 +228,8 @@ func newInputGen(s *Schema, e *Entry, consts []*types.Const) *inputGen {
 		}
 	}
 	ig.colDomain = map[string][]string{}
-	for _, t := range s.Tables {
+	for _, name := range s.Order {
+		t := s.Tables[name]
 		for _, c := range t.Columns {
 			if len(c.Domain) > 0 && strings.Contains(c.Type, "TEXT") && ig.colDomain[c.Name] == nil {
 				ig.colDomain[c.Name] = c.Domain

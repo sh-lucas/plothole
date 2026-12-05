@@ -42,7 +42,11 @@ func ParseInvariants(path string) ([]*Invariant, error) {
 		t := strings.TrimSpace(line)
 		if strings.HasPrefix(t, "-- name:") {
 			flush()
-			cur = &Invariant{Name: strings.Fields(strings.TrimPrefix(t, "-- name:"))[0]}
+			fields := strings.Fields(strings.TrimPrefix(t, "-- name:"))
+			if len(fields) == 0 {
+				return nil, fmt.Errorf("%s: empty -- name: header", path)
+			}
+			cur = &Invariant{Name: fields[0]}
 			body = nil
 			continue
 		}

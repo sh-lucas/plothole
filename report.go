@@ -329,7 +329,11 @@ func report(w io.Writer, a *Analysis, invs []*Invariant, sp *SeedSpace, seeds []
 						fmt.Fprintf(w, "    reach: initial state %s → %s\n", seed, strings.Join(steps, " → "))
 					}
 				} else {
-					fmt.Fprintf(w, "    reach: none found (legal pre-state %s)\n", r.nodes[ex.From].Seed)
+					seedName := "?"
+					if n := r.nodes[ex.From]; n != nil {
+						seedName = n.Seed
+					}
+					fmt.Fprintf(w, "    reach: none found (legal pre-state %s)\n", seedName)
 				}
 				preS, postS := stateView(ex.Before, ex.After, focus)
 				fmt.Fprintf(w, "    pre:   %s\n", preS)

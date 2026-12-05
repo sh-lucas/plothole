@@ -537,7 +537,11 @@ func (a *Analysis) ctxKeys() []ctxKey {
 				if kp != a.P.ModulePath && !strings.HasPrefix(kp, a.P.ModulePath+"/") {
 					continue
 				}
-				for _, ref := range *call.Referrers() {
+				refs := call.Referrers()
+				if refs == nil {
+					continue
+				}
+				for _, ref := range *refs {
 					ta, ok := ref.(*ssa.TypeAssert)
 					if !ok {
 						continue

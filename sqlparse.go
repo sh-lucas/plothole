@@ -1,6 +1,7 @@
 package main
 
 import (
+	"sort"
 	"strings"
 )
 
@@ -145,11 +146,11 @@ func (d *DML) Columns() []string {
 }
 
 func classify(ts []tok) ValExpr {
-	// strip CAST(x AS T) and parens around a single token
-	for len(ts) >= 3 && ts[0].v == "(" && ts[len(ts)-1].v == ")" {
+	// strip CAST(x AS T) and matching outer parens
+	for len(ts) >= 3 && ts[0].k == "o" && ts[0].v == "(" && matchParen(ts, 0) == len(ts)-1 {
 		ts = ts[1 : len(ts)-1]
 	}
-	if len(ts) >= 4 && ts[0].is("cast") && ts[1].v == "(" {
+	if len(ts) >= 4 && ts[0].is("cast") && ts[1].k == "o" && ts[1].v == "(" {
 		for j := 2; j < len(ts); j++ {
 			if ts[j].is("as") {
 				return classify(ts[2:j])
@@ -191,13 +192,16 @@ func splitTop(ts []tok) [][]tok {
 	var out [][]tok
 	depth, start := 0, 0
 	for i, t := range ts {
+		if t.k != "o" {
+			continue
+		}
 		switch t.v {
 		case "(":
 			depth++
 		case ")":
 			depth--
 		case ",":
-			if depth == 0 && t.k == "o" {
+			if depth == 0 {
 				out = append(out, ts[start:i])
 				start = i + 1
 			}
@@ -213,13 +217,15 @@ func splitTop(ts []tok) [][]tok {
 func untilTop(ts []tok, from int, kws ...string) int {
 	depth := 0
 	for i := from; i < len(ts); i++ {
-		switch ts[i].v {
-		case "(":
-			depth++
-			continue
-		case ")":
-			depth--
-			continue
+		if ts[i].k == "o" {
+			switch ts[i].v {
+			case "(":
+				depth++
+				continue
+			case ")":
+				depth--
+				continue
+			}
 		}
 		if depth == 0 {
 			for _, k := range kws {
@@ -235,9 +241,9 @@ func untilTop(ts []tok, from int, kws ...string) int {
 func matchParen(ts []tok, i int) int {
 	depth := 0
 	for j := i; j < len(ts); j++ {
-		if ts[j].v == "(" {
+		if ts[j].k == "o" && ts[j].v == "(" {
 			depth++
-		} else if ts[j].v == ")" {
+		} else if ts[j].k == "o" && ts[j].v == ")" {
 			depth--
 			if depth == 0 {
 				return j
@@ -536,6 +542,7 @@ func Refs(sql string) *SQLRefs {
 		for c := range m {
 			r.Columns[t] = append(r.Columns[t], c)
 		}
+		sort.Strings(r.Columns[t])
 	}
 	return r
 }

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"golang.org/x/mod/modfile"
 	"gopkg.in/yaml.v3"
 )
 
@@ -55,10 +56,9 @@ func LoadProject(dir string) (*Project, error) {
 	if err != nil {
 		return nil, fmt.Errorf("go.mod: %w", err)
 	}
-	for _, l := range strings.Split(string(mod), "\n") {
-		if strings.HasPrefix(l, "module ") {
-			p.ModulePath = strings.TrimSpace(strings.TrimPrefix(l, "module "))
-		}
+	p.ModulePath = modfile.ModulePath(mod)
+	if p.ModulePath == "" {
+		return nil, fmt.Errorf("go.mod: missing module directive")
 	}
 	if err := p.loadSQLC(); err != nil {
 		return nil, err
@@ -114,7 +114,12 @@ func (p *Project) loadSQLC() error {
 		if s.OutDir == "" {
 			continue
 		}
-		s.PkgPath = p.ModulePath + "/" + filepath.ToSlash(filepath.Clean(s.OutDir))
+		cleanOut := filepath.ToSlash(filepath.Clean(s.OutDir))
+		if cleanOut == "." {
+			s.PkgPath = p.ModulePath
+		} else {
+			s.PkgPath = p.ModulePath + "/" + cleanOut
+		}
 		p.Sets = append(p.Sets, s)
 		for _, q := range s.Queries {
 			files, err := expandSQLPaths(filepath.Join(p.Dir, q))

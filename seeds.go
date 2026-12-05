@@ -106,7 +106,7 @@ func CodePrefs(p *Project) map[string]map[string]int {
 			if i+4 < len(ts) && ts[i].k == "i" && ts[i+1].v == "." {
 				j = i + 2
 			}
-			if ts[j].k != "i" || ts[j+1].v != "=" || j+2 >= len(ts) {
+			if ts[j].k != "i" || ts[j+1].k != "o" || ts[j+1].v != "=" || j+2 >= len(ts) {
 				continue
 			}
 			v := ts[j+2]
@@ -380,6 +380,7 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 			catalog = append(catalog, rb.insert(g.S.Tables[rb.order[i]], k, k, nil))
 		}
 	}
+	prevCatalog := len(rb.order)
 	// aggregate completion: one row in each other table hanging from the root by a NOT NULL FK
 	var completion []string
 	for _, name := range g.S.Order {
@@ -395,7 +396,7 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 			}
 		}
 	}
-	for i := len(catalog) / 2; i < len(rb.order); i++ {
+	for i := prevCatalog; i < len(rb.order); i++ {
 		for k := 1; k <= 2; k++ {
 			catalog = append(catalog, rb.insert(g.S.Tables[rb.order[i]], k, k, nil))
 		}
