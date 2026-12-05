@@ -774,6 +774,7 @@ func (env *plotholeEnv) open(w int) (*sql.DB, string, *plotholeRec, error) {
 
 type plotholeWorker struct {
 	db  *sql.DB
+	dsn string
 	rec *plotholeRec
 	w   int
 }
@@ -785,11 +786,12 @@ func (env *plotholeEnv) prepare(wk *plotholeWorker) error {
 		return nil
 	}
 	wk.db.Close()
-	db, _, rec, err := env.open(wk.w)
+	plotholeRecs.Delete(wk.dsn)
+	db, dsn, rec, err := env.open(wk.w)
 	if err != nil {
 		return err
 	}
-	wk.db, wk.rec = db, rec
+	wk.db, wk.dsn, wk.rec = db, dsn, rec
 	return nil
 }
 
@@ -802,13 +804,23 @@ func (env *plotholeEnv) worker(w int) (*plotholeWorker, error) {
 	if wk := env.workers[w]; wk != nil {
 		return wk, nil
 	}
-	db, _, rec, err := env.open(w)
+	db, dsn, rec, err := env.open(w)
 	if err != nil {
 		return nil, err
 	}
-	wk := &plotholeWorker{db: db, rec: rec, w: w}
+	wk := &plotholeWorker{db: db, dsn: dsn, rec: rec, w: w}
 	env.workers[w] = wk
 	return wk, nil
+}
+
+func (env *plotholeEnv) close() {
+	env.mu.Lock()
+	defer env.mu.Unlock()
+	for _, wk := range env.workers {
+		wk.db.Close()
+		plotholeRecs.Delete(wk.dsn)
+	}
+	env.workers = nil
 }
 
 // reset empties every table written since the last reset and clears the recorder.
@@ -1126,6 +1138,7 @@ func TestPlothole(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := &plotholeEnv{plan: &plan, dir: dir, tmpl: tmpl}
+	defer env.close()
 	if len(plan.PreTables) > 0 {
 		tdb, err := sql.Open("sqlite", "file:"+tmplPath)
 		if err != nil {

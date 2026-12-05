@@ -159,7 +159,9 @@ func (a *Analysis) generate(work string, entries []*Entry) (*harness, error) {
 		src := g.file(bodies[p].String())
 		name := strings.ReplaceAll(strings.TrimPrefix(p.Path(), a.P.ModulePath+"/"), "/", "_") + ".go"
 		local := filepath.Join(work, "pkgs", name)
-		os.MkdirAll(filepath.Dir(local), 0o755)
+		if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
+			return nil, err
+		}
 		if err := os.WriteFile(local, []byte(src), 0o644); err != nil {
 			return nil, err
 		}
@@ -189,7 +191,10 @@ func (a *Analysis) generate(work string, entries []*Entry) (*harness, error) {
 		return nil, err
 	}
 	h.overlay[filepath.Join(regDir, "run", "run_test.go")] = runLocal
-	ov, _ := json.MarshalIndent(map[string]any{"Replace": h.overlay}, "", "  ")
+	ov, err := json.MarshalIndent(map[string]any{"Replace": h.overlay}, "", "  ")
+	if err != nil {
+		return nil, err
+	}
 	if err := os.WriteFile(filepath.Join(work, "overlay.json"), ov, 0o644); err != nil {
 		return nil, err
 	}
@@ -223,6 +228,9 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 			}
 		}
 		invs = f
+		if len(invs) == 0 {
+			return fmt.Errorf("no invariants matched -only=%q", o.Only)
+		}
 	}
 	files, err := a.P.SchemaSQLText()
 	if err != nil {
@@ -232,6 +240,7 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 	if err != nil {
 		return err
 	}
+	defer sdb.Close()
 	now := time.Now().UTC().Truncate(time.Second)
 	sg := &SeedGen{S: schema, Invs: invs, Now: now.Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: o.MaxSeeds, MaxCand: 2000000, Pref: CodePrefs(a.P), Inserts: a.P.inserts()}
 	seeds, space, err := sg.Generate(sdb)
@@ -289,14 +298,17 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 		}
 	}
 	work := o.Out
+	keepWork := o.Keep || work != ""
 	if work == "" {
 		work, err = os.MkdirTemp("", "plothole-")
 		if err != nil {
 			return err
 		}
-		if !o.Keep {
-			defer os.RemoveAll(work)
-		}
+		defer func() {
+			if !keepWork {
+				os.RemoveAll(work)
+			}
+		}()
 	}
 	h, err := a.generate(work, relevant)
 	if err != nil {
@@ -351,7 +363,10 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 		// process is killed only if it overruns that by a lot
 		pl.DeadlineMS = time.Now().Add(o.Timeout).UnixMilli()
 	}
-	pb, _ := json.Marshal(pl)
+	pb, err := json.Marshal(pl)
+	if err != nil {
+		return err
+	}
 	if err := os.WriteFile(filepath.Join(work, "plan.json"), pb, 0o644); err != nil {
 		return err
 	}
@@ -362,6 +377,7 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 	build := exec.Command("go", "test", "-c", "-vet=off", "-overlay", filepath.Join(work, "overlay.json"), "-o", bin, "./zzplothole/run")
 	build.Dir = a.P.Dir
 	if out, err := build.CombinedOutput(); err != nil {
+		keepWork = true
 		return fmt.Errorf("harness build failed (kept in %s):\n%s", work, out)
 	}
 	tb := time.Now()
@@ -382,6 +398,7 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 	err = run.Run()
 	runOut := runBuf.Bytes()
 	if err != nil {
+		keepWork = true
 		os.WriteFile(filepath.Join(work, "run.log"), runOut, 0o644)
 		return fmt.Errorf("harness run failed (%v); log in %s/run.log:\n%s", err, work, tail(string(runOut), 30))
 	}
@@ -430,6 +447,7 @@ func cmdSeeds(a *Analysis, invFile string) error {
 	if err != nil {
 		return err
 	}
+	defer db.Close()
 	g := &SeedGen{S: s, Invs: invs, Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 2000000, Inserts: a.P.inserts()}
 	t0 := time.Now()
 	seeds, sp, err := g.Generate(db)
