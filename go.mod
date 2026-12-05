@@ -1,4 +1,4 @@
-module archsem
+module github.com/sh-lucas/plothole
 
 go 1.27
 

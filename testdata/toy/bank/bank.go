@@ -1,4 +1,4 @@
-// Package bank is the archsem self-test target: three planted state bugs.
+// Package bank is the plothole self-test target: four planted state bugs.
 package bank
 
 import (

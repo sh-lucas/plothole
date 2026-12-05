@@ -9,12 +9,12 @@ import (
 	"time"
 )
 
-const usage = `archsem — semantic state analysis for Go + sqlc modules (SQLite via modernc for now)
+const usage = `plothole — semantic state analysis for Go + sqlc modules (SQLite via modernc for now)
 
 usage:
-  archsem entries   -C DIR                     entrypoints that write state, with their writes
-  archsem writers   -C DIR TABLE[.COLUMN]      who writes a table/column, with value and call site
-  archsem check     -C DIR -inv FILE [flags]   check invariants by running the real code
+  plothole entries   -C DIR                     entrypoints that write state, with their writes
+  plothole writers   -C DIR TABLE[.COLUMN]      who writes a table/column, with value and call site
+  plothole check     -C DIR -inv FILE [flags]   check invariants by running the real code
 
 invariants file: blocks of
   -- name: some_rule
@@ -65,7 +65,7 @@ func main() {
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage); fs.PrintDefaults() }
 	fs.Parse(os.Args[2:])
 	t0 := time.Now()
-	if cmd == "seeds" && os.Getenv("ARCHSEM_FAST") != "" {
+	if cmd == "seeds" && os.Getenv("PLOTHOLE_FAST") != "" {
 		p, err := LoadProject(*dir)
 		if err != nil {
 			fail(err)
@@ -124,7 +124,7 @@ func main() {
 }
 
 func fail(err error) {
-	fmt.Fprintln(os.Stderr, "archsem:", err)
+	fmt.Fprintln(os.Stderr, "plothole:", err)
 	os.Exit(1)
 }
 

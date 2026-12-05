@@ -1,32 +1,32 @@
 
-// ---- archsem runtime (injected by go test -overlay; never committed) ----
+// ---- plothole runtime (injected by go test -overlay; never committed) ----
 
-type archsemInv struct {
+type plotholeInv struct {
 	Name string `json:"name"`
 	SQL  string `json:"sql"`
 }
 
-type archsemAction struct {
+type plotholeAction struct {
 	Entry string            `json:"entry"`
 	Args  []json.RawMessage `json:"args"`
 }
 
-type archsemSeed struct {
+type plotholeSeed struct {
 	Name    string   `json:"name"`
 	Stmts   []string `json:"stmts"`
 	Initial bool     `json:"initial"`
 }
 
-type archsemPlan struct {
+type plotholePlan struct {
 	Schema      []string            `json:"schema"`
-	Invariants  []archsemInv        `json:"invariants"`
+	Invariants  []plotholeInv        `json:"invariants"`
 	StateTables map[string][]string `json:"state_tables"`
 	FocusTables map[string][]string `json:"focus_tables"`
 	PreTables   []string            `json:"pre_tables"`
 	RootTables  map[string][]string `json:"root_tables"`
 	LogTables   []string            `json:"log_tables"`
-	Seeds       []archsemSeed       `json:"seeds"`
-	Actions     []archsemAction     `json:"actions"`
+	Seeds       []plotholeSeed       `json:"seeds"`
+	Actions     []plotholeAction     `json:"actions"`
 	Depth       int                 `json:"depth"`
 	MaxStates   int                 `json:"max_states"`
 	ReachDepth  int                 `json:"reach_depth"`
@@ -42,13 +42,13 @@ type archsemPlan struct {
 	MaxViolEx   int                 `json:"max_viol_examples"`
 }
 
-type archsemViolation struct {
+type plotholeViolation struct {
 	Inv  string   `json:"inv"`
 	Rows []string `json:"rows"`
 	At   int      `json:"at"`
 }
 
-type archsemNode struct {
+type plotholeNode struct {
 	ID     int      `json:"id"`
 	Parent int      `json:"parent"`
 	Action int      `json:"action"`
@@ -65,13 +65,13 @@ type archsemNode struct {
 	bad    map[string]bool
 }
 
-type archsemOut struct {
+type plotholeOut struct {
 	Type   string             `json:"type"`
-	Node   *archsemNode       `json:"node,omitempty"`
+	Node   *plotholeNode       `json:"node,omitempty"`
 	From   int                `json:"from,omitempty"`
 	Action int                `json:"action"`
 	Args   string             `json:"args,omitempty"`
-	Viol   []archsemViolation `json:"viol,omitempty"`
+	Viol   []plotholeViolation `json:"viol,omitempty"`
 	Log    []string           `json:"log,omitempty"`
 	Before []string           `json:"before,omitempty"`
 	After  []string           `json:"after,omitempty"`
@@ -86,12 +86,12 @@ type archsemOut struct {
 
 // ---- driver wrapper: statement log + invariant check after every commit ----
 
-type archsemRec struct {
+type plotholeRec struct {
 	mu   sync.Mutex
 	on   bool
 	log  []string
-	viol []archsemViolation
-	invs  []archsemInv
+	viol []plotholeViolation
+	invs  []plotholeInv
 	pre   map[string]bool
 	dirty map[string]bool
 	// interleaving: statements started outside a transaction by the marked (A) context are
@@ -102,11 +102,11 @@ type archsemRec struct {
 	resume  chan struct{}
 }
 
-type archsemAKey struct{}
+type plotholeAKey struct{}
 
-func (c *archsemConn) yield(ctx context.Context) {
+func (c *plotholeConn) yield(ctx context.Context) {
 	r := c.rec
-	if r == nil || c.inTx || ctx == nil || ctx.Value(archsemAKey{}) == nil {
+	if r == nil || c.inTx || ctx == nil || ctx.Value(plotholeAKey{}) == nil {
 		return
 	}
 	r.mu.Lock()
@@ -123,77 +123,77 @@ func (c *archsemConn) yield(ctx context.Context) {
 	}
 }
 
-var archsemWriteRe = regexp.MustCompile(`(?is)\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+["\x60]?(\w+)`)
+var plotholeWriteRe = regexp.MustCompile(`(?is)\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+["\x60]?(\w+)`)
 
-var archsemRecs sync.Map
+var plotholeRecs sync.Map
 
-// archsemLate reports that the time budget is spent: remaining runs are skipped, the report
+// plotholeLate reports that the time budget is spent: remaining runs are skipped, the report
 // is written with what was done.
-func archsemLate(p *archsemPlan) bool {
+func plotholeLate(p *plotholePlan) bool {
 	now := time.Now().UnixMilli()
 	if p.DeadlineMS > 0 && now > p.DeadlineMS {
-		archsemPartial = true
+		plotholePartial = true
 		return true
 	}
-	if archsemPhaseEnd > 0 && now > archsemPhaseEnd {
-		archsemPartial = true
+	if plotholePhaseEnd > 0 && now > plotholePhaseEnd {
+		plotholePartial = true
 		return true
 	}
 	return false
 }
 
-var archsemPhaseEnd int64
+var plotholePhaseEnd int64
 
-// archsemKnown are the main schema's tables: only they are marked dirty and reset.
-var archsemKnown = map[string]bool{}
-var archsemPartial bool
+// plotholeKnown are the main schema's tables: only they are marked dirty and reset.
+var plotholeKnown = map[string]bool{}
+var plotholePartial bool
 
-// archsemPhase gives the next phase a share of the remaining budget.
-func archsemPhase(p *archsemPlan, share float64) {
+// plotholePhase gives the next phase a share of the remaining budget.
+func plotholePhase(p *plotholePlan, share float64) {
 	if p.DeadlineMS == 0 {
 		return
 	}
 	now := time.Now().UnixMilli()
-	archsemPhaseEnd = now + int64(float64(p.DeadlineMS-now)*share)
+	plotholePhaseEnd = now + int64(float64(p.DeadlineMS-now)*share)
 }
 
 // tables copied to schema "pre" before every request (read by transition invariants)
-var archsemPreTables, archsemAllTables []string
+var plotholePreTables, plotholeAllTables []string
 
-func archsemSnapshot(db *sql.DB) error {
-	if len(archsemPreTables) == 0 {
+func plotholeSnapshot(db *sql.DB) error {
+	if len(plotholePreTables) == 0 {
 		return nil
 	}
 	var b strings.Builder
-	for _, t := range archsemPreTables {
+	for _, t := range plotholePreTables {
 		fmt.Fprintf(&b, "DELETE FROM pre.%q; INSERT INTO pre.%q SELECT * FROM main.%q;", t, t, t)
 	}
 	_, err := db.Exec(b.String())
 	return err
 }
-var archsemOnce sync.Once
+var plotholeOnce sync.Once
 
-func archsemRegister() {
-	archsemOnce.Do(func() {
+func plotholeRegister() {
+	plotholeOnce.Do(func() {
 		db, err := sql.Open("sqlite", ":memory:")
 		if err != nil {
 			panic(err)
 		}
-		sql.Register("archsem", &archsemDrv{inner: db.Driver()})
+		sql.Register("plothole", &plotholeDrv{inner: db.Driver()})
 		db.Close()
 	})
 }
 
-type archsemDrv struct{ inner driver.Driver }
+type plotholeDrv struct{ inner driver.Driver }
 
-func (d *archsemDrv) Open(name string) (driver.Conn, error) {
+func (d *plotholeDrv) Open(name string) (driver.Conn, error) {
 	c, err := d.inner.Open(name)
 	if err != nil {
 		return nil, err
 	}
-	v, _ := archsemRecs.Load(name)
-	r, _ := v.(*archsemRec)
-	if len(archsemPreTables) > 0 {
+	v, _ := plotholeRecs.Load(name)
+	r, _ := v.(*plotholeRec)
+	if len(plotholePreTables) > 0 {
 		path := strings.TrimPrefix(name, "file:")
 		if i := strings.IndexByte(path, '?'); i >= 0 {
 			path = path[:i]
@@ -203,7 +203,7 @@ func (d *archsemDrv) Open(name string) (driver.Conn, error) {
 				c.Close()
 				return nil, err
 			}
-			for _, t := range archsemAllTables {
+			for _, t := range plotholeAllTables {
 				if _, err := e.ExecContext(context.Background(), fmt.Sprintf("CREATE TABLE IF NOT EXISTS pre.%q AS SELECT * FROM main.%q WHERE 0", t, t), nil); err != nil {
 					c.Close()
 					return nil, err
@@ -211,16 +211,16 @@ func (d *archsemDrv) Open(name string) (driver.Conn, error) {
 			}
 		}
 	}
-	return &archsemConn{c: c, rec: r}, nil
+	return &plotholeConn{c: c, rec: r}, nil
 }
 
-type archsemConn struct {
+type plotholeConn struct {
 	c    driver.Conn
-	rec  *archsemRec
+	rec  *plotholeRec
 	inTx bool
 }
 
-func archsemStmtKind(q string) (kind, label string) {
+func plotholeStmtKind(q string) (kind, label string) {
 	s := strings.TrimSpace(q)
 	if strings.HasPrefix(s, "-- name:") {
 		line := s
@@ -261,12 +261,12 @@ func archsemStmtKind(q string) (kind, label string) {
 	return kind, label
 }
 
-func (c *archsemConn) note(q string) string {
-	kind, label := archsemStmtKind(q)
+func (c *plotholeConn) note(q string) string {
+	kind, label := plotholeStmtKind(q)
 	if kind == "write" && c.rec != nil {
 		c.rec.mu.Lock()
-		for _, m := range archsemWriteRe.FindAllStringSubmatch(q, -1) {
-			if t := strings.ToLower(m[1]); archsemKnown[t] {
+		for _, m := range plotholeWriteRe.FindAllStringSubmatch(q, -1) {
+			if t := strings.ToLower(m[1]); plotholeKnown[t] {
 				c.rec.dirty[t] = true
 			}
 		}
@@ -280,7 +280,7 @@ func (c *archsemConn) note(q string) string {
 	return kind
 }
 
-func (c *archsemConn) after(kind string) {
+func (c *plotholeConn) after(kind string) {
 	switch kind {
 	case "begin":
 		c.inTx = true
@@ -296,7 +296,7 @@ func (c *archsemConn) after(kind string) {
 	}
 }
 
-func (c *archsemConn) check() {
+func (c *plotholeConn) check() {
 	r := c.rec
 	if r == nil || !r.on {
 		return
@@ -309,7 +309,7 @@ func (c *archsemConn) check() {
 		if r.pre[inv.Name] {
 			continue
 		}
-		rows := archsemDriverIDs(q, inv.SQL)
+		rows := plotholeDriverIDs(q, inv.SQL)
 		if len(rows) == 0 {
 			continue
 		}
@@ -321,13 +321,13 @@ func (c *archsemConn) check() {
 			}
 		}
 		if !dup {
-			r.viol = append(r.viol, archsemViolation{Inv: inv.Name, Rows: rows, At: len(r.log)})
+			r.viol = append(r.viol, plotholeViolation{Inv: inv.Name, Rows: rows, At: len(r.log)})
 		}
 		r.mu.Unlock()
 	}
 }
 
-func archsemDriverIDs(q driver.QueryerContext, sqlText string) []string {
+func plotholeDriverIDs(q driver.QueryerContext, sqlText string) []string {
 	rows, err := q.QueryContext(context.Background(), sqlText, nil)
 	if err != nil {
 		return nil
@@ -344,29 +344,29 @@ func archsemDriverIDs(q driver.QueryerContext, sqlText string) []string {
 	return out
 }
 
-func (c *archsemConn) Prepare(q string) (driver.Stmt, error) {
+func (c *plotholeConn) Prepare(q string) (driver.Stmt, error) {
 	s, err := c.c.Prepare(q)
 	if err != nil {
 		return nil, err
 	}
-	return &archsemStmt{s: s, c: c, q: q}, nil
+	return &plotholeStmt{s: s, c: c, q: q}, nil
 }
 
-func (c *archsemConn) PrepareContext(ctx context.Context, q string) (driver.Stmt, error) {
+func (c *plotholeConn) PrepareContext(ctx context.Context, q string) (driver.Stmt, error) {
 	if p, ok := c.c.(driver.ConnPrepareContext); ok {
 		s, err := p.PrepareContext(ctx, q)
 		if err != nil {
 			return nil, err
 		}
-		return &archsemStmt{s: s, c: c, q: q}, nil
+		return &plotholeStmt{s: s, c: c, q: q}, nil
 	}
 	return c.Prepare(q)
 }
 
-func (c *archsemConn) Close() error              { return c.c.Close() }
-func (c *archsemConn) Begin() (driver.Tx, error) { return c.BeginTx(context.Background(), driver.TxOptions{}) }
+func (c *plotholeConn) Close() error              { return c.c.Close() }
+func (c *plotholeConn) Begin() (driver.Tx, error) { return c.BeginTx(context.Background(), driver.TxOptions{}) }
 
-func (c *archsemConn) BeginTx(ctx context.Context, o driver.TxOptions) (driver.Tx, error) {
+func (c *plotholeConn) BeginTx(ctx context.Context, o driver.TxOptions) (driver.Tx, error) {
 	c.yield(ctx)
 	var tx driver.Tx
 	var err error
@@ -380,10 +380,10 @@ func (c *archsemConn) BeginTx(ctx context.Context, o driver.TxOptions) (driver.T
 	}
 	c.note("BEGIN")
 	c.inTx = true
-	return &archsemTx{tx: tx, c: c}, nil
+	return &plotholeTx{tx: tx, c: c}, nil
 }
 
-func (c *archsemConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+func (c *plotholeConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	e, ok := c.c.(driver.ExecerContext)
 	if !ok {
 		return nil, driver.ErrSkip
@@ -397,7 +397,7 @@ func (c *archsemConn) ExecContext(ctx context.Context, q string, args []driver.N
 	return res, err
 }
 
-func (c *archsemConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+func (c *plotholeConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 	qq, ok := c.c.(driver.QueryerContext)
 	if !ok {
 		return nil, driver.ErrSkip
@@ -409,47 +409,47 @@ func (c *archsemConn) QueryContext(ctx context.Context, q string, args []driver.
 		return nil, err
 	}
 	if kind != "read" {
-		return &archsemRows{Rows: rows, c: c, kind: kind}, nil
+		return &plotholeRows{Rows: rows, c: c, kind: kind}, nil
 	}
 	return rows, nil
 }
 
-func (c *archsemConn) Ping(ctx context.Context) error {
+func (c *plotholeConn) Ping(ctx context.Context) error {
 	if p, ok := c.c.(driver.Pinger); ok {
 		return p.Ping(ctx)
 	}
 	return nil
 }
 
-func (c *archsemConn) ResetSession(ctx context.Context) error {
+func (c *plotholeConn) ResetSession(ctx context.Context) error {
 	if r, ok := c.c.(driver.SessionResetter); ok {
 		return r.ResetSession(ctx)
 	}
 	return nil
 }
 
-func (c *archsemConn) IsValid() bool {
+func (c *plotholeConn) IsValid() bool {
 	if v, ok := c.c.(driver.Validator); ok {
 		return v.IsValid()
 	}
 	return true
 }
 
-func (c *archsemConn) CheckNamedValue(nv *driver.NamedValue) error {
+func (c *plotholeConn) CheckNamedValue(nv *driver.NamedValue) error {
 	if ch, ok := c.c.(driver.NamedValueChecker); ok {
 		return ch.CheckNamedValue(nv)
 	}
 	return driver.ErrSkip
 }
 
-type archsemRows struct {
+type plotholeRows struct {
 	driver.Rows
-	c    *archsemConn
+	c    *plotholeConn
 	kind string
 	done bool
 }
 
-func (r *archsemRows) Close() error {
+func (r *plotholeRows) Close() error {
 	err := r.Rows.Close()
 	if !r.done {
 		r.done = true
@@ -458,12 +458,12 @@ func (r *archsemRows) Close() error {
 	return err
 }
 
-type archsemTx struct {
+type plotholeTx struct {
 	tx driver.Tx
-	c  *archsemConn
+	c  *plotholeConn
 }
 
-func (t *archsemTx) Commit() error {
+func (t *plotholeTx) Commit() error {
 	t.c.note("COMMIT")
 	err := t.tx.Commit()
 	t.c.inTx = false
@@ -473,23 +473,23 @@ func (t *archsemTx) Commit() error {
 	return err
 }
 
-func (t *archsemTx) Rollback() error {
+func (t *plotholeTx) Rollback() error {
 	t.c.note("ROLLBACK")
 	err := t.tx.Rollback()
 	t.c.inTx = false
 	return err
 }
 
-type archsemStmt struct {
+type plotholeStmt struct {
 	s driver.Stmt
-	c *archsemConn
+	c *plotholeConn
 	q string
 }
 
-func (s *archsemStmt) Close() error  { return s.s.Close() }
-func (s *archsemStmt) NumInput() int { return s.s.NumInput() }
+func (s *plotholeStmt) Close() error  { return s.s.Close() }
+func (s *plotholeStmt) NumInput() int { return s.s.NumInput() }
 
-func (s *archsemStmt) Exec(args []driver.Value) (driver.Result, error) {
+func (s *plotholeStmt) Exec(args []driver.Value) (driver.Result, error) {
 	kind := s.c.note(s.q)
 	r, err := s.s.Exec(args) //nolint
 	if err == nil {
@@ -498,18 +498,18 @@ func (s *archsemStmt) Exec(args []driver.Value) (driver.Result, error) {
 	return r, err
 }
 
-func (s *archsemStmt) Query(args []driver.Value) (driver.Rows, error) {
+func (s *plotholeStmt) Query(args []driver.Value) (driver.Rows, error) {
 	kind := s.c.note(s.q)
 	r, err := s.s.Query(args) //nolint
 	if err == nil && kind != "read" {
-		return &archsemRows{Rows: r, c: s.c, kind: kind}, nil
+		return &plotholeRows{Rows: r, c: s.c, kind: kind}, nil
 	}
 	return r, err
 }
 
 // ---- state handling ----
 
-func archsemDBIDs(db *sql.DB, q string) []string {
+func plotholeDBIDs(db *sql.DB, q string) []string {
 	rows, err := db.Query(q)
 	if err != nil {
 		return nil
@@ -530,7 +530,7 @@ func archsemDBIDs(db *sql.DB, q string) []string {
 	return out
 }
 
-func archsemLit(v any) string {
+func plotholeLit(v any) string {
 	switch x := v.(type) {
 	case nil:
 		return "NULL"
@@ -553,7 +553,7 @@ func archsemLit(v any) string {
 	return "'" + strings.ReplaceAll(fmt.Sprint(v), "'", "''") + "'"
 }
 
-func archsemTables(db *sql.DB) []string {
+func plotholeTables(db *sql.DB) []string {
 	rows, err := db.Query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
 	if err != nil {
 		return nil
@@ -568,8 +568,8 @@ func archsemTables(db *sql.DB) []string {
 	return out
 }
 
-// archsemDump returns INSERT statements recreating every non-empty table.
-func archsemDump(db *sql.DB, tables []string) []string {
+// plotholeDump returns INSERT statements recreating every non-empty table.
+func plotholeDump(db *sql.DB, tables []string) []string {
 	var out []string
 	for _, t := range tables {
 		rows, err := db.Query(fmt.Sprintf("SELECT * FROM %q", t))
@@ -588,7 +588,7 @@ func archsemDump(db *sql.DB, tables []string) []string {
 			}
 			lits := make([]string, len(vals))
 			for i, v := range vals {
-				lits[i] = archsemLit(v)
+				lits[i] = plotholeLit(v)
 			}
 			qc := make([]string, len(cols))
 			for i, c := range cols {
@@ -601,19 +601,19 @@ func archsemDump(db *sql.DB, tables []string) []string {
 	return out
 }
 
-// archsemKey is the canonical state: state columns of state tables as a multiset
+// plotholeKey is the canonical state: state columns of state tables as a multiset
 // (multiplicity capped at 2), and existence of rows in log tables.
-func archsemKey(db *sql.DB, plan *archsemPlan) (string, []string) {
-	return archsemKeyOf(db, plan, plan.StateTables, true)
+func plotholeKey(db *sql.DB, plan *plotholePlan) (string, []string) {
+	return plotholeKeyOf(db, plan, plan.StateTables, true)
 }
 
-// archsemFocus is the key projected on the columns the invariants enumerate.
-func archsemFocus(db *sql.DB, plan *archsemPlan) string {
-	k, _ := archsemKeyOf(db, plan, plan.FocusTables, false)
+// plotholeFocus is the key projected on the columns the invariants enumerate.
+func plotholeFocus(db *sql.DB, plan *plotholePlan) string {
+	k, _ := plotholeKeyOf(db, plan, plan.FocusTables, false)
 	return k
 }
 
-func archsemKeyOf(db *sql.DB, plan *archsemPlan, tables map[string][]string, logs bool) (string, []string) {
+func plotholeKeyOf(db *sql.DB, plan *plotholePlan, tables map[string][]string, logs bool) (string, []string) {
 	var parts, pretty []string
 	names := make([]string, 0, len(tables))
 	for t := range tables {
@@ -650,7 +650,7 @@ func archsemKeyOf(db *sql.DB, plan *archsemPlan, tables map[string][]string, log
 			rows.Scan(ptrs...)
 			var kv []string
 			for i := range cols {
-				kv = append(kv, labels[i]+"="+archsemShort(vals[i]))
+				kv = append(kv, labels[i]+"="+plotholeShort(vals[i]))
 			}
 			count[strings.Join(kv, " ")]++
 		}
@@ -683,7 +683,7 @@ func archsemKeyOf(db *sql.DB, plan *archsemPlan, tables map[string][]string, log
 	return strings.Join(parts, " | "), pretty
 }
 
-func archsemShort(v any) string {
+func plotholeShort(v any) string {
 	switch x := v.(type) {
 	case nil:
 		return "NULL"
@@ -693,8 +693,8 @@ func archsemShort(v any) string {
 	return fmt.Sprint(v)
 }
 
-// archsemResolve replaces {"$id":"table","i":n} placeholders by ids present in the state.
-func archsemResolve(db *sql.DB, raw json.RawMessage) (json.RawMessage, bool) {
+// plotholeResolve replaces {"$id":"table","i":n} placeholders by ids present in the state.
+func plotholeResolve(db *sql.DB, raw json.RawMessage) (json.RawMessage, bool) {
 	var v any
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.UseNumber()
@@ -744,16 +744,16 @@ func archsemResolve(db *sql.DB, raw json.RawMessage) (json.RawMessage, bool) {
 	return b, ok
 }
 
-type archsemEnv struct {
+type plotholeEnv struct {
 	mu      sync.Mutex
-	workers map[int]*archsemWorker
-	plan    *archsemPlan
+	workers map[int]*plotholeWorker
+	plan    *plotholePlan
 	dir  string
 	tmpl []byte
 	tabs []string
 }
 
-func (env *archsemEnv) open(w int) (*sql.DB, string, *archsemRec, error) {
+func (env *plotholeEnv) open(w int) (*sql.DB, string, *plotholeRec, error) {
 	path := filepath.Join(env.dir, fmt.Sprintf("w%d.db", w))
 	for _, suf := range []string{"", "-wal", "-shm", "-journal", "-pre"} {
 		os.Remove(path + suf)
@@ -762,9 +762,9 @@ func (env *archsemEnv) open(w int) (*sql.DB, string, *archsemRec, error) {
 		return nil, "", nil, err
 	}
 	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(3000)&_pragma=foreign_keys(1)&_pragma=synchronous(OFF)&_pragma=journal_mode(MEMORY)", path)
-	rec := &archsemRec{invs: env.plan.Invariants, pre: map[string]bool{}, dirty: map[string]bool{}}
-	archsemRecs.Store(dsn, rec)
-	db, err := sql.Open("archsem", dsn)
+	rec := &plotholeRec{invs: env.plan.Invariants, pre: map[string]bool{}, dirty: map[string]bool{}}
+	plotholeRecs.Store(dsn, rec)
+	db, err := sql.Open("plothole", dsn)
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -772,15 +772,15 @@ func (env *archsemEnv) open(w int) (*sql.DB, string, *archsemRec, error) {
 	return db, dsn, rec, nil
 }
 
-type archsemWorker struct {
+type plotholeWorker struct {
 	db  *sql.DB
-	rec *archsemRec
+	rec *plotholeRec
 	w   int
 }
 
 // prepare empties the worker's database; if that fails it rebuilds it from the template, so
 // one bad run cannot poison every later run of the worker.
-func (env *archsemEnv) prepare(wk *archsemWorker) error {
+func (env *plotholeEnv) prepare(wk *plotholeWorker) error {
 	if err := env.reset(wk); err == nil {
 		return nil
 	}
@@ -793,11 +793,11 @@ func (env *archsemEnv) prepare(wk *archsemWorker) error {
 	return nil
 }
 
-func (env *archsemEnv) worker(w int) (*archsemWorker, error) {
+func (env *plotholeEnv) worker(w int) (*plotholeWorker, error) {
 	env.mu.Lock()
 	defer env.mu.Unlock()
 	if env.workers == nil {
-		env.workers = map[int]*archsemWorker{}
+		env.workers = map[int]*plotholeWorker{}
 	}
 	if wk := env.workers[w]; wk != nil {
 		return wk, nil
@@ -806,13 +806,13 @@ func (env *archsemEnv) worker(w int) (*archsemWorker, error) {
 	if err != nil {
 		return nil, err
 	}
-	wk := &archsemWorker{db: db, rec: rec, w: w}
+	wk := &plotholeWorker{db: db, rec: rec, w: w}
 	env.workers[w] = wk
 	return wk, nil
 }
 
 // reset empties every table written since the last reset and clears the recorder.
-func (env *archsemEnv) reset(wk *archsemWorker) error {
+func (env *plotholeEnv) reset(wk *plotholeWorker) error {
 	r := wk.rec
 	r.mu.Lock()
 	r.on = false
@@ -850,7 +850,7 @@ func (env *archsemEnv) reset(wk *archsemWorker) error {
 	return nil
 }
 
-func (env *archsemEnv) restore(db *sql.DB, stmts []string) error {
+func (env *plotholeEnv) restore(db *sql.DB, stmts []string) error {
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -867,13 +867,13 @@ func (env *archsemEnv) restore(db *sql.DB, stmts []string) error {
 	return nil
 }
 
-type archsemJob struct {
-	node   *archsemNode
+type plotholeJob struct {
+	node   *plotholeNode
 	action int
 }
 
-type archsemJobResult struct {
-	out     archsemOut
+type plotholeJobResult struct {
+	out     plotholeOut
 	newDump []string
 	newKey  string
 	pretty  []string
@@ -886,9 +886,9 @@ type archsemJobResult struct {
 	tooBig  bool
 }
 
-func (env *archsemEnv) run(w int, j archsemJob, needDump bool) (res archsemJobResult) {
+func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJobResult) {
 	plan := env.plan
-	res.out = archsemOut{Type: "run", From: j.node.ID, Action: j.action}
+	res.out = plotholeOut{Type: "run", From: j.node.ID, Action: j.action}
 	wk, err := env.worker(w)
 	if err != nil {
 		res.out.Err = "open: " + err.Error()
@@ -906,16 +906,16 @@ func (env *archsemEnv) run(w int, j archsemJob, needDump bool) (res archsemJobRe
 	for name := range j.node.bad {
 		rec.pre[name] = true
 	}
-	if err := archsemSnapshot(db); err != nil {
+	if err := plotholeSnapshot(db); err != nil {
 		res.out.Err = "snapshot: " + err.Error()
 		return
 	}
 	act := plan.Actions[j.action]
 	args := make([]json.RawMessage, len(act.Args))
 	for i, a := range act.Args {
-		r, ok := archsemResolve(db, a)
+		r, ok := plotholeResolve(db, a)
 		if !ok {
-			res.out.Err = "archsem: id placeholder not available"
+			res.out.Err = "plothole: id placeholder not available"
 			return
 		}
 		args[i] = r
@@ -925,21 +925,21 @@ func (env *archsemEnv) run(w int, j archsemJob, needDump bool) (res archsemJobRe
 		argStr = append(argStr, string(a))
 	}
 	res.out.Args = strings.Join(argStr, ", ")
-	beforeKey, before := archsemKey(db, plan)
+	beforeKey, before := plotholeKey(db, plan)
 	rec.on = true
 	rec.mu.Lock()
 	rec.yieldN, rec.yieldAt = 0, 0
 	rec.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), archsemAKey{}, true), time.Duration(plan.TimeoutMS)*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), plotholeAKey{}, true), time.Duration(plan.TimeoutMS)*time.Millisecond)
 	func() {
 		defer func() {
 			if p := recover(); p != nil {
 				res.out.Panic = fmt.Sprint(p)
 			}
 		}()
-		fn := zzarchsem.Entries[act.Entry]
+		fn := zzplothole.Entries[act.Entry]
 		if fn == nil {
-			res.out.Err = "archsem: unknown entry"
+			res.out.Err = "plothole: unknown entry"
 			return
 		}
 		if err := fn(ctx, db, args); err != nil {
@@ -950,12 +950,12 @@ func (env *archsemEnv) run(w int, j archsemJob, needDump bool) (res archsemJobRe
 	rec.on = false
 	rec.mu.Lock()
 	res.yields = rec.yieldN
-	res.out.Viol = append([]archsemViolation(nil), rec.viol...)
+	res.out.Viol = append([]plotholeViolation(nil), rec.viol...)
 	if len(res.out.Viol) > 0 {
 		res.out.Log = append([]string(nil), rec.log...)
 	}
 	rec.mu.Unlock()
-	afterKey, after := archsemKey(db, plan)
+	afterKey, after := plotholeKey(db, plan)
 	res.changed = afterKey != beforeKey
 	if len(res.out.Viol) > 0 {
 		res.out.Before = before
@@ -964,7 +964,7 @@ func (env *archsemEnv) run(w int, j archsemJob, needDump bool) (res archsemJobRe
 	if res.changed && needDump {
 		res.newKey = afterKey
 		res.pretty = after
-		res.newDump = archsemDump(db, env.tabs)
+		res.newDump = plotholeDump(db, env.tabs)
 		for t, mx := range plan.MaxRows {
 			var n int
 			db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM %q", t)).Scan(&n)
@@ -972,11 +972,11 @@ func (env *archsemEnv) run(w int, j archsemJob, needDump bool) (res archsemJobRe
 				res.tooBig = true
 			}
 		}
-		res.focus = archsemFocus(db, plan)
-		res.root, _ = archsemKeyOf(db, plan, plan.RootTables, false)
+		res.focus = plotholeFocus(db, plan)
+		res.root, _ = plotholeKeyOf(db, plan, plan.RootTables, false)
 		res.bad = map[string]bool{}
 		for _, inv := range plan.Invariants {
-			if len(archsemDBIDs(db, inv.SQL)) > 0 {
+			if len(plotholeDBIDs(db, inv.SQL)) > 0 {
 				res.bad[inv.Name] = true
 			}
 		}
@@ -984,11 +984,11 @@ func (env *archsemEnv) run(w int, j archsemJob, needDump bool) (res archsemJobRe
 	return
 }
 
-func (env *archsemEnv) call(db *sql.DB, ctx context.Context, act archsemAction) (args string, err string, ok bool) {
+func (env *plotholeEnv) call(db *sql.DB, ctx context.Context, act plotholeAction) (args string, err string, ok bool) {
 	var argv []json.RawMessage
 	var strs []string
 	for _, a := range act.Args {
-		r, good := archsemResolve(db, a)
+		r, good := plotholeResolve(db, a)
 		if !good {
 			return "", "", false
 		}
@@ -1001,9 +1001,9 @@ func (env *archsemEnv) call(db *sql.DB, ctx context.Context, act archsemAction) 
 			err = fmt.Sprint("panic: ", p)
 		}
 	}()
-	fn := zzarchsem.Entries[act.Entry]
+	fn := zzplothole.Entries[act.Entry]
 	if fn == nil {
-		return args, "archsem: unknown entry", true
+		return args, "plothole: unknown entry", true
 	}
 	if e := fn(ctx, db, argv); e != nil {
 		err = e.Error()
@@ -1013,9 +1013,9 @@ func (env *archsemEnv) call(db *sql.DB, ctx context.Context, act archsemAction) 
 
 // runPair runs action a from node; at a's k-th yield point (k>0) it pauses a, runs b to the
 // end, then resumes a. k=0 runs a to the end and then b (sequential a;b).
-func (env *archsemEnv) runPair(w int, node *archsemNode, a, b, k int) (res archsemOut, ok bool) {
+func (env *plotholeEnv) runPair(w int, node *plotholeNode, a, b, k int) (res plotholeOut, ok bool) {
 	plan := env.plan
-	res = archsemOut{Type: "race", From: node.ID, Action: a, B: b, K: k}
+	res = plotholeOut{Type: "race", From: node.ID, Action: a, B: b, K: k}
 	wk, err := env.worker(w)
 	if err != nil {
 		return res, false
@@ -1030,7 +1030,7 @@ func (env *archsemEnv) runPair(w int, node *archsemNode, a, b, k int) (res archs
 	for name := range node.bad {
 		rec.pre[name] = true
 	}
-	if archsemSnapshot(db) != nil {
+	if plotholeSnapshot(db) != nil {
 		return res, false
 	}
 	paused, resume := make(chan struct{}), make(chan struct{})
@@ -1039,7 +1039,7 @@ func (env *archsemEnv) runPair(w int, node *archsemNode, a, b, k int) (res archs
 	rec.mu.Unlock()
 	rec.on = true
 	to := time.Duration(plan.TimeoutMS) * time.Millisecond
-	ctxA, cancelA := context.WithTimeout(context.WithValue(context.Background(), archsemAKey{}, true), 2*to)
+	ctxA, cancelA := context.WithTimeout(context.WithValue(context.Background(), plotholeAKey{}, true), 2*to)
 	defer cancelA()
 	type done struct {
 		args, err string
@@ -1083,27 +1083,27 @@ func (env *archsemEnv) runPair(w int, node *archsemNode, a, b, k int) (res archs
 		res.Err = "A: " + dA.err + res.Err
 	}
 	rec.mu.Lock()
-	res.Viol = append([]archsemViolation(nil), rec.viol...)
+	res.Viol = append([]plotholeViolation(nil), rec.viol...)
 	res.Log = append([]string(nil), rec.log...)
 	rec.yieldAt = 0
 	rec.mu.Unlock()
 	return res, dA.ok && okB
 }
 
-func TestArchsem(t *testing.T) {
-	planPath := archsemPlanFile
+func TestPlothole(t *testing.T) {
+	planPath := plotholePlanFile
 	raw, err := os.ReadFile(planPath)
 	if err != nil {
-		t.Skip("no archsem plan")
+		t.Skip("no plothole plan")
 	}
-	var plan archsemPlan
+	var plan plotholePlan
 	if err := json.Unmarshal(raw, &plan); err != nil {
 		t.Fatal(err)
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	log.SetOutput(io.Discard)
-	archsemRegister()
-	dir, err := os.MkdirTemp(plan.TmpDir, "archsem-")
+	plotholeRegister()
+	dir, err := os.MkdirTemp(plan.TmpDir, "plothole-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1125,15 +1125,15 @@ func TestArchsem(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := &archsemEnv{plan: &plan, dir: dir, tmpl: tmpl}
+	env := &plotholeEnv{plan: &plan, dir: dir, tmpl: tmpl}
 	if len(plan.PreTables) > 0 {
 		tdb, err := sql.Open("sqlite", "file:"+tmplPath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		archsemAllTables = archsemTables(tdb)
+		plotholeAllTables = plotholeTables(tdb)
 		tdb.Close()
-		archsemPreTables = plan.PreTables
+		plotholePreTables = plan.PreTables
 	}
 	out, err := os.Create(plan.Out)
 	if err != nil {
@@ -1147,43 +1147,43 @@ func TestArchsem(t *testing.T) {
 	}
 
 	// seeds
-	seen := map[string]*archsemNode{}
+	seen := map[string]*plotholeNode{}
 	expanded := map[string]bool{}
-	var nodes []*archsemNode
-	var initial, legal []*archsemNode
+	var nodes []*plotholeNode
+	var initial, legal []*plotholeNode
 	{
 		db, dsn, _, err := env.open(0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		env.tabs = archsemTables(db)
+		env.tabs = plotholeTables(db)
 		for _, t := range env.tabs {
-			archsemKnown[strings.ToLower(t)] = true
+			plotholeKnown[strings.ToLower(t)] = true
 		}
 		db.Close()
-		archsemRecs.Delete(dsn)
+		plotholeRecs.Delete(dsn)
 	}
-	nodeKey := map[*archsemNode]string{}
+	nodeKey := map[*plotholeNode]string{}
 	for _, s := range plan.Seeds {
 		db, dsn, _, err := env.open(0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := env.restore(db, s.Stmts); err != nil {
-			enc.Encode(archsemOut{Type: "seed_error", Err: s.Name + ": " + err.Error()})
+			enc.Encode(plotholeOut{Type: "seed_error", Err: s.Name + ": " + err.Error()})
 			db.Close()
-			archsemRecs.Delete(dsn)
+			plotholeRecs.Delete(dsn)
 			continue
 		}
-		key, pretty := archsemKey(db, &plan)
-		n := &archsemNode{ID: len(nodes), Parent: -1, Action: -1, Key: strings.Join(pretty, " "), Seed: s.Name, Reach: s.Initial, focus: archsemFocus(db, &plan), novel: true, root: func() string { k, _ := archsemKeyOf(db, &plan, plan.RootTables, false); return k }(), dump: archsemDump(db, env.tabs), bad: map[string]bool{}}
+		key, pretty := plotholeKey(db, &plan)
+		n := &plotholeNode{ID: len(nodes), Parent: -1, Action: -1, Key: strings.Join(pretty, " "), Seed: s.Name, Reach: s.Initial, focus: plotholeFocus(db, &plan), novel: true, root: func() string { k, _ := plotholeKeyOf(db, &plan, plan.RootTables, false); return k }(), dump: plotholeDump(db, env.tabs), bad: map[string]bool{}}
 		for _, inv := range plan.Invariants {
-			if len(archsemDBIDs(db, inv.SQL)) > 0 {
+			if len(plotholeDBIDs(db, inv.SQL)) > 0 {
 				n.bad[inv.Name] = true
 			}
 		}
 		db.Close()
-		archsemRecs.Delete(dsn)
+		plotholeRecs.Delete(dsn)
 		if seen[key] != nil {
 			continue
 		}
@@ -1195,7 +1195,7 @@ func TestArchsem(t *testing.T) {
 		} else {
 			legal = append(legal, n)
 		}
-		enc.Encode(archsemOut{Type: "node", Node: n})
+		enc.Encode(plotholeOut{Type: "node", Node: n})
 	}
 
 	type actStat struct {
@@ -1213,8 +1213,8 @@ func TestArchsem(t *testing.T) {
 	if maxEx <= 0 {
 		maxEx = 3
 	}
-	type archsemEff struct{ action, yields int }
-	effective := map[int][]archsemEff{}
+	type plotholeEff struct{ action, yields int }
+	effective := map[int][]plotholeEff{}
 	seenFocus := map[string]bool{}
 	seenRoot := map[string]bool{}
 	entryChanged := map[string]bool{}
@@ -1222,15 +1222,15 @@ func TestArchsem(t *testing.T) {
 		seenFocus[n.focus] = true
 	}
 	// expand runs every action from every frontier node; with grow, new states become nodes.
-	expand := func(frontier []*archsemNode, depth int, grow bool) []*archsemNode {
-		var jobs []archsemJob
+	expand := func(frontier []*plotholeNode, depth int, grow bool) []*plotholeNode {
+		var jobs []plotholeJob
 		for _, n := range frontier {
 			expanded[nodeKey[n]] = true
 			for a := range plan.Actions {
-				jobs = append(jobs, archsemJob{node: n, action: a})
+				jobs = append(jobs, plotholeJob{node: n, action: a})
 			}
 		}
-		results := make([]archsemJobResult, len(jobs))
+		results := make([]plotholeJobResult, len(jobs))
 		var wg sync.WaitGroup
 		next := make(chan int)
 		for w := 0; w < workers; w++ {
@@ -1238,7 +1238,7 @@ func TestArchsem(t *testing.T) {
 			go func(w int) {
 				defer wg.Done()
 				for i := range next {
-					if archsemLate(&plan) {
+					if plotholeLate(&plan) {
 						results[i].skipped = true
 						continue
 					}
@@ -1251,7 +1251,7 @@ func TestArchsem(t *testing.T) {
 		}
 		close(next)
 		wg.Wait()
-		var newFrontier []*archsemNode
+		var newFrontier []*plotholeNode
 		for i, r := range results {
 			if r.skipped {
 				continue
@@ -1297,7 +1297,7 @@ func TestArchsem(t *testing.T) {
 			if r.changed {
 				st.Changed++
 				if r.out.Err == "" && r.out.Panic == "" && len(r.out.Viol) == 0 && j.node.Reach {
-					effective[j.node.ID] = append(effective[j.node.ID], archsemEff{j.action, r.yields})
+					effective[j.node.ID] = append(effective[j.node.ID], plotholeEff{j.action, r.yields})
 				}
 			}
 			if grow && r.changed && r.newKey != "" && !r.tooBig {
@@ -1308,9 +1308,9 @@ func TestArchsem(t *testing.T) {
 					seenFocus[ex.focus] = true
 					ex.prio = 1
 					newFrontier = append(newFrontier, ex)
-					enc.Encode(archsemOut{Type: "node", Node: ex})
+					enc.Encode(plotholeOut{Type: "node", Node: ex})
 				} else if ex == nil && len(nodes) < plan.MaxStates {
-					n := &archsemNode{ID: len(nodes), Parent: j.node.ID, Action: j.action, Args: r.out.Args, Depth: j.node.Depth + 1, Key: strings.Join(r.pretty, " "), Reach: j.node.Reach, focus: r.focus, root: r.root, novel: !seenFocus[r.focus], dump: r.newDump, bad: r.bad}
+					n := &plotholeNode{ID: len(nodes), Parent: j.node.ID, Action: j.action, Args: r.out.Args, Depth: j.node.Depth + 1, Key: strings.Join(r.pretty, " "), Reach: j.node.Reach, focus: r.focus, root: r.root, novel: !seenFocus[r.focus], dump: r.newDump, bad: r.bad}
 					seenFocus[r.focus] = true
 					// coverage-guided priority: 0 = new root value or first state change by this
 					// entrypoint, 1 = new in the focus projection, 2 = other
@@ -1328,7 +1328,7 @@ func TestArchsem(t *testing.T) {
 					nodeKey[n] = r.newKey
 					nodes = append(nodes, n)
 					newFrontier = append(newFrontier, n)
-					enc.Encode(archsemOut{Type: "node", Node: n})
+					enc.Encode(plotholeOut{Type: "node", Node: n})
 				}
 			}
 		}
@@ -1342,15 +1342,15 @@ func TestArchsem(t *testing.T) {
 		reachCap = 1000
 	}
 	reachExpanded := 0
-	var queues [3][]*archsemNode
+	var queues [3][]*plotholeNode
 	if plan.ReachDepth > 0 {
 		queues[0] = append(queues[0], initial...)
 		for _, n := range initial {
 			seenRoot[n.root] = true
 		}
 	}
-	archsemPhase(&plan, 0.4)
-	for reachExpanded < reachCap && !archsemLate(&plan) {
+	plotholePhase(&plan, 0.4)
+	for reachExpanded < reachCap && !plotholeLate(&plan) {
 		q := 0
 		for q < 3 && len(queues[q]) == 0 {
 			q++
@@ -1362,7 +1362,7 @@ func TestArchsem(t *testing.T) {
 		batch := queues[q][:n]
 		queues[q] = queues[q][n:]
 		reachExpanded += len(batch)
-		fmt.Fprintf(os.Stderr, "archsem: reach: expanding %d states of priority %d (%d/%d expanded, %d known, queued %d/%d/%d)\n", len(batch), q, reachExpanded, reachCap, len(nodes), len(queues[0]), len(queues[1]), len(queues[2]))
+		fmt.Fprintf(os.Stderr, "plothole: reach: expanding %d states of priority %d (%d/%d expanded, %d known, queued %d/%d/%d)\n", len(batch), q, reachExpanded, reachCap, len(nodes), len(queues[0]), len(queues[1]), len(queues[2]))
 		for _, nn := range expand(batch, 0, true) {
 			if nn.Depth >= plan.ReachDepth {
 				continue
@@ -1371,7 +1371,7 @@ func TestArchsem(t *testing.T) {
 		}
 	}
 	// phase 2: one step from every legal pre-state not already expanded
-	var rest []*archsemNode
+	var rest []*plotholeNode
 	if plan.ReachDepth == 0 {
 		rest = append(rest, initial...)
 	}
@@ -1380,28 +1380,28 @@ func TestArchsem(t *testing.T) {
 			rest = append(rest, n)
 		}
 	}
-	archsemPhase(&plan, 0.6)
+	plotholePhase(&plan, 0.6)
 	if len(rest) > 0 {
-		fmt.Fprintf(os.Stderr, "archsem: one step from %d legal pre-states not reached (%d runs)\n", len(rest), len(rest)*len(plan.Actions))
+		fmt.Fprintf(os.Stderr, "plothole: one step from %d legal pre-states not reached (%d runs)\n", len(rest), len(rest)*len(plan.Actions))
 		expand(rest, 0, false)
 	}
 	// phase 3: interleavings. From reachable states, for every pair of actions that each change the
 	// state on their own, pause A at each yield point (a statement outside a transaction, after its
 	// first), run B to the end, resume A. Keep violations that neither A;B nor B;A produce.
-	archsemPhase(&plan, 1)
+	plotholePhase(&plan, 1)
 	raceRuns, raceStates := 0, 0
 	if plan.RaceStates > 0 {
-		type job struct{ node *archsemNode; a, b, k int }
+		type job struct{ node *plotholeNode; a, b, k int }
 		var jobs []job
 		// greedy choice of states: each entrypoint that can pause (2+ yield points) and changes
 		// the state should be the A of a few chosen states
-		var cands []*archsemNode
+		var cands []*plotholeNode
 		for _, n := range nodes {
 			if len(effective[n.ID]) > 0 && len(n.bad) == 0 {
 				cands = append(cands, n)
 			}
 		}
-		pausable := func(n *archsemNode) []string {
+		pausable := func(n *plotholeNode) []string {
 			var out []string
 			for _, e := range effective[n.ID] {
 				if e.yields >= 2 {
@@ -1412,9 +1412,9 @@ func TestArchsem(t *testing.T) {
 		}
 		used := map[string]int{}
 		picked := map[int]bool{}
-		var chosen []*archsemNode
+		var chosen []*plotholeNode
 		for len(chosen) < plan.RaceStates {
-			var best *archsemNode
+			var best *plotholeNode
 			bestGain := 0
 			for _, n := range cands {
 				if picked[n.ID] {
@@ -1460,8 +1460,8 @@ func TestArchsem(t *testing.T) {
 				}
 			}
 		}
-		fmt.Fprintf(os.Stderr, "archsem: interleavings: %d runs from %d states\n", len(jobs), raceStates)
-		results := make([]archsemOut, len(jobs))
+		fmt.Fprintf(os.Stderr, "plothole: interleavings: %d runs from %d states\n", len(jobs), raceStates)
+		results := make([]plotholeOut, len(jobs))
 		oks := make([]bool, len(jobs))
 		var wg sync.WaitGroup
 		next := make(chan int)
@@ -1470,7 +1470,7 @@ func TestArchsem(t *testing.T) {
 			go func(w int) {
 				defer wg.Done()
 				for i := range next {
-					if archsemLate(&plan) {
+					if plotholeLate(&plan) {
 						continue
 					}
 					results[i], oks[i] = env.runPair(w+1, jobs[i].node, jobs[i].a, jobs[i].b, jobs[i].k)
@@ -1481,7 +1481,7 @@ func TestArchsem(t *testing.T) {
 						for _, v := range append(ab.Viol, ba.Viol...) {
 							seqBad[v.Inv] = true
 						}
-						var keep []archsemViolation
+						var keep []plotholeViolation
 						for _, v := range results[i].Viol {
 							if !seqBad[v.Inv] {
 								keep = append(keep, v)
@@ -1519,7 +1519,7 @@ func TestArchsem(t *testing.T) {
 		}
 	}
 	for i, st := range stats {
-		enc.Encode(archsemOut{Type: "stat", Action: i, Stats: map[string]any{"runs": st.Runs, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "errs": st.Errs}})
+		enc.Encode(plotholeOut{Type: "stat", Action: i, Stats: map[string]any{"runs": st.Runs, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "errs": st.Errs}})
 	}
-	enc.Encode(archsemOut{Type: "done", Stats: map[string]any{"states": len(nodes), "viol_count": violCount, "reach_viol_count": reachViol, "reach_expanded": reachExpanded, "race_runs": raceRuns, "race_states": raceStates, "partial": archsemPartial}})
+	enc.Encode(plotholeOut{Type: "done", Stats: map[string]any{"states": len(nodes), "viol_count": violCount, "reach_viol_count": reachViol, "reach_expanded": reachExpanded, "race_runs": raceRuns, "race_states": raceStates, "partial": plotholePartial}})
 }

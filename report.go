@@ -147,7 +147,7 @@ func report(w io.Writer, a *Analysis, invs []*Invariant, sp *SeedSpace, seeds []
 	for _, st := range r.stats {
 		runs += num(st, "runs")
 	}
-	fmt.Fprintf(w, "archsem check — %d invariants, %d entrypoints, %d actions, %d pre-states, %d runs (%s total, %s running)\n",
+	fmt.Fprintf(w, "plothole check — %d invariants, %d entrypoints, %d actions, %d pre-states, %d runs (%s total, %s running)\n",
 		len(invs), len(h.entries), len(actions), len(seeds), runs, total.Round(time.Second), runTime.Round(time.Second))
 	var tdesc []string
 	for _, ct := range sp.Tables {
@@ -170,7 +170,7 @@ func report(w io.Writer, a *Analysis, invs []*Invariant, sp *SeedSpace, seeds []
 	for _, st := range r.stats {
 		if m, ok := st["errs"].(map[string]any); ok {
 			for msg, n := range m {
-				for _, pfx := range []string{"reset:", "restore:", "snapshot:", "open:", "archsem:"} {
+				for _, pfx := range []string{"reset:", "restore:", "snapshot:", "open:", "plothole:"} {
 					if strings.HasPrefix(msg, pfx) {
 						harnessErrs[msg] += int(n.(float64))
 					}

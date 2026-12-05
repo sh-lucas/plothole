@@ -8,14 +8,15 @@ import (
 	"testing"
 )
 
-// TestToy runs check on testdata/toy, a small Go + sqlc module with three planted bugs:
-// Refund (one step), Close after PlaceHold → Freeze (reachable only through a sequence) and
-// Withdraw reading the balance outside its transaction (only under interleaving).
+// TestToy runs check on testdata/toy, a small Go + sqlc module with four planted bugs:
+// Refund (one step), Close after PlaceHold → Freeze (reachable only through a sequence),
+// Withdraw reading the balance outside its transaction (only under interleaving), and
+// Reopen breaking a transition invariant (closed is final).
 func TestToy(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs a harness")
 	}
-	bin := filepath.Join(t.TempDir(), "archsem")
+	bin := filepath.Join(t.TempDir(), "plothole")
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}

@@ -721,31 +721,6 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 	return seeds, sp, nil
 }
 
-func (g *SeedGen) holds(db *sql.DB, stmts []string) (bool, error) {
-	tx, err := db.Begin()
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	for _, s := range stmts {
-		if _, err := tx.Exec(s); err != nil {
-			return false, fmt.Errorf("%s: %w", s, err)
-		}
-	}
-	for _, inv := range g.Invs {
-		rows, err := tx.Query(inv.SQL)
-		if err != nil {
-			return false, fmt.Errorf("invariant %s: %w", inv.Name, err)
-		}
-		bad := rows.Next()
-		rows.Close()
-		if bad {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
 // features of a pre-state: per table its row count, and every enumerated column value present.
 func features(cts []*coneTable, dims [][]choice, idx []int) []string {
 	seen := map[string]bool{}

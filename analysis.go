@@ -345,9 +345,6 @@ func (a *Analysis) reach(e *Entry) {
 				}
 			}
 		}
-		for _, anon := range fn.AnonFuncs {
-			_ = anon // closures are reached through MakeClosure
-		}
 	}
 }
 
