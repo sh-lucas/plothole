@@ -88,7 +88,7 @@ type plotholeOut struct {
 
 type plotholeRec struct {
 	mu   sync.Mutex
-	on   bool
+	on   atomic.Bool
 	log  []string
 	viol []plotholeViolation
 	invs  []plotholeInv
@@ -113,7 +113,7 @@ func (c *plotholeConn) yield(ctx context.Context) {
 	r.yieldN++
 	hit := r.yieldAt > 0 && r.yieldN == r.yieldAt
 	paused, resume := r.paused, r.resume
-	if hit && r.on {
+	if hit && r.on.Load() {
 		r.log = append(r.log, "‖")
 	}
 	r.mu.Unlock()
@@ -132,21 +132,21 @@ var plotholeRecs sync.Map
 func plotholeLate(p *plotholePlan) bool {
 	now := time.Now().UnixMilli()
 	if p.DeadlineMS > 0 && now > p.DeadlineMS {
-		plotholePartial = true
+		plotholePartial.Store(true)
 		return true
 	}
-	if plotholePhaseEnd > 0 && now > plotholePhaseEnd {
-		plotholePartial = true
+	if end := plotholePhaseEnd.Load(); end > 0 && now > end {
+		plotholePartial.Store(true)
 		return true
 	}
 	return false
 }
 
-var plotholePhaseEnd int64
+var plotholePhaseEnd atomic.Int64
 
 // plotholeKnown are the main schema's tables: only they are marked dirty and reset.
 var plotholeKnown = map[string]bool{}
-var plotholePartial bool
+var plotholePartial atomic.Bool
 
 // plotholePhase gives the next phase a share of the remaining budget.
 func plotholePhase(p *plotholePlan, share float64) {
@@ -154,7 +154,7 @@ func plotholePhase(p *plotholePlan, share float64) {
 		return
 	}
 	now := time.Now().UnixMilli()
-	plotholePhaseEnd = now + int64(float64(p.DeadlineMS-now)*share)
+	plotholePhaseEnd.Store(now + int64(float64(p.DeadlineMS-now)*share))
 }
 
 // tables copied to schema "pre" before every request (read by transition invariants)
@@ -272,7 +272,7 @@ func (c *plotholeConn) note(q string) string {
 		}
 		c.rec.mu.Unlock()
 	}
-	if c.rec != nil && c.rec.on {
+	if c.rec != nil && c.rec.on.Load() {
 		c.rec.mu.Lock()
 		c.rec.log = append(c.rec.log, label)
 		c.rec.mu.Unlock()
@@ -298,7 +298,7 @@ func (c *plotholeConn) after(kind string) {
 
 func (c *plotholeConn) check() {
 	r := c.rec
-	if r == nil || !r.on {
+	if r == nil || !r.on.Load() {
 		return
 	}
 	q, ok := c.c.(driver.QueryerContext)
@@ -815,7 +815,7 @@ func (env *plotholeEnv) worker(w int) (*plotholeWorker, error) {
 func (env *plotholeEnv) reset(wk *plotholeWorker) error {
 	r := wk.rec
 	r.mu.Lock()
-	r.on = false
+	r.on.Store(false)
 	r.log = nil
 	r.viol = nil
 	r.pre = map[string]bool{}
@@ -926,7 +926,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 	}
 	res.out.Args = strings.Join(argStr, ", ")
 	beforeKey, before := plotholeKey(db, plan)
-	rec.on = true
+	rec.on.Store(true)
 	rec.mu.Lock()
 	rec.yieldN, rec.yieldAt = 0, 0
 	rec.mu.Unlock()
@@ -947,7 +947,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 		}
 	}()
 	cancel()
-	rec.on = false
+	rec.on.Store(false)
 	rec.mu.Lock()
 	res.yields = rec.yieldN
 	res.out.Viol = append([]plotholeViolation(nil), rec.viol...)
@@ -1037,7 +1037,7 @@ func (env *plotholeEnv) runPair(w int, node *plotholeNode, a, b, k int) (res plo
 	rec.mu.Lock()
 	rec.yieldN, rec.yieldAt, rec.paused, rec.resume = 0, k, paused, resume
 	rec.mu.Unlock()
-	rec.on = true
+	rec.on.Store(true)
 	to := time.Duration(plan.TimeoutMS) * time.Millisecond
 	ctxA, cancelA := context.WithTimeout(context.WithValue(context.Background(), plotholeAKey{}, true), 2*to)
 	defer cancelA()
@@ -1072,12 +1072,12 @@ func (env *plotholeEnv) runPair(w int, node *plotholeNode, a, b, k int) (res plo
 		dA = <-doneA
 	case dA = <-doneA:
 		if k > 0 {
-			rec.on = false
+			rec.on.Store(false)
 			return res, false // a has fewer yield points than k
 		}
 		okB = runB()
 	}
-	rec.on = false
+	rec.on.Store(false)
 	res.Args = dA.args
 	if dA.err != "" {
 		res.Err = "A: " + dA.err + res.Err
@@ -1521,5 +1521,5 @@ func TestPlothole(t *testing.T) {
 	for i, st := range stats {
 		enc.Encode(plotholeOut{Type: "stat", Action: i, Stats: map[string]any{"runs": st.Runs, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "errs": st.Errs}})
 	}
-	enc.Encode(plotholeOut{Type: "done", Stats: map[string]any{"states": len(nodes), "viol_count": violCount, "reach_viol_count": reachViol, "reach_expanded": reachExpanded, "race_runs": raceRuns, "race_states": raceStates, "partial": plotholePartial}})
+	enc.Encode(plotholeOut{Type: "done", Stats: map[string]any{"states": len(nodes), "viol_count": violCount, "reach_viol_count": reachViol, "reach_expanded": reachExpanded, "race_runs": raceRuns, "race_states": raceStates, "partial": plotholePartial.Load()}})
 }
