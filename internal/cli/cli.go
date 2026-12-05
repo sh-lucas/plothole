@@ -1,12 +1,16 @@
-package main
+package cli
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/sh-lucas/plothole/internal/plothole"
 )
 
 const usage = `plothole — semantic state analysis for Go + sqlc modules (SQLite via modernc for now)
@@ -14,6 +18,7 @@ const usage = `plothole — semantic state analysis for Go + sqlc modules (SQLit
 usage:
   plothole entries   -C DIR                     entrypoints that write state, with their writes
   plothole writers   -C DIR TABLE[.COLUMN]      who writes a table/column, with value and call site
+  plothole seeds     -C DIR -inv FILE           inspect the generated pre-state space
   plothole check     -C DIR -inv FILE [flags]   check invariants by running the real code
 
 invariants file: blocks of
@@ -39,13 +44,31 @@ entrypoints mostly fail on validation (they were barely exercised).
 flags for check:
 `
 
-func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
+// Run executes the plothole CLI with args (excluding argv[0]) and returns an exit code.
+func Run(args []string, stdout, stderr io.Writer) int {
+	if stdout == nil {
+		stdout = os.Stdout
 	}
-	cmd := os.Args[1]
-	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	if len(args) < 1 {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	cmd := args[0]
+	switch cmd {
+	case "entries", "writers", "seeds", "check":
+	case "-h", "--help", "help":
+		fmt.Fprint(stderr, usage)
+		return 0
+	default:
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	dir := fs.String("C", ".", "module directory (with go.mod and sqlc.yaml)")
 	inv := fs.String("inv", "", "invariants file (-- name: blocks of violation queries)")
 	only := fs.String("only", "", "comma-separated invariant names to check")
@@ -62,83 +85,111 @@ func main() {
 	argv := fs.Int("args", 16, "max argument lists tried per entrypoint (one field varied at a time)")
 	race := fs.Int("race", 40, "reachable states used for the interleaving search (0 = off)")
 	reachMax := fs.Int("reach-states", 800, "max states expanded by the reachability search")
-	fs.Usage = func() { fmt.Fprint(os.Stderr, usage); fs.PrintDefaults() }
-	fs.Parse(os.Args[2:])
-	t0 := time.Now()
-	if cmd == "seeds" && os.Getenv("PLOTHOLE_FAST") != "" {
-		p, err := LoadProject(*dir)
-		if err != nil {
-			fail(err)
+	fs.Usage = func() {
+		fmt.Fprint(stderr, usage)
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
 		}
-		if err := cmdSeeds(&Analysis{P: p}, *inv); err != nil {
-			fail(err)
-		}
-		return
+		return 2
 	}
-	p, err := LoadProject(*dir)
-	if err != nil {
-		fail(err)
+
+	fail := func(err error) int {
+		fmt.Fprintln(stderr, "plothole:", err)
+		return 1
 	}
-	a, err := Analyze(p)
-	if err != nil {
-		fail(err)
-	}
-	if *verbose {
-		fmt.Fprintf(os.Stderr, "loaded %d module packages, %d queries, %d entrypoints in %s\n", len(a.ModPkgs), len(p.Queries), len(a.Entries), time.Since(t0).Round(time.Millisecond))
-	}
+
+	// Validate command-specific required args before loading/analyzing the module.
 	switch cmd {
-	case "entries":
-		for _, e := range a.Entries {
-			var ws []string
-			for _, q := range e.Writes {
-				ws = append(ws, q.DML.Table+"("+strings.Join(q.DML.Columns(), ",")+")")
-			}
-			sort.Strings(ws)
-			ws = dedupe(ws)
-			fmt.Printf("%s  writes: %s\n", e.Key, strings.Join(ws, " "))
-		}
 	case "writers":
 		if fs.NArg() < 1 {
-			fail(fmt.Errorf("writers needs TABLE[.COLUMN]"))
+			return fail(fmt.Errorf("writers needs TABLE[.COLUMN]"))
 		}
-		cmdWriters(a, fs.Arg(0))
 	case "seeds":
 		if *inv == "" {
-			fail(fmt.Errorf("seeds needs -inv FILE"))
-		}
-		if err := cmdSeeds(a, *inv); err != nil {
-			fail(err)
+			return fail(fmt.Errorf("seeds needs -inv FILE"))
 		}
 	case "check":
 		if *inv == "" {
-			fail(fmt.Errorf("check needs -inv FILE"))
+			return fail(fmt.Errorf("check needs -inv FILE"))
 		}
-		opts := CheckOpts{InvFile: *inv, Only: *only, MaxRuns: *maxRuns, MaxSeeds: *maxSeeds, Workers: *workers, Keep: *keep, Verbose: *verbose, Out: *out, Timeout: *timeout, Reach: *reach, ReachMax: *reachMax, Race: *race, Entries: *entries, NoLegal: *noLegal, ArgVariants: *argv}
-		if err := RunCheck(a, opts); err != nil {
-			fail(err)
+	}
+
+	t0 := time.Now()
+	if cmd == "seeds" && os.Getenv("PLOTHOLE_FAST") != "" {
+		p, err := plothole.LoadProject(*dir)
+		if err != nil {
+			return fail(err)
 		}
-	default:
-		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
+		if err := plothole.InspectSeeds(stdout, &plothole.Analysis{P: p}, *inv); err != nil {
+			return fail(err)
+		}
+		return 0
+	}
+
+	p, err := plothole.LoadProject(*dir)
+	if err != nil {
+		return fail(err)
+	}
+	a, err := plothole.Analyze(p)
+	if err != nil {
+		return fail(err)
+	}
+	if *verbose {
+		fmt.Fprintf(stderr, "loaded %d module packages, %d queries, %d entrypoints in %s\n", len(a.ModPkgs), len(p.Queries), len(a.Entries), time.Since(t0).Round(time.Millisecond))
+	}
+
+	switch cmd {
+	case "entries":
+		printEntries(stdout, a)
+	case "writers":
+		printWriters(stdout, a, fs.Arg(0))
+	case "seeds":
+		if err := plothole.InspectSeeds(stdout, a, *inv); err != nil {
+			return fail(err)
+		}
+	case "check":
+		opts := plothole.CheckOpts{
+			InvFile:     *inv,
+			Only:        *only,
+			MaxRuns:     *maxRuns,
+			MaxSeeds:    *maxSeeds,
+			Workers:     *workers,
+			Keep:        *keep,
+			Verbose:     *verbose,
+			Out:         *out,
+			Timeout:     *timeout,
+			Reach:       *reach,
+			ReachMax:    *reachMax,
+			Race:        *race,
+			Entries:     *entries,
+			NoLegal:     *noLegal,
+			ArgVariants: *argv,
+			Stdout:      stdout,
+			Stderr:      stderr,
+		}
+		if err := plothole.RunCheck(a, opts); err != nil {
+			return fail(err)
+		}
+	}
+	return 0
+}
+
+func printEntries(w io.Writer, a *plothole.Analysis) {
+	for _, e := range a.Entries {
+		var ws []string
+		for _, q := range e.Writes {
+			ws = append(ws, q.DML.Table+"("+strings.Join(q.DML.Columns(), ",")+")")
+		}
+		sort.Strings(ws)
+		ws = dedupe(ws)
+		fmt.Fprintf(w, "%s  writes: %s\n", e.Key, strings.Join(ws, " "))
 	}
 }
 
-func fail(err error) {
-	fmt.Fprintln(os.Stderr, "plothole:", err)
-	os.Exit(1)
-}
-
-func dedupe(ss []string) []string {
-	var out []string
-	for i, s := range ss {
-		if i == 0 || s != ss[i-1] {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-func cmdWriters(a *Analysis, target string) {
+func printWriters(w io.Writer, a *plothole.Analysis, target string) {
 	table, col, _ := strings.Cut(strings.ToLower(target), ".")
 	type row struct{ val, site, query string }
 	byEntry := map[string][]row{}
@@ -176,14 +227,24 @@ func cmdWriters(a *Analysis, target string) {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		fmt.Println(k)
+		fmt.Fprintln(w, k)
 		seen := map[string]bool{}
 		for _, r := range byEntry[k] {
 			line := fmt.Sprintf("  %-28s %s  %s", r.query, r.val, r.site)
 			if !seen[line] {
 				seen[line] = true
-				fmt.Println(line)
+				fmt.Fprintln(w, line)
 			}
 		}
 	}
+}
+
+func dedupe(ss []string) []string {
+	var out []string
+	for i, s := range ss {
+		if i == 0 || s != ss[i-1] {
+			out = append(out, s)
+		}
+	}
+	return out
 }

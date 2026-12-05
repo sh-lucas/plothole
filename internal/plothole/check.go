@@ -1,4 +1,4 @@
-package main
+package plothole
 
 import (
 	"bytes"
@@ -31,18 +31,20 @@ type CheckOpts struct {
 	Verbose     bool
 	Out         string
 	Timeout     time.Duration
-	Reach       int    // reachability search depth from initial states (0 = off)
-	ReachMax    int    // max states expanded by the search
-	Entries     string // regexp: only entrypoints whose key matches
-	Race        int    // reachable states used for the interleaving search (0 = off)
-	ArgVariants int    // max argument lists per entrypoint
-	NoLegal     bool   // skip phase 2 (one step from unreached legal pre-states)
+	Reach       int       // reachability search depth from initial states (0 = off)
+	ReachMax    int       // max states expanded by the search
+	Entries     string    // regexp: only entrypoints whose key matches
+	Race        int       // reachable states used for the interleaving search (0 = off)
+	ArgVariants int       // max argument lists per entrypoint
+	NoLegal     bool      // skip phase 2 (one step from unreached legal pre-states)
+	Stdout      io.Writer // report destination (default: os.Stdout)
+	Stderr      io.Writer // verbose progress destination (default: os.Stderr)
 }
 
-//go:embed harness_runtime.go.txt
+//go:embed templates/harness_runtime.go.txt
 var runtimeSrc string
 
-//go:embed registry.go.txt
+//go:embed templates/registry.go.txt
 var registrySrc string
 
 type plan struct {
@@ -209,6 +211,14 @@ func (a *Analysis) usesModernc() bool {
 // RunCheck checks each invariant against every relevant entrypoint from small legal pre-states.
 func RunCheck(a *Analysis, o CheckOpts) error {
 	t0 := time.Now()
+	stdout := o.Stdout
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	stderr := o.Stderr
+	if stderr == nil {
+		stderr = os.Stderr
+	}
 	if !a.usesModernc() {
 		return fmt.Errorf("POC limitation: the target must use modernc.org/sqlite")
 	}
@@ -371,7 +381,7 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 		return err
 	}
 	if o.Verbose {
-		fmt.Fprintf(os.Stderr, "generated harness in %s: %d wired entrypoints (%d unwired), %d actions, %d pre-states\n", work, len(h.entries), len(h.unwired), len(actions), len(seeds))
+		fmt.Fprintf(stderr, "generated harness in %s: %d wired entrypoints (%d unwired), %d actions, %d pre-states\n", work, len(h.entries), len(h.unwired), len(actions), len(seeds))
 	}
 	bin := filepath.Join(work, "plothole.test")
 	build := exec.Command("go", "test", "-c", "-vet=off", "-overlay", filepath.Join(work, "overlay.json"), "-o", bin, "./zzplothole/run")
@@ -393,7 +403,7 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 	run.Stdout = &runBuf
 	run.Stderr = &runBuf
 	if o.Verbose {
-		run.Stderr = io.MultiWriter(&runBuf, os.Stderr)
+		run.Stderr = io.MultiWriter(&runBuf, stderr)
 	}
 	err = run.Run()
 	runOut := runBuf.Bytes()
@@ -406,7 +416,7 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 	if err != nil {
 		return err
 	}
-	return report(os.Stdout, a, invs, space, seeds, actions, actEntry, h, rep, time.Since(t0), time.Since(tb))
+	return report(stdout, a, invs, space, seeds, actions, actEntry, h, rep, time.Since(t0), time.Since(tb))
 }
 
 func tail(s string, n int) string {
@@ -434,7 +444,11 @@ func (b *syncBuffer) Bytes() []byte {
 	return append([]byte(nil), b.buf.Bytes()...)
 }
 
-func cmdSeeds(a *Analysis, invFile string) error {
+// InspectSeeds enumerates the pre-state space for invFile and prints a summary to w.
+func InspectSeeds(w io.Writer, a *Analysis, invFile string) error {
+	if w == nil {
+		w = os.Stdout
+	}
 	invs, err := ParseInvariants(invFile)
 	if err != nil {
 		return err
@@ -454,18 +468,18 @@ func cmdSeeds(a *Analysis, invFile string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("root %s; catalog %v; completion %v\n", sp.Root, sp.Catalog, sp.Completion)
+	fmt.Fprintf(w, "root %s; catalog %v; completion %v\n", sp.Root, sp.Catalog, sp.Completion)
 	for _, ct := range sp.Tables {
 		var vs []string
 		for _, c := range ct.Vars {
 			vs = append(vs, c.Name)
 		}
-		fmt.Printf("  %-22s parent=%-12s depth=%d vars=%v tuples=%d\n", ct.T.Name, ct.Parent, ct.Depth, vs, len(ct.Tuples))
+		fmt.Fprintf(w, "  %-22s parent=%-12s depth=%d vars=%v tuples=%d\n", ct.T.Name, ct.Parent, ct.Depth, vs, len(ct.Tuples))
 	}
-	fmt.Printf("candidates %d legal %d kept %d initial %d truncated %v sampled %v in %s\n", sp.Candidates, sp.Legal, sp.Kept, sp.Initial, sp.Truncated, sp.Sampled, time.Since(t0).Round(time.Millisecond))
+	fmt.Fprintf(w, "candidates %d legal %d kept %d initial %d truncated %v sampled %v in %s\n", sp.Candidates, sp.Legal, sp.Kept, sp.Initial, sp.Truncated, sp.Sampled, time.Since(t0).Round(time.Millisecond))
 	if len(seeds) > 0 && os.Getenv("PLOTHOLE_SHOW") != "" {
 		for _, st := range seeds[len(seeds)/2].Stmts {
-			fmt.Println("   ", st)
+			fmt.Fprintln(w, "   ", st)
 		}
 	}
 	return nil

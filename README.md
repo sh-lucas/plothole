@@ -54,7 +54,7 @@ This exact runnable example lives in `testdata/orders/` and is verified by `Test
 Requires Go 1.27+ (matching `go.mod`).
 
 ```sh
-go install github.com/sh-lucas/plothole@v0.1.0
+go install github.com/sh-lucas/plothole/cmd/plothole@v0.1.0
 ```
 
 ## Usage

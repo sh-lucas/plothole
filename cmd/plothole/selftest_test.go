@@ -26,7 +26,8 @@ func TestToy(t *testing.T) {
 		t.Skip("builds and runs a harness")
 	}
 	bin := buildPlothole(t)
-	cmd := exec.Command(bin, "check", "-C", "testdata/toy", "-inv", "testdata/toy/invariants.sql", "-workers", "4")
+	toyDir := filepath.Join("..", "..", "testdata", "toy")
+	cmd := exec.Command(bin, "check", "-C", toyDir, "-inv", filepath.Join(toyDir, "invariants.sql"), "-workers", "4")
 	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -70,7 +71,8 @@ func TestOrdersExample(t *testing.T) {
 		t.Skip("builds and runs a harness")
 	}
 	bin := buildPlothole(t)
-	cmd := exec.Command(bin, "check", "-C", "testdata/orders", "-inv", "testdata/orders/invariants.sql", "-workers", "4")
+	ordersDir := filepath.Join("..", "..", "testdata", "orders")
+	cmd := exec.Command(bin, "check", "-C", ordersDir, "-inv", filepath.Join(ordersDir, "invariants.sql"), "-workers", "4")
 	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod")
 	out, err := cmd.CombinedOutput()
 	if err != nil {

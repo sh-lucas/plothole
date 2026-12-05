@@ -3,11 +3,11 @@ default:
 
 # Build the plothole binary
 build:
-    go build -o plothole .
+    go build -o plothole ./cmd/plothole
 
 # Install plothole into GOBIN
 install:
-    go install .
+    go install ./cmd/plothole
 
 # Run all unit and integration tests
 test:
@@ -23,12 +23,12 @@ vet:
 
 # Run plothole check against any Go + sqlc module
 check dir inv *args:
-    go run . check -C {{quote(dir)}} -inv {{quote(inv)}} {{args}}
+    go run ./cmd/plothole check -C {{quote(dir)}} -inv {{quote(inv)}} {{args}}
 
 # Run the README orders example
 check-orders *args:
-    go run . check -C testdata/orders -inv testdata/orders/invariants.sql {{args}}
+    go run ./cmd/plothole check -C testdata/orders -inv testdata/orders/invariants.sql {{args}}
 
 # Run the toy self-test fixture
 check-toy *args:
-    go run . check -C testdata/toy -inv testdata/toy/invariants.sql {{args}}
+    go run ./cmd/plothole check -C testdata/toy -inv testdata/toy/invariants.sql {{args}}

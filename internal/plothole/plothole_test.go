@@ -1,4 +1,4 @@
-package main
+package plothole
 
 import (
 	"bytes"
@@ -166,7 +166,8 @@ func TestSyncBufferConcurrent(t *testing.T) {
 }
 
 func TestRunCheckOnlyNoMatch(t *testing.T) {
-	p, err := LoadProject("testdata/toy")
+	toyDir := filepath.Join("..", "..", "testdata", "toy")
+	p, err := LoadProject(toyDir)
 	if err != nil {
 		t.Fatalf("LoadProject: %v", err)
 	}
@@ -175,7 +176,7 @@ func TestRunCheckOnlyNoMatch(t *testing.T) {
 		t.Fatalf("Analyze: %v", err)
 	}
 	err = RunCheck(a, CheckOpts{
-		InvFile: "testdata/toy/invariants.sql",
+		InvFile: filepath.Join(toyDir, "invariants.sql"),
 		Only:    "does_not_exist",
 	})
 	if err == nil || !strings.Contains(err.Error(), "no invariants matched") {
