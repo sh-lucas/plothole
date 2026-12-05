@@ -37,8 +37,8 @@ type Schema struct {
 var reCheckIn = regexp.MustCompile(`(?is)CHECK\s*\(\s*"?(\w+)"?\s+IN\s*\(([^()]*)\)\s*\)`)
 
 // LoadSchema applies the schema files to an in-memory SQLite and introspects it.
-func LoadSchema(files []string) (schema *Schema, db *sql.DB, err error) {
-	db, err = sql.Open("sqlite", ":memory:")
+func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
+	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		return nil, nil, err
 	}
