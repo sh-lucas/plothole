@@ -249,7 +249,7 @@ func plotholeStmtKind(q string) (kind, label string) {
 		kind = "rollback"
 	case strings.HasPrefix(up, "INSERT"), strings.HasPrefix(up, "UPDATE"), strings.HasPrefix(up, "DELETE"), strings.HasPrefix(up, "REPLACE"):
 		kind = "write"
-	case strings.HasPrefix(up, "WITH") && (strings.Contains(up, "INSERT ") || strings.Contains(up, "UPDATE ") || strings.Contains(up, "DELETE ")):
+	case strings.HasPrefix(up, "WITH") && plotholeWriteRe.MatchString(s):
 		kind = "write"
 	}
 	if label == "" {
@@ -333,7 +333,11 @@ func plotholeDriverIDs(q driver.QueryerContext, sqlText string) []string {
 		return nil
 	}
 	defer rows.Close()
-	vals := make([]driver.Value, len(rows.Columns()))
+	cols := rows.Columns()
+	if len(cols) == 0 {
+		return nil
+	}
+	vals := make([]driver.Value, len(cols))
 	var out []string
 	for len(out) < 5 {
 		if err := rows.Next(vals); err != nil {
@@ -507,6 +511,46 @@ func (s *plotholeStmt) Query(args []driver.Value) (driver.Rows, error) {
 	return r, err
 }
 
+func (s *plotholeStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	s.c.yield(ctx)
+	kind := s.c.note(s.q)
+	var r driver.Result
+	var err error
+	if ec, ok := s.s.(driver.StmtExecContext); ok {
+		r, err = ec.ExecContext(ctx, args)
+	} else {
+		vals := make([]driver.Value, len(args))
+		for i, a := range args {
+			vals[i] = a.Value
+		}
+		r, err = s.s.Exec(vals) //nolint
+	}
+	if err == nil {
+		s.c.after(kind)
+	}
+	return r, err
+}
+
+func (s *plotholeStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	s.c.yield(ctx)
+	kind := s.c.note(s.q)
+	var r driver.Rows
+	var err error
+	if qc, ok := s.s.(driver.StmtQueryContext); ok {
+		r, err = qc.QueryContext(ctx, args)
+	} else {
+		vals := make([]driver.Value, len(args))
+		for i, a := range args {
+			vals[i] = a.Value
+		}
+		r, err = s.s.Query(vals) //nolint
+	}
+	if err == nil && kind != "read" {
+		return &plotholeRows{Rows: r, c: s.c, kind: kind}, nil
+	}
+	return r, err
+}
+
 // ---- state handling ----
 
 func plotholeDBIDs(db *sql.DB, q string) []string {
@@ -516,6 +560,9 @@ func plotholeDBIDs(db *sql.DB, q string) []string {
 	}
 	defer rows.Close()
 	cols, _ := rows.Columns()
+	if len(cols) == 0 {
+		return nil
+	}
 	var out []string
 	for rows.Next() && len(out) < 5 {
 		vals := make([]any, len(cols))
@@ -831,6 +878,7 @@ func (env *plotholeEnv) reset(wk *plotholeWorker) error {
 	r.log = nil
 	r.viol = nil
 	r.pre = map[string]bool{}
+	r.yieldN, r.yieldAt, r.paused, r.resume = 0, 0, nil, nil
 	var tabs []string
 	for t := range r.dirty {
 		tabs = append(tabs, t)
@@ -1288,6 +1336,7 @@ func TestPlothole(t *testing.T) {
 			}
 			if len(r.out.Viol) > 0 {
 				st.Viol++
+				emit := false
 				for _, v := range r.out.Viol {
 					k := fmt.Sprintf("%s|%d", v.Inv, j.action)
 					violCount[k]++
@@ -1301,10 +1350,13 @@ func TestPlothole(t *testing.T) {
 					}
 					if violSeen[ek] < maxEx {
 						violSeen[ek]++
-						o := r.out
-						o.Type = "viol"
-						enc.Encode(o)
+						emit = true
 					}
+				}
+				if emit {
+					o := r.out
+					o.Type = "viol"
+					enc.Encode(o)
 				}
 			}
 			if r.changed {
@@ -1488,8 +1540,12 @@ func TestPlothole(t *testing.T) {
 					}
 					results[i], oks[i] = env.runPair(w+1, jobs[i].node, jobs[i].a, jobs[i].b, jobs[i].k)
 					if oks[i] && len(results[i].Viol) > 0 {
-						ab, _ := env.runPair(w+1, jobs[i].node, jobs[i].a, jobs[i].b, 0)
-						ba, _ := env.runPair(w+1, jobs[i].node, jobs[i].b, jobs[i].a, 0)
+						ab, okAB := env.runPair(w+1, jobs[i].node, jobs[i].a, jobs[i].b, 0)
+						ba, okBA := env.runPair(w+1, jobs[i].node, jobs[i].b, jobs[i].a, 0)
+						if !okAB || !okBA {
+							oks[i] = false
+							continue
+						}
 						seqBad := map[string]bool{}
 						for _, v := range append(ab.Viol, ba.Viol...) {
 							seqBad[v.Inv] = true
@@ -1522,12 +1578,16 @@ func TestPlothole(t *testing.T) {
 			if len(r.Viol) == 0 || r.Seq {
 				continue
 			}
+			emit := false
 			for _, v := range r.Viol {
 				k := fmt.Sprintf("%s|%d|%d", v.Inv, r.Action, r.B)
 				raceSeen[k]++
 				if raceSeen[k] <= 2 {
-					enc.Encode(r)
+					emit = true
 				}
+			}
+			if emit {
+				enc.Encode(r)
 			}
 		}
 	}
