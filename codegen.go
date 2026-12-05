@@ -1,0 +1,634 @@
+package main
+
+import (
+	"fmt"
+	"go/constant"
+	"go/token"
+	"go/types"
+	"regexp"
+	"sort"
+	"strings"
+
+	"golang.org/x/tools/go/ssa"
+	"golang.org/x/tools/go/ssa/ssautil"
+)
+
+// codeGen writes Go source that lives inside one target package (pkg) and builds
+// receivers, context values and arguments for its entrypoints.
+type codeGen struct {
+	a       *Analysis
+	pkg     *types.Package
+	imports map[string]string // path -> alias
+	stack   map[string]bool
+	notes   []string
+}
+
+func newCodeGen(a *Analysis, pkg *types.Package) *codeGen {
+	return &codeGen{a: a, pkg: pkg, imports: map[string]string{}, stack: map[string]bool{}}
+}
+
+func (g *codeGen) alias(path, name string) string {
+	if a, ok := g.imports[path]; ok {
+		return a
+	}
+	used := map[string]bool{}
+	for _, a := range g.imports {
+		used[a] = true
+	}
+	a := "zz" + name
+	for i := 2; used[a]; i++ {
+		a = fmt.Sprintf("zz%s%d", name, i)
+	}
+	g.imports[path] = a
+	return a
+}
+
+func (g *codeGen) qual(p *types.Package) string {
+	if p == nil || p == g.pkg {
+		return ""
+	}
+	return g.alias(p.Path(), p.Name())
+}
+
+func (g *codeGen) typeStr(t types.Type) string { return types.TypeString(t, g.qual) }
+
+// canImport applies Go's internal-package rule (from may import to).
+func canImport(from, to string) bool {
+	segs := strings.Split(to, "/")
+	for i := len(segs) - 1; i >= 0; i-- {
+		if segs[i] == "internal" {
+			parent := strings.Join(segs[:i], "/")
+			return from == parent || strings.HasPrefix(from, parent+"/")
+		}
+	}
+	return true
+}
+
+func (g *codeGen) pkgOK(p *types.Package) bool {
+	return p == nil || p == g.pkg || (p.Name() != "main" && canImport(g.pkg.Path(), p.Path()))
+}
+
+func (g *codeGen) objOK(o types.Object) bool {
+	if o.Pkg() == nil || o.Pkg() == g.pkg {
+		return true
+	}
+	return o.Exported() && g.pkgOK(o.Pkg())
+}
+
+// typeOK says whether t can be written in g.pkg.
+func (g *codeGen) typeOK(t types.Type) bool {
+	switch t := t.(type) {
+	case *types.Basic:
+		return t.Kind() != types.UnsafePointer && t.Info()&types.IsUntyped == 0
+	case *types.Alias:
+		return g.typeOK(types.Unalias(t))
+	case *types.Named:
+		if !g.objOK(t.Obj()) {
+			return false
+		}
+		if ta := t.TypeArgs(); ta != nil {
+			for i := 0; i < ta.Len(); i++ {
+				if !g.typeOK(ta.At(i)) {
+					return false
+				}
+			}
+		}
+		return true
+	case *types.Pointer:
+		return g.typeOK(t.Elem())
+	case *types.Slice:
+		return g.typeOK(t.Elem())
+	case *types.Array:
+		return g.typeOK(t.Elem())
+	case *types.Map:
+		return g.typeOK(t.Key()) && g.typeOK(t.Elem())
+	case *types.Chan:
+		return g.typeOK(t.Elem())
+	case *types.Signature:
+		for _, tp := range []*types.Tuple{t.Params(), t.Results()} {
+			for i := 0; i < tp.Len(); i++ {
+				if !g.typeOK(tp.At(i).Type()) {
+					return false
+				}
+			}
+		}
+		return t.TypeParams() == nil
+	case *types.Struct:
+		for i := 0; i < t.NumFields(); i++ {
+			f := t.Field(i)
+			if (!f.Exported() && f.Pkg() != g.pkg) || !g.typeOK(f.Type()) {
+				return false
+			}
+		}
+		return true
+	case *types.Interface:
+		for i := 0; i < t.NumMethods(); i++ {
+			m := t.Method(i)
+			if !m.Exported() && m.Pkg() != g.pkg {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isNamedT(t types.Type, pkg, name string) bool {
+	n, ok := types.Unalias(t).(*types.Named)
+	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == pkg && n.Obj().Name() == name
+}
+
+func isSQLDB(t types.Type) bool {
+	p, ok := t.(*types.Pointer)
+	return ok && isNamedT(p.Elem(), "database/sql", "DB")
+}
+
+func isError(t types.Type) bool { return types.Identical(t, types.Universe.Lookup("error").Type()) }
+
+// res is a generated expression.
+type res struct {
+	expr    string
+	db      bool // the value holds the database
+	nonzero bool // something meaningful was built (not a zero value)
+}
+
+var safeImpl = regexp.MustCompile(`(?i)(log|noop|nop|fake|mem|stub|null|discard|dummy|test)`)
+
+func (g *codeGen) sqlDBType() types.Type {
+	for _, pk := range g.a.Prog.AllPackages() {
+		if pk.Pkg.Path() == "database/sql" {
+			if o := pk.Pkg.Scope().Lookup("DB"); o != nil {
+				return types.NewPointer(o.Type())
+			}
+		}
+	}
+	return nil
+}
+
+// resolve builds a value of type t for service wiring (receivers and their collaborators).
+func (g *codeGen) resolve(t types.Type, depth int) (res, bool) {
+	t = types.Unalias(t)
+	if isSQLDB(t) {
+		return res{"db", true, true}, true
+	}
+	if isContext(t) {
+		return res{"ctx", false, true}, true
+	}
+	if p, ok := t.(*types.Pointer); ok && isNamedT(p.Elem(), "time", "Location") {
+		return res{g.alias("time", "time") + ".Local", false, true}, true
+	}
+	if depth > 6 || !g.typeOK(t) {
+		return res{}, false
+	}
+	key := types.TypeString(t, nil)
+	if g.stack[key] {
+		return res{}, false
+	}
+	g.stack[key] = true
+	defer delete(g.stack, key)
+	switch u := t.Underlying().(type) {
+	case *types.Interface:
+		if dbT := g.sqlDBType(); dbT != nil && types.Implements(dbT, u) && u.NumMethods() > 0 {
+			return res{"db", true, true}, true
+		}
+		if u.NumMethods() == 0 {
+			return res{"nil", false, false}, true
+		}
+		// an implementation that needs no error-returning constructor, safest names first
+		for _, c := range g.implementers(u) {
+			if r, ok := g.resolve(c, depth+1); ok && r.expr != "nil" && !strings.Contains(r.expr, ".First(") {
+				r.nonzero = true
+				return r, true
+			}
+		}
+		for _, c := range g.implementers(u) {
+			if r, ok := g.resolve(c, depth+1); ok && r.nonzero {
+				return r, true
+			}
+		}
+		return res{"nil", false, false}, true
+	case *types.Signature:
+		return g.funcStub(u), true
+	case *types.Map:
+		return res{g.typeStr(t) + "{}", false, true}, true
+	case *types.Pointer:
+		if n, ok := types.Unalias(u.Elem()).(*types.Named); ok {
+			if _, isStruct := n.Underlying().(*types.Struct); isStruct {
+				if r, ok := g.construct(n, true, depth); ok {
+					return r, true
+				}
+				if r, ok := g.literal(n, depth); ok {
+					r.expr = "&" + r.expr
+					return r, true
+				}
+			}
+		}
+		return res{"nil", false, false}, true
+	case *types.Struct:
+		if n, ok := t.(*types.Named); ok {
+			if r, ok := g.construct(n, false, depth); ok {
+				return r, true
+			}
+			return g.literal(n, depth)
+		}
+		return res{g.typeStr(t) + "{}", false, false}, true
+	}
+	return res{"*new(" + g.typeStr(t) + ")", false, false}, true
+}
+
+// implementers lists module types (value or pointer) implementing iface, safest first.
+func (g *codeGen) implementers(iface *types.Interface) []types.Type {
+	type cand struct {
+		t    types.Type
+		safe bool
+		name string
+	}
+	var cs []cand
+	for _, n := range g.a.modNamed {
+		if n.TypeParams() != nil || !g.objOK(n.Obj()) {
+			continue
+		}
+		for _, t := range []types.Type{n, types.NewPointer(n)} {
+			if types.Implements(t, iface) {
+				cs = append(cs, cand{t, safeImpl.MatchString(n.Obj().Name()), n.Obj().Pkg().Path() + "." + n.Obj().Name()})
+				break
+			}
+		}
+	}
+	sort.SliceStable(cs, func(i, j int) bool {
+		if cs[i].safe != cs[j].safe {
+			return cs[i].safe
+		}
+		return cs[i].name < cs[j].name
+	})
+	out := make([]types.Type, len(cs))
+	for i, c := range cs {
+		out[i] = c.t
+	}
+	return out
+}
+
+func (g *codeGen) funcStub(sig *types.Signature) res {
+	if sig.Params().Len() == 0 && sig.Results().Len() == 1 && isNamedT(sig.Results().At(0).Type(), "time", "Time") {
+		return res{g.alias("time", "time") + ".Now", false, true}
+	}
+	var ps, rs, zs []string
+	for i := 0; i < sig.Params().Len(); i++ {
+		pt := sig.Params().At(i).Type()
+		s := g.typeStr(pt)
+		if sig.Variadic() && i == sig.Params().Len()-1 {
+			s = "..." + g.typeStr(pt.(*types.Slice).Elem())
+		}
+		ps = append(ps, "_ "+s)
+	}
+	for i := 0; i < sig.Results().Len(); i++ {
+		s := g.typeStr(sig.Results().At(i).Type())
+		rs = append(rs, s)
+		zs = append(zs, "*new("+s+")")
+	}
+	out := "func(" + strings.Join(ps, ", ") + ")"
+	switch len(rs) {
+	case 0:
+		out += " {}"
+	case 1:
+		out += " " + rs[0] + " { return " + zs[0] + " }"
+	default:
+		out += " (" + strings.Join(rs, ", ") + ") { return " + strings.Join(zs, ", ") + " }"
+	}
+	return res{out, false, true}
+}
+
+// construct calls a constructor of n from its package: results (n|*n) or (n|*n, error).
+func (g *codeGen) construct(n *types.Named, wantPtr bool, depth int) (res, bool) {
+	pkg := n.Obj().Pkg()
+	if pkg == nil || !g.pkgOK(pkg) {
+		return res{}, false
+	}
+	type cand struct {
+		f      *types.Func
+		ptr    bool
+		hasErr bool
+		hasDB  bool
+	}
+	var cs []cand
+	for _, name := range pkg.Scope().Names() {
+		f, ok := pkg.Scope().Lookup(name).(*types.Func)
+		if !ok || !g.objOK(f) {
+			continue
+		}
+		sig := f.Type().(*types.Signature)
+		if sig.TypeParams() != nil || sig.Results().Len() == 0 || sig.Results().Len() > 2 {
+			continue
+		}
+		if sig.Results().Len() == 2 && !isError(sig.Results().At(1).Type()) {
+			continue
+		}
+		r0 := types.Unalias(sig.Results().At(0).Type())
+		ptr := false
+		if p, ok := r0.(*types.Pointer); ok {
+			r0, ptr = types.Unalias(p.Elem()), true
+		}
+		if !types.Identical(r0, n) || (ptr && !wantPtr) {
+			continue
+		}
+		c := cand{f: f, ptr: ptr, hasErr: sig.Results().Len() == 2}
+		for i := 0; i < sig.Params().Len(); i++ {
+			if isSQLDB(sig.Params().At(i).Type()) {
+				c.hasDB = true
+			}
+		}
+		cs = append(cs, c)
+	}
+	sort.SliceStable(cs, func(i, j int) bool {
+		if cs[i].hasDB != cs[j].hasDB {
+			return cs[i].hasDB
+		}
+		pi, pj := cs[i].f.Type().(*types.Signature).Params().Len(), cs[j].f.Type().(*types.Signature).Params().Len()
+		if pi != pj {
+			return pi < pj
+		}
+		return cs[i].f.Name() < cs[j].f.Name()
+	})
+	for _, c := range cs {
+		sig := c.f.Type().(*types.Signature)
+		var args []string
+		r := res{nonzero: true}
+		ok := true
+		for i := 0; i < sig.Params().Len(); i++ {
+			if sig.Variadic() && i == sig.Params().Len()-1 {
+				break
+			}
+			pr, pok := g.resolve(sig.Params().At(i).Type(), depth+1)
+			if !pok {
+				ok = false
+				break
+			}
+			r.db = r.db || pr.db
+			args = append(args, pr.expr)
+		}
+		if !ok {
+			continue
+		}
+		call := g.qual(pkg)
+		if call != "" {
+			call += "."
+		}
+		call += c.f.Name() + "(" + strings.Join(args, ", ") + ")"
+		if c.hasErr {
+			call = g.alias(g.regPath(), "archsem") + ".First(" + call + ")"
+		}
+		if wantPtr && !c.ptr {
+			call = g.alias(g.regPath(), "archsem") + ".Ptr(" + call + ")"
+		}
+		r.expr = call
+		return r, true
+	}
+	return res{}, false
+}
+
+func (g *codeGen) regPath() string { return g.a.P.ModulePath + "/zzarchsem" }
+
+// literal builds n{...} filling the fields that matter for wiring.
+func (g *codeGen) literal(n *types.Named, depth int) (res, bool) {
+	st := n.Underlying().(*types.Struct)
+	r := res{}
+	var fields []string
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if !f.Exported() && n.Obj().Pkg() != g.pkg {
+			continue
+		}
+		if f.Embedded() && !f.Exported() && n.Obj().Pkg() != g.pkg {
+			continue
+		}
+		fr, ok := g.resolve(f.Type(), depth+1)
+		if !ok || !fr.nonzero {
+			continue
+		}
+		ft := types.Unalias(f.Type())
+		fill := fr.db
+		switch ft.Underlying().(type) {
+		case *types.Interface, *types.Signature, *types.Map:
+			fill = true
+		case *types.Struct:
+			fill = true
+		case *types.Pointer:
+			if isNamedT(ft.(*types.Pointer).Elem(), "time", "Location") {
+				fill = true
+			}
+		}
+		if !fill {
+			continue
+		}
+		r.db = r.db || fr.db
+		fields = append(fields, f.Name()+": "+fr.expr)
+	}
+	r.nonzero = len(fields) > 0 || st.NumFields() == 0
+	r.expr = g.typeStr(n) + "{" + strings.Join(fields, ", ") + "}"
+	return r, true
+}
+
+// value builds a plausible non-zero value for context data (who is calling, etc.).
+func (g *codeGen) value(t types.Type, depth int) (string, bool) {
+	t = types.Unalias(t)
+	if depth > 4 || !g.typeOK(t) {
+		return "", false
+	}
+	if n, ok := t.(*types.Named); ok {
+		if b, ok := n.Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
+			if cs := namedConsts(n); len(cs) > 0 {
+				return g.constExpr(cs[0]), true
+			}
+		}
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		switch {
+		case u.Info()&types.IsInteger != 0:
+			return g.typeStr(t) + "(1)", true
+		case u.Info()&types.IsString != 0:
+			return "*new(" + g.typeStr(t) + ")", true
+		}
+		return "*new(" + g.typeStr(t) + ")", true
+	case *types.Pointer:
+		v, ok := g.value(u.Elem(), depth+1)
+		if !ok {
+			return "nil", true
+		}
+		return g.alias(g.regPath(), "archsem") + ".Ptr(" + v + ")", true
+	case *types.Struct:
+		var fields []string
+		for i := 0; i < u.NumFields(); i++ {
+			f := u.Field(i)
+			if !f.Exported() && f.Pkg() != g.pkg {
+				continue
+			}
+			v, ok := g.value(f.Type(), depth+1)
+			if !ok || strings.HasPrefix(v, "*new(") || v == "nil" {
+				continue
+			}
+			fields = append(fields, f.Name()+": "+v)
+		}
+		return g.typeStr(t) + "{" + strings.Join(fields, ", ") + "}", true
+	}
+	return "*new(" + g.typeStr(t) + ")", true
+}
+
+func (g *codeGen) constExpr(c *types.Const) string {
+	q := g.qual(c.Pkg())
+	if q != "" {
+		return q + "." + c.Name()
+	}
+	return c.Name()
+}
+
+// namedConsts lists the package constants of exactly type n, in declaration order.
+func namedConsts(n *types.Named) []*types.Const {
+	pkg := n.Obj().Pkg()
+	if pkg == nil {
+		return nil
+	}
+	var out []*types.Const
+	for _, name := range pkg.Scope().Names() {
+		if c, ok := pkg.Scope().Lookup(name).(*types.Const); ok && types.Identical(c.Type(), n) {
+			out = append(out, c)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Pos() < out[j].Pos() })
+	return out
+}
+
+// ctxKey is a context key the module reads: ctx.Value(Key).(T).
+type ctxKey struct {
+	Pkg   *types.Package
+	Key   types.Type
+	Const constant.Value
+	T     types.Type
+	Pos   string
+}
+
+// ctxKeys finds ctx.Value(k).(T) in module code where k is a constant of a module type.
+func (a *Analysis) ctxKeys() []ctxKey {
+	seen := map[string]bool{}
+	var out []ctxKey
+	for fn := range ssautil.AllFunctions(a.Prog) {
+		if !a.isModFn(fn) {
+			continue
+		}
+		for _, b := range fn.Blocks {
+			for _, ins := range b.Instrs {
+				call, ok := ins.(*ssa.Call)
+				if !ok || !call.Call.IsInvoke() || call.Call.Method.Name() != "Value" || !isContext(call.Call.Value.Type()) || len(call.Call.Args) != 1 {
+					continue
+				}
+				mi, ok := call.Call.Args[0].(*ssa.MakeInterface)
+				if !ok {
+					continue
+				}
+				k, ok := mi.X.(*ssa.Const)
+				if !ok {
+					continue
+				}
+				kn, ok := types.Unalias(k.Type()).(*types.Named)
+				if !ok || kn.Obj().Pkg() == nil {
+					continue
+				}
+				kp := kn.Obj().Pkg().Path()
+				if kp != a.P.ModulePath && !strings.HasPrefix(kp, a.P.ModulePath+"/") {
+					continue
+				}
+				for _, ref := range *call.Referrers() {
+					ta, ok := ref.(*ssa.TypeAssert)
+					if !ok {
+						continue
+					}
+					id := types.TypeString(kn, nil) + "|" + k.String() + "|" + types.TypeString(ta.AssertedType, nil)
+					if seen[id] {
+						continue
+					}
+					seen[id] = true
+					out = append(out, ctxKey{Pkg: kn.Obj().Pkg(), Key: kn, Const: k.Value, T: ta.AssertedType, Pos: a.pos(call.Pos())})
+				}
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Pos < out[j].Pos })
+	return out
+}
+
+func (g *codeGen) keyExpr(k ctxKey) (string, bool) {
+	if !g.typeOK(k.Key) {
+		return "", false
+	}
+	if _, ok := k.Key.Underlying().(*types.Struct); ok {
+		return g.typeStr(k.Key) + "{}", true
+	}
+	if k.Const == nil {
+		return "*new(" + g.typeStr(k.Key) + ")", true
+	}
+	return g.typeStr(k.Key) + "(" + k.Const.ExactString() + ")", true
+}
+
+// entryWrapper is the registration of one entrypoint.
+func (g *codeGen) entryWrapper(e *Entry) (string, error) {
+	sig := e.Method.Type().(*types.Signature)
+	reg := g.alias(g.regPath(), "archsem")
+	rr, ok := g.resolve(types.NewPointer(e.Recv), 0)
+	if !ok || rr.expr == "nil" {
+		return "", fmt.Errorf("cannot build receiver %s", e.Recv.Obj().Name())
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\t%s.Register(%q, func(ctx %s.Context, db *%s.DB, args []%s.RawMessage) error {\n",
+		reg, e.Key, g.alias("context", "context"), g.alias("database/sql", "sql"), g.alias("encoding/json", "json"))
+	var call []string
+	for i := 0; i < sig.Params().Len(); i++ {
+		pt := sig.Params().At(i).Type()
+		if i == 0 && isContext(pt) {
+			call = append(call, reg+".Ctx(ctx, db)")
+			continue
+		}
+		if !g.typeOK(pt) {
+			return "", fmt.Errorf("param %d type %s not expressible", i, pt)
+		}
+		v := fmt.Sprintf("a%d", i)
+		ts := g.typeStr(pt)
+		if sig.Variadic() && i == sig.Params().Len()-1 {
+			fmt.Fprintf(&b, "\t\tvar %s %s\n", v, ts)
+			v += "..."
+		} else {
+			fmt.Fprintf(&b, "\t\tvar %s %s\n", v, ts)
+		}
+		fmt.Fprintf(&b, "\t\tif err := %s.Decode(args, %d, &a%d); err != nil {\n\t\t\treturn err\n\t\t}\n", reg, i-1, i)
+		call = append(call, v)
+	}
+	fmt.Fprintf(&b, "\t\trecv := %s\n", rr.expr)
+	inv := fmt.Sprintf("recv.%s(%s)", e.Method.Name(), strings.Join(call, ", "))
+	if sig.Results().Len() == 0 {
+		fmt.Fprintf(&b, "\t\t%s\n\t\treturn nil\n", inv)
+	} else {
+		fmt.Fprintf(&b, "\t\treturn %s.Result(%s)\n", reg, inv)
+	}
+	b.WriteString("\t})\n")
+	return b.String(), nil
+}
+
+func (g *codeGen) file(body string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "// Code generated by archsem. DO NOT EDIT.\n\npackage %s\n\nimport (\n", g.pkg.Name())
+	paths := make([]string, 0, len(g.imports))
+	for p := range g.imports {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		if strings.Contains(body, g.imports[p]+".") {
+			fmt.Fprintf(&b, "\t%s %q\n", g.imports[p], p)
+		}
+	}
+	b.WriteString(")\n\nfunc init() {\n")
+	b.WriteString(body)
+	b.WriteString("}\n")
+	return b.String()
+}
+
+var _ = token.NoPos

@@ -1,0 +1,9 @@
+/plothole
+/archsem
+*.test
+*.out
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+.DS_Store

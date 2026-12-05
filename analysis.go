@@ -1,0 +1,362 @@
+package main
+
+import (
+	"fmt"
+	"go/constant"
+	"go/token"
+	"go/types"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+
+	"golang.org/x/tools/go/packages"
+	"golang.org/x/tools/go/ssa"
+	"golang.org/x/tools/go/ssa/ssautil"
+)
+
+type Analysis struct {
+	P        *Project
+	Prog     *ssa.Program
+	Pkgs     []*packages.Package
+	ModPkgs  []*ssa.Package
+	GenPkgs  map[string]bool
+	QueryFns map[*ssa.Function]*Query
+	Entries  []*Entry
+	modNamed []*types.Named
+	rawQ     map[string]*Query
+	consts   []*types.Const // module package-level untyped/basic string constants
+}
+
+// Site is a call of a query from module code.
+type Site struct {
+	Query *Query
+	Pos   string
+	Fn    string
+}
+
+type Entry struct {
+	Key       string
+	Fn        *ssa.Function
+	Recv      *types.Named
+	Method    *types.Func
+	Pkg       *types.Package
+	Writes    map[string]*Query
+	Reads     map[string]*Query
+	Sites     []Site
+	StrConsts map[string]bool
+	Reach     []*ssa.Function
+}
+
+func pinGoToolchain() {
+	if gr := runtime.GOROOT(); gr != "" {
+		goBin := filepath.Join(gr, "bin")
+		if _, err := os.Stat(filepath.Join(goBin, "go")); err == nil {
+			_ = os.Setenv("GOROOT", gr)
+			_ = os.Setenv("PATH", goBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		}
+	}
+}
+
+func Analyze(p *Project) (*Analysis, error) {
+	pinGoToolchain()
+	cfg := &packages.Config{
+		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports |
+			packages.NeedDeps | packages.NeedTypes | packages.NeedSyntax | packages.NeedTypesInfo | packages.NeedModule,
+		Dir:   p.Dir,
+		Tests: false,
+	}
+	pkgs, err := packages.Load(cfg, "./...")
+	if err != nil {
+		return nil, err
+	}
+	var errs []string
+	packages.Visit(pkgs, nil, func(pk *packages.Package) {
+		for _, e := range pk.Errors {
+			errs = append(errs, e.Error())
+		}
+	})
+	if len(errs) > 0 {
+		return nil, fmt.Errorf("package errors: %s", strings.Join(errs[:min(5, len(errs))], "; "))
+	}
+	prog, ssaPkgs := ssautil.AllPackages(pkgs, ssa.InstantiateGenerics)
+	prog.Build()
+	a := &Analysis{P: p, Prog: prog, Pkgs: pkgs, GenPkgs: map[string]bool{}, QueryFns: map[*ssa.Function]*Query{}, rawQ: map[string]*Query{}}
+	for _, s := range p.Sets {
+		a.GenPkgs[s.PkgPath] = true
+	}
+	for _, sp := range ssaPkgs {
+		if sp == nil {
+			continue
+		}
+		path := sp.Pkg.Path()
+		if a.GenPkgs[path] {
+			// map generated methods to queries
+			for _, m := range sp.Members {
+				t, ok := m.(*ssa.Type)
+				if !ok {
+					continue
+				}
+				named, ok := t.Type().(*types.Named)
+				if !ok {
+					continue
+				}
+				ms := prog.MethodSets.MethodSet(types.NewPointer(named))
+				for i := 0; i < ms.Len(); i++ {
+					fn := prog.MethodValue(ms.At(i))
+					if fn == nil {
+						continue
+					}
+					if q := p.Queries[path+"."+fn.Name()]; q != nil {
+						a.QueryFns[fn] = q
+					}
+				}
+			}
+			continue
+		}
+		if path == p.ModulePath || strings.HasPrefix(path, p.ModulePath+"/") {
+			a.ModPkgs = append(a.ModPkgs, sp)
+			for _, m := range sp.Members {
+				if t, ok := m.(*ssa.Type); ok {
+					if n, ok := t.Type().(*types.Named); ok {
+						if _, isIface := n.Underlying().(*types.Interface); !isIface {
+							a.modNamed = append(a.modNamed, n)
+						}
+					}
+				}
+			}
+		}
+	}
+	sort.Slice(a.ModPkgs, func(i, j int) bool { return a.ModPkgs[i].Pkg.Path() < a.ModPkgs[j].Pkg.Path() })
+	for _, sp := range a.ModPkgs {
+		sc := sp.Pkg.Scope()
+		for _, n := range sc.Names() {
+			if c, ok := sc.Lookup(n).(*types.Const); ok && c.Val().Kind() == constant.String {
+				if _, named := types.Unalias(c.Type()).(*types.Named); !named {
+					a.consts = append(a.consts, c)
+				}
+			}
+		}
+	}
+	a.findEntries()
+	return a, nil
+}
+
+func (a *Analysis) isModFn(fn *ssa.Function) bool {
+	if fn == nil {
+		return false
+	}
+	if fn.Pkg == nil {
+		if fn.Origin() != nil {
+			return a.isModFn(fn.Origin())
+		}
+		if fn.Parent() != nil {
+			return a.isModFn(fn.Parent())
+		}
+		return false
+	}
+	path := fn.Pkg.Pkg.Path()
+	if a.GenPkgs[path] {
+		return false
+	}
+	return path == a.P.ModulePath || strings.HasPrefix(path, a.P.ModulePath+"/")
+}
+
+func isContext(t types.Type) bool {
+	n, ok := t.(*types.Named)
+	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "context" && n.Obj().Name() == "Context"
+}
+
+func (a *Analysis) findEntries() {
+	for _, sp := range a.ModPkgs {
+		names := sp.Pkg.Scope().Names()
+		for _, name := range names {
+			tn, ok := sp.Pkg.Scope().Lookup(name).(*types.TypeName)
+			if !ok || tn.IsAlias() {
+				continue
+			}
+			named, ok := tn.Type().(*types.Named)
+			if !ok {
+				continue
+			}
+			if _, isIface := named.Underlying().(*types.Interface); isIface {
+				continue
+			}
+			ms := a.Prog.MethodSets.MethodSet(types.NewPointer(named))
+			for i := 0; i < ms.Len(); i++ {
+				sel := ms.At(i)
+				m := sel.Obj().(*types.Func)
+				if !m.Exported() || m.Pkg() != sp.Pkg {
+					continue
+				}
+				sig := m.Type().(*types.Signature)
+				if sig.Params().Len() == 0 || !isContext(sig.Params().At(0).Type()) {
+					continue
+				}
+				fn := a.Prog.FuncValue(m)
+				if fn == nil || fn.Blocks == nil {
+					continue
+				}
+				e := &Entry{Fn: fn, Recv: named, Method: m, Pkg: sp.Pkg,
+					Key: fmt.Sprintf("%s.%s.%s", sp.Pkg.Name(), named.Obj().Name(), m.Name())}
+				a.reach(e)
+				if len(e.Writes) > 0 {
+					a.Entries = append(a.Entries, e)
+				}
+			}
+		}
+	}
+	sort.Slice(a.Entries, func(i, j int) bool { return a.Entries[i].Key < a.Entries[j].Key })
+}
+
+// implementations returns module methods named `name` on types implementing iface.
+func (a *Analysis) implementations(iface *types.Interface, name string) []*ssa.Function {
+	var out []*ssa.Function
+	for _, n := range a.modNamed {
+		for _, t := range []types.Type{n, types.NewPointer(n)} {
+			if types.Implements(t, iface) {
+				ms := a.Prog.MethodSets.MethodSet(t)
+				if sel := ms.Lookup(n.Obj().Pkg(), name); sel != nil {
+					if fn := a.Prog.MethodValue(sel); fn != nil {
+						out = append(out, fn)
+					}
+				} else {
+					for i := 0; i < ms.Len(); i++ {
+						if ms.At(i).Obj().Name() == name {
+							if fn := a.Prog.MethodValue(ms.At(i)); fn != nil {
+								out = append(out, fn)
+							}
+						}
+					}
+				}
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (a *Analysis) pos(p token.Pos) string {
+	ps := a.Prog.Fset.Position(p)
+	if !ps.IsValid() {
+		return "?"
+	}
+	rel, err := filepath.Rel(a.P.Dir, ps.Filename)
+	if err != nil {
+		rel = ps.Filename
+	}
+	return fmt.Sprintf("%s:%d", rel, ps.Line)
+}
+
+var sqlExecMethods = map[string]bool{"Exec": true, "ExecContext": true}
+
+// reach walks the module code reachable from e.Fn: static calls, closures created on the way,
+// function values referenced, and interface calls resolved against module types.
+func (a *Analysis) reach(e *Entry) {
+	e.Writes = map[string]*Query{}
+	e.Reads = map[string]*Query{}
+	e.StrConsts = map[string]bool{}
+	seen := map[*ssa.Function]bool{}
+	var stack []*ssa.Function
+	push := func(fn *ssa.Function) {
+		if fn != nil && !seen[fn] {
+			seen[fn] = true
+			stack = append(stack, fn)
+		}
+	}
+	push(e.Fn)
+	for len(stack) > 0 {
+		fn := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if q := a.QueryFns[fn]; q != nil {
+			continue
+		}
+		if !a.isModFn(fn) && fn.Synthetic == "" {
+			continue
+		}
+		if fn.Synthetic == "" {
+			e.Reach = append(e.Reach, fn)
+		}
+		for _, b := range fn.Blocks {
+			for _, ins := range b.Instrs {
+				for _, op := range ins.Operands(nil) {
+					if op == nil || *op == nil {
+						continue
+					}
+					switch v := (*op).(type) {
+					case *ssa.Const:
+						if v.Value != nil && v.Value.Kind() == constant.String {
+							e.StrConsts[constant.StringVal(v.Value)] = true
+						}
+					case *ssa.Function:
+						push(v)
+					}
+				}
+				switch ins := ins.(type) {
+				case *ssa.MakeClosure:
+					push(ins.Fn.(*ssa.Function))
+				case ssa.CallInstruction:
+					c := ins.Common()
+					if c.IsInvoke() {
+						iface, _ := c.Value.Type().Underlying().(*types.Interface)
+						if iface != nil {
+							for _, impl := range a.implementations(iface, c.Method.Name()) {
+								push(impl)
+							}
+						}
+						continue
+					}
+					callee := c.StaticCallee()
+					if callee == nil {
+						continue
+					}
+					if q := a.QueryFns[callee]; q != nil {
+						site := Site{Query: q, Pos: a.pos(ins.Pos()), Fn: fn.String()}
+						e.Sites = append(e.Sites, site)
+						if q.DML != nil {
+							e.Writes[q.Key()] = q
+						} else {
+							e.Reads[q.Key()] = q
+						}
+						continue
+					}
+					if callee.Pkg != nil && callee.Pkg.Pkg.Path() == "database/sql" && sqlExecMethods[callee.Name()] {
+						// raw SQL write with a constant statement
+						for _, arg := range c.Args {
+							if k, ok := arg.(*ssa.Const); ok && k.Value != nil && k.Value.Kind() == constant.String {
+								sqlText := constant.StringVal(k.Value)
+								d, reads := ParseStatement(sqlText)
+								if d != nil && d.Table != "" {
+									key := "raw:" + a.pos(ins.Pos())
+									q := a.rawQ[key]
+									if q == nil {
+										q = &Query{Name: key, Cmd: "raw", SQL: sqlText, PkgPath: fn.Pkg.Pkg.Path(), File: a.pos(ins.Pos()), DML: d, Reads: reads}
+										a.rawQ[key] = q
+									}
+									e.Writes[key] = q
+									e.Sites = append(e.Sites, Site{Query: q, Pos: a.pos(ins.Pos()), Fn: fn.String()})
+								}
+							}
+						}
+						continue
+					}
+					push(callee)
+				}
+			}
+		}
+		for _, anon := range fn.AnonFuncs {
+			_ = anon // closures are reached through MakeClosure
+		}
+	}
+}
+
+// WritesColumn reports whether e can write table.col (or insert/delete rows of table).
+func (e *Entry) WritesTable(table string) bool {
+	for _, q := range e.Writes {
+		if q.DML.Table == table {
+			return true
+		}
+	}
+	return false
+}
