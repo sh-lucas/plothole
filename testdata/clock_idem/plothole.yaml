@@ -1,0 +1,25 @@
+version: 1
+module: .
+invariants: invariants.sql
+
+checks:
+  idempotency:
+    - ^coupons\.Service\.Redeem$
+    - ^coupons\.Service\.Cancel$
+  clock:
+    step: 24h
+    max_steps: 2
+
+search:
+  workers: 4
+  race_states: 0
+
+policy:
+  fail_on:
+    - reachable
+    - race
+    - partial
+    - idempotency
+
+output:
+  format: text

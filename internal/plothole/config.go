@@ -31,6 +31,7 @@ type Config struct {
 	Inputs     map[string][][]any `yaml:"inputs"`
 	State      StateCfg           `yaml:"state"`
 	Search     SearchCfg          `yaml:"search"`
+	Checks     ChecksCfg          `yaml:"checks"`
 	Policy     PolicyCfg          `yaml:"policy"`
 	Output     OutputCfg          `yaml:"output"`
 
@@ -74,6 +75,17 @@ type SearchCfg struct {
 	NoLegal     bool   `yaml:"no_legal"`
 	Workers     int    `yaml:"workers"`
 	Timeout     string `yaml:"timeout"`
+}
+
+type ChecksCfg struct {
+	Idempotency []string `yaml:"idempotency"`
+	Clock       ClockCfg `yaml:"clock"`
+}
+
+type ClockCfg struct {
+	Step         string        `yaml:"step"`
+	MaxSteps     *int          `yaml:"max_steps"`
+	StepDuration time.Duration `yaml:"-"`
 }
 
 type PolicyCfg struct {
@@ -276,14 +288,47 @@ func (c *Config) applyDefaultsAndValidate() error {
 	}
 	c.TimeoutDuration = dur
 
-	if c.Policy.FailOn == nil {
-		c.Policy.FailOn = []string{"reachable", "race", "partial"}
+	if len(c.Checks.Idempotency) > 0 {
+		norm := make([]string, len(c.Checks.Idempotency))
+		for i, pat := range c.Checks.Idempotency {
+			pat = strings.TrimSpace(pat)
+			if pat == "" {
+				return fmt.Errorf("checks.idempotency[%d]: empty pattern", i)
+			}
+			if _, err := regexp.Compile(pat); err != nil {
+				return fmt.Errorf("checks.idempotency[%d] (%q): %w", i, pat, err)
+			}
+			norm[i] = pat
+		}
+		c.Checks.Idempotency = norm
 	}
-	validFailOn := map[string]bool{"reachable": true, "race": true, "legal": true, "partial": true}
+
+	c.Checks.Clock.Step = strings.TrimSpace(c.Checks.Clock.Step)
+	if c.Checks.Clock.Step != "" {
+		cd, err := time.ParseDuration(c.Checks.Clock.Step)
+		if err != nil {
+			return fmt.Errorf("checks.clock.step: %w", err)
+		}
+		if cd <= 0 {
+			return fmt.Errorf("checks.clock.step must be > 0")
+		}
+		c.Checks.Clock.StepDuration = cd
+		if c.Checks.Clock.MaxSteps == nil {
+			c.Checks.Clock.MaxSteps = intPtr(2)
+		}
+	}
+	if c.Checks.Clock.MaxSteps != nil && *c.Checks.Clock.MaxSteps < 0 {
+		return fmt.Errorf("checks.clock.max_steps must be >= 0")
+	}
+
+	if c.Policy.FailOn == nil {
+		c.Policy.FailOn = []string{"reachable", "race", "partial", "idempotency"}
+	}
+	validFailOn := map[string]bool{"reachable": true, "race": true, "legal": true, "partial": true, "idempotency": true}
 	for i, f := range c.Policy.FailOn {
 		f = strings.ToLower(strings.TrimSpace(f))
 		if !validFailOn[f] {
-			return fmt.Errorf("policy.fail_on: invalid value %q (valid: reachable, race, legal, partial)", f)
+			return fmt.Errorf("policy.fail_on: invalid value %q (valid: reachable, race, legal, partial, idempotency)", f)
 		}
 		c.Policy.FailOn[i] = f
 	}
@@ -415,6 +460,7 @@ func (c *Config) CheckOpts() CheckOpts {
 		EntriesExclude: c.Entries.Exclude,
 		NoLegal:        c.Search.NoLegal,
 		ArgVariants:    *c.Search.ArgVariants,
+		Checks:         c.Checks,
 		Policy:         c.Policy,
 		ColumnValues:   c.Seeds.ColumnValues,
 		ExplicitInputs: c.Inputs,
@@ -447,6 +493,7 @@ policy:
     - reachable
     - race
     - partial
+    - idempotency
   ignore: []
 
 output:

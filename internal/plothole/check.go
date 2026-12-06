@@ -43,6 +43,7 @@ type CheckOpts struct {
 	Race           int                  // reachable states used for the interleaving search (0 = off)
 	ArgVariants    int                  // max argument lists per entrypoint
 	NoLegal        bool                 // skip phase 2 (one step from unreached legal pre-states)
+	Checks         ChecksCfg            // opt-in checks (idempotency, clock)
 	Policy         PolicyCfg            // fail_on and ignore rules
 	ColumnValues   map[string][]string  // "table.col" -> override domain/default values
 	ExplicitInputs map[string][][]any   // entry key -> explicit argument lists
@@ -59,6 +60,8 @@ var pgRuntimeSrc string
 
 //go:embed templates/registry.go.txt
 var registrySrc string
+
+const AdvanceClockEntry = "plothole.AdvanceClock"
 
 type plan struct {
 	Engine         string                          `json:"engine,omitempty"`
@@ -84,6 +87,11 @@ type plan struct {
 	ReachStates    int                             `json:"reach_states"`
 	RaceStates     int                             `json:"race_states"`
 	NoLegal        bool                            `json:"no_legal"`
+	ClockBase      string                          `json:"clock_base,omitempty"`
+	ClockStepMS    int64                           `json:"clock_step_ms,omitempty"`
+	ClockStepLabel string                          `json:"clock_step_label,omitempty"`
+	ClockMaxSteps  int                             `json:"clock_max_steps,omitempty"`
+	ClockActionIdx int                             `json:"clock_action_idx"`
 	DeadlineMS     int64                           `json:"deadline_ms"`
 	MaxRows        map[string]int                  `json:"max_rows"`
 	Workers        int                             `json:"workers"`
@@ -99,8 +107,9 @@ type planInv struct {
 }
 
 type planAction struct {
-	Entry string            `json:"entry"`
-	Args  []json.RawMessage `json:"args"`
+	Entry      string            `json:"entry"`
+	Args       []json.RawMessage `json:"args"`
+	Idempotent bool              `json:"idempotent,omitempty"`
 }
 
 // harness is everything generated for one check.
@@ -534,12 +543,61 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	// idempotency matchers & clock configuration
+	var idemRes []*regexp.Regexp
+	for _, pat := range o.Checks.Idempotency {
+		pat = strings.TrimSpace(pat)
+		if pat == "" {
+			continue
+		}
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			return nil, fmt.Errorf("checks.idempotency (%q): %w", pat, err)
+		}
+		idemRes = append(idemRes, re)
+	}
+	isIdempotent := func(key string) bool {
+		for _, re := range idemRes {
+			if re.MatchString(key) {
+				return true
+			}
+		}
+		return false
+	}
+
+	clockStepDur := o.Checks.Clock.StepDuration
+	clockStepLabel := strings.TrimSpace(o.Checks.Clock.Step)
+	if clockStepDur == 0 && clockStepLabel != "" {
+		d, err := time.ParseDuration(clockStepLabel)
+		if err != nil {
+			return nil, fmt.Errorf("checks.clock.step: %w", err)
+		}
+		if d <= 0 {
+			return nil, fmt.Errorf("checks.clock.step must be > 0")
+		}
+		clockStepDur = d
+	}
+	if clockStepLabel == "" && clockStepDur > 0 {
+		clockStepLabel = clockStepDur.String()
+	}
+	clockMaxSteps := 0
+	if clockStepDur > 0 {
+		clockMaxSteps = 2
+		if o.Checks.Clock.MaxSteps != nil {
+			if *o.Checks.Clock.MaxSteps < 0 {
+				return nil, fmt.Errorf("checks.clock.max_steps must be >= 0")
+			}
+			clockMaxSteps = *o.Checks.Clock.MaxSteps
+		}
+	}
+
 	// actions
 	var actions []planAction
 	for _, e := range h.entries {
+		idem := isIdempotent(e.Key)
 		ig := newInputGen(schema, e, a.consts, colValues, o.ExplicitInputs, space.Root)
 		for _, args := range ig.actions(e, o.ArgVariants) {
-			actions = append(actions, planAction{Entry: e.Key, Args: args})
+			actions = append(actions, planAction{Entry: e.Key, Args: args, Idempotent: idem})
 		}
 	}
 	if len(seeds)*len(actions) > o.MaxRuns && len(actions) > 0 {
@@ -549,6 +607,16 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		}
 		if n < len(seeds) {
 			seeds = seeds[:n] // seeds are interleaved by root state: a prefix stays stratified
+		}
+	}
+	clockActionIdx := -1
+	var clockStepMS int64
+	if clockStepDur > 0 && clockMaxSteps > 0 {
+		clockActionIdx = len(actions)
+		actions = append(actions, planAction{Entry: AdvanceClockEntry})
+		clockStepMS = clockStepDur.Milliseconds()
+		if clockStepMS <= 0 {
+			clockStepMS = 1
 		}
 	}
 	workers := o.Workers
@@ -590,6 +658,11 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		ReachStates:    o.ReachMax,
 		RaceStates:     o.Race,
 		NoLegal:        o.NoLegal,
+		ClockBase:      now.Format(time.RFC3339),
+		ClockStepMS:    clockStepMS,
+		ClockStepLabel: clockStepLabel,
+		ClockMaxSteps:  clockMaxSteps,
+		ClockActionIdx: clockActionIdx,
 		Workers:        workers,
 		TimeoutMS:      5000,
 		Out:            filepath.Join(work, "results.jsonl"),
@@ -727,6 +800,26 @@ func validateOptsAgainstSchema(schema *Schema, entries []*Entry, o CheckOpts) []
 	for k := range o.ExplicitInputs {
 		if !entrySet[k] {
 			warnings = append(warnings, fmt.Sprintf("inputs references unknown entrypoint %q", k))
+		}
+	}
+	for _, pat := range o.Checks.Idempotency {
+		pat = strings.TrimSpace(pat)
+		if pat == "" {
+			continue
+		}
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			continue
+		}
+		matched := false
+		for _, e := range entries {
+			if re.MatchString(e.Key) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			warnings = append(warnings, fmt.Sprintf("checks.idempotency pattern %q matched no entrypoints", pat))
 		}
 	}
 	sort.Strings(warnings)

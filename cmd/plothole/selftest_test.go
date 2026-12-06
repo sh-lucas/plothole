@@ -234,3 +234,108 @@ func TestPGBank(t *testing.T) {
 		t.Fatalf("unexpected JSON report for holding invariant: %+v", parsed)
 	}
 }
+
+// TestClockAndIdempotency runs check on testdata/clock_idem, verifying:
+//  1. Thread-safe controlled clock (func() time.Time -> zzplothole.Now(ctx)) with AdvanceClock(+24h)
+//     unlocking the reachable transition bug redeemed_is_final in ExpireIfPast.
+//  2. Opt-in idempotency checking flagging non-idempotent Redeem while accepting idempotent Cancel.
+//  3. JSON output and policy exit code 1.
+func TestClockAndIdempotency(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a harness")
+	}
+	bin := buildPlothole(t)
+	cfg := filepath.Join("..", "..", "testdata", "clock_idem", "plothole.yaml")
+	rep, errOut, code := runPlothole(bin, "check", "-c", cfg, "-workers", "4")
+	if code != 1 {
+		t.Fatalf("check exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
+	}
+	for _, want := range []string{
+		"VIOLATED (reachable)  redeemed_is_final",
+		"  by coupons.Service.ExpireIfPast",
+		"plothole.AdvanceClock(+24h)",
+		"NON-IDEMPOTENT coupons.Service.Redeem",
+		"HOLDS (in scope)  uses_non_negative",
+	} {
+		if !strings.Contains(rep, want) {
+			t.Errorf("report lacks %q", want)
+		}
+	}
+	for _, bad := range []string{
+		"NON-IDEMPOTENT coupons.Service.Cancel",
+		"HARNESS ERROR",
+		"pre-state failed to load:",
+	} {
+		if strings.Contains(rep, bad) {
+			t.Errorf("report has %q", bad)
+		}
+	}
+	if t.Failed() {
+		t.Log(rep)
+	}
+
+	// JSON output must include both violations (with AdvanceClock in trace) and idempotency findings.
+	jsonOut, errOut, code := runPlothole(bin, "check", "-c", cfg, "-format", "json", "-workers", "4")
+	if code != 1 {
+		t.Fatalf("json check exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, jsonOut, errOut)
+	}
+	var parsed plothole.Report
+	if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil {
+		t.Fatalf("invalid JSON stdout: %v\n%s", err, jsonOut)
+	}
+	if !parsed.Failed {
+		t.Fatalf("expected Failed=true in JSON report")
+	}
+	var sawClockTrace bool
+	for _, v := range parsed.Violations {
+		if v.Invariant != "redeemed_is_final" || !v.Reachable {
+			continue
+		}
+		for _, by := range v.By {
+			for _, ex := range by.Examples {
+				for _, step := range ex.Trace {
+					if step == "plothole.AdvanceClock(+24h)" {
+						sawClockTrace = true
+					}
+				}
+			}
+		}
+	}
+	if !sawClockTrace {
+		t.Fatalf("expected redeemed_is_final trace to include plothole.AdvanceClock(+24h), got %+v", parsed.Violations)
+	}
+	var sawRedeemIdem bool
+	for _, id := range parsed.Idempotency {
+		if id.Entry == "coupons.Service.Cancel" {
+			t.Fatalf("idempotent Cancel wrongly reported in idempotency: %+v", id)
+		}
+		if id.Entry == "coupons.Service.Redeem" && id.StateChanged {
+			sawRedeemIdem = true
+		}
+	}
+	if !sawRedeemIdem {
+		t.Fatalf("expected coupons.Service.Redeem with StateChanged=true in JSON idempotency, got %+v", parsed.Idempotency)
+	}
+	var sawIdemReason bool
+	for _, reason := range parsed.FailReasons {
+		if reason == "non-idempotent entrypoint: coupons.Service.Redeem" {
+			sawIdemReason = true
+		}
+	}
+	if !sawIdemReason {
+		t.Fatalf("expected non-idempotent fail reason, got %v", parsed.FailReasons)
+	}
+
+	// Checking only the holding invariant must still exit 1 because Redeem is non-idempotent.
+	onlyOut, errOut, code := runPlothole(bin, "check", "-c", cfg, "-only", "uses_non_negative", "-format", "json", "-workers", "4")
+	if code != 1 {
+		t.Fatalf("idempotency-only check exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, onlyOut, errOut)
+	}
+	var onlyParsed plothole.Report
+	if err := json.Unmarshal([]byte(onlyOut), &onlyParsed); err != nil {
+		t.Fatalf("invalid JSON stdout: %v\n%s", err, onlyOut)
+	}
+	if !onlyParsed.Failed || len(onlyParsed.Violations) != 0 || len(onlyParsed.Idempotency) == 0 {
+		t.Fatalf("expected failure solely from idempotency: %+v", onlyParsed)
+	}
+}

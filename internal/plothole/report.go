@@ -31,21 +31,22 @@ type rNode struct {
 }
 
 type rOut struct {
-	Type   string         `json:"type"`
-	Node   *rNode         `json:"node"`
-	From   int            `json:"from"`
-	Action int            `json:"action"`
-	Args   string         `json:"args"`
-	Viol   []rViol        `json:"viol"`
-	Log    []string       `json:"log"`
-	Before []string       `json:"before"`
-	After  []string       `json:"after"`
-	Err    string         `json:"err"`
-	Panic  string         `json:"panic"`
-	Stats  map[string]any `json:"stats"`
-	B      int            `json:"b"`
-	ArgsB  string         `json:"args_b"`
-	K      int            `json:"k"`
+	Type    string         `json:"type"`
+	Node    *rNode         `json:"node"`
+	From    int            `json:"from"`
+	Action  int            `json:"action"`
+	Args    string         `json:"args"`
+	Viol    []rViol        `json:"viol"`
+	Log     []string       `json:"log"`
+	Before  []string       `json:"before"`
+	After   []string       `json:"after"`
+	Err     string         `json:"err"`
+	Panic   string         `json:"panic"`
+	Stats   map[string]any `json:"stats"`
+	B       int            `json:"b"`
+	ArgsB   string         `json:"args_b"`
+	K       int            `json:"k"`
+	Changed bool           `json:"changed"`
 }
 
 type results struct {
@@ -56,6 +57,7 @@ type results struct {
 	reachViol map[string]int // inv|action, from reachable states
 	reachExp  int
 	races     []*rOut
+	idems     []*rOut
 	raceRuns  int
 	raceSt    int
 	partial   bool
@@ -71,6 +73,7 @@ type Report struct {
 	Violations    []ReportViolation    `json:"violations"`
 	RaceStats     ReportRaceStats      `json:"race_stats"`
 	Races         []ReportRace         `json:"races"`
+	Idempotency   []ReportIdempotency  `json:"idempotency,omitempty"`
 	Holds         []ReportHold         `json:"holds"`
 	Coverage      []ReportCoverage     `json:"coverage"`
 	Unwired       []ReportUnwired      `json:"unwired,omitempty"`
@@ -168,6 +171,20 @@ type ReportRace struct {
 	Rows       []string `json:"rows"`
 }
 
+type ReportIdempotency struct {
+	Entry        string   `json:"entry"`
+	Seed         string   `json:"seed"`
+	Trace        []string `json:"trace,omitempty"`
+	Args         string   `json:"args"`
+	Pre          string   `json:"pre"`
+	Post         string   `json:"post"`
+	Ran          []string `json:"ran,omitempty"`
+	Violations   []string `json:"violations,omitempty"`
+	Err          string   `json:"err,omitempty"`
+	Panic        string   `json:"panic,omitempty"`
+	StateChanged bool     `json:"state_changed"`
+}
+
 type ReportHold struct {
 	Invariant           string   `json:"invariant"`
 	Doc                 string   `json:"doc,omitempty"`
@@ -245,6 +262,23 @@ func (r *Report) EvaluatePolicy(p PolicyCfg) {
 			addReason("race: " + rc.Invariant)
 		}
 	}
+	if len(r.Idempotency) > 0 && want["idempotency"] {
+		for _, id := range r.Idempotency {
+			if !id.StateChanged && len(id.Violations) > 0 {
+				allIgnored := true
+				for _, v := range id.Violations {
+					if !ignored[v] {
+						allIgnored = false
+						break
+					}
+				}
+				if allIgnored {
+					continue
+				}
+			}
+			addReason("non-idempotent entrypoint: " + id.Entry)
+		}
+	}
 	if r.Partial && want["partial"] {
 		addReason("partial run (timeout budget exhausted)")
 	}
@@ -275,6 +309,9 @@ func loadResults(path string) (*results, error) {
 		case "race":
 			oo := o
 			r.races = append(r.races, &oo)
+		case "idempotency":
+			oo := o
+			r.idems = append(r.idems, &oo)
 		case "seed_error":
 			r.seedErrs = append(r.seedErrs, o.Err)
 		case "done":
@@ -334,15 +371,24 @@ func (r *results) trace(id int, actions []planAction) (seed string, steps []stri
 func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planAction,
 	h *harness, r *results, total, runTime time.Duration, policy PolicyCfg) *Report {
 	runs := 0
-	for _, st := range r.stats {
+	for ai, st := range r.stats {
+		if ai >= 0 && ai < len(actions) && actions[ai].Entry == AdvanceClockEntry {
+			continue
+		}
 		runs += num(st, "runs")
+	}
+	realActions := 0
+	for _, a := range actions {
+		if a.Entry != AdvanceClockEntry {
+			realActions++
+		}
 	}
 	rep := &Report{
 		SchemaVersion: ReportSchemaVersion,
 		Summary: ReportSummary{
 			Invariants:  len(invs),
 			Entrypoints: len(h.entries),
-			Actions:     len(actions),
+			Actions:     realActions,
 			PreStates:   len(seeds),
 			Runs:        runs,
 			TotalMS:     total.Milliseconds(),
@@ -478,7 +524,7 @@ func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planA
 	okRuns := map[string]int{}
 	allRuns := map[string]int{}
 	for ai, st := range r.stats {
-		if ai < 0 || ai >= len(actions) {
+		if ai < 0 || ai >= len(actions) || actions[ai].Entry == AdvanceClockEntry {
 			continue
 		}
 		e := actions[ai].Entry
@@ -673,6 +719,46 @@ func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planA
 		}
 	}
 
+	if len(r.idems) > 0 {
+		for _, x := range r.idems {
+			if x.Action < 0 || x.Action >= len(actions) {
+				continue
+			}
+			seed, steps := r.trace(x.From, actions)
+			pre, post := stateView(x.Before, x.After, focus)
+			var violNames []string
+			for _, vv := range x.Viol {
+				violNames = append(violNames, vv.Inv)
+			}
+			rep.Idempotency = append(rep.Idempotency, ReportIdempotency{
+				Entry:        actions[x.Action].Entry,
+				Seed:         seed,
+				Trace:        steps,
+				Args:         x.Args,
+				Pre:          pre,
+				Post:         post,
+				Ran:          append([]string(nil), x.Log...),
+				Violations:   violNames,
+				Err:          x.Err,
+				Panic:        x.Panic,
+				StateChanged: x.Changed,
+			})
+		}
+		sort.SliceStable(rep.Idempotency, func(i, j int) bool {
+			a, b := rep.Idempotency[i], rep.Idempotency[j]
+			if a.Entry != b.Entry {
+				return a.Entry < b.Entry
+			}
+			if len(a.Trace) != len(b.Trace) {
+				return len(a.Trace) < len(b.Trace)
+			}
+			if a.Args != b.Args {
+				return a.Args < b.Args
+			}
+			return a.Pre < b.Pre
+		})
+	}
+
 	var uk []string
 	for k := range h.unwired {
 		uk = append(uk, k)
@@ -863,6 +949,39 @@ func FormatText(w io.Writer, r *Report) error {
 				fmt.Fprintf(w, "    errs:  %s\n", rc.Errs)
 			}
 			fmt.Fprintf(w, "    rows:  %s\n", strings.Join(rc.Rows, ", "))
+		}
+		fmt.Fprintln(w)
+	}
+
+	if len(r.Idempotency) > 0 {
+		for _, id := range r.Idempotency {
+			var reasons []string
+			if id.StateChanged {
+				reasons = append(reasons, "state changed on repeat call")
+			}
+			if len(id.Violations) > 0 {
+				reasons = append(reasons, "violated "+strings.Join(id.Violations, ", "))
+			}
+			desc := strings.Join(reasons, "; ")
+			if desc != "" {
+				fmt.Fprintf(w, "NON-IDEMPOTENT %s — %s\n", id.Entry, desc)
+			} else {
+				fmt.Fprintf(w, "NON-IDEMPOTENT %s\n", id.Entry)
+			}
+			if len(id.Trace) == 0 {
+				fmt.Fprintf(w, "  reach: initial state %s\n", id.Seed)
+			} else {
+				fmt.Fprintf(w, "  reach: initial state %s → %s\n", id.Seed, strings.Join(id.Trace, " → "))
+			}
+			fmt.Fprintf(w, "  call:  %s(%s)  (repeated with same arguments)\n", id.Entry, id.Args)
+			fmt.Fprintf(w, "  pre:   %s\n", id.Pre)
+			if len(id.Ran) > 0 {
+				fmt.Fprintf(w, "  ran:   %s\n", strings.Join(id.Ran, " → "))
+			}
+			if id.Err != "" || id.Panic != "" {
+				fmt.Fprintf(w, "  then:  %s%s\n", id.Err, id.Panic)
+			}
+			fmt.Fprintf(w, "  post:  %s   (* = changed)\n", id.Post)
 		}
 		fmt.Fprintln(w)
 	}

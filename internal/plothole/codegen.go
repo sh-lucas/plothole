@@ -359,7 +359,9 @@ func (g *codeGen) implementers(iface *types.Interface) []types.Type {
 
 func (g *codeGen) funcStub(sig *types.Signature) res {
 	if sig.Params().Len() == 0 && sig.Results().Len() == 1 && isNamedT(sig.Results().At(0).Type(), "time", "Time") {
-		return res{expr: g.alias("time", "time") + ".Now", nonzero: true}
+		timePkg := g.alias("time", "time")
+		reg := g.alias(g.regPath(), "plothole")
+		return res{expr: fmt.Sprintf("func() %s.Time { return %s.Now(ctx) }", timePkg, reg), nonzero: true}
 	}
 	var ps, rs, zs []string
 	for i := 0; i < sig.Params().Len(); i++ {

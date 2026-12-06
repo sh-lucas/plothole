@@ -735,6 +735,7 @@ func TestRegistryAssignUnmarshalers(t *testing.T) {
 	testSrc := `package zzplothole
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -803,6 +804,16 @@ func TestAssignUnmarshalers(t *testing.T) {
 	}
 	if up == nil || string(up[:9]) != "efgh-5678" {
 		t.Fatalf("up = %v", up)
+	}
+
+	// Thread-safe context clock
+	fixed := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	cctx := WithClock(context.Background(), fixed)
+	if got := Now(cctx); !got.Equal(fixed) {
+		t.Fatalf("Now(WithClock) = %v, want %v", got, fixed)
+	}
+	if got := Now(context.Background()); got.IsZero() {
+		t.Fatalf("Now(bg) returned zero time")
 	}
 }
 `
@@ -1146,5 +1157,204 @@ func TestSanitizedChildEnv(t *testing.T) {
 	}
 	if !hasAdmin {
 		t.Fatalf("missing PLOTHOLE_PG_ADMIN_DSN in sanitized child env")
+	}
+}
+
+func TestConfigPhase4Checks(t *testing.T) {
+	dir := t.TempDir()
+
+	// Defaults: fail_on includes idempotency; clock disabled when step omitted.
+	defPath := filepath.Join(dir, "def.yaml")
+	if err := os.WriteFile(defPath, []byte("version: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defCfg, err := LoadConfig(defPath)
+	if err != nil {
+		t.Fatalf("LoadConfig(def): %v", err)
+	}
+	wantFailOn := []string{"reachable", "race", "partial", "idempotency"}
+	if !reflect.DeepEqual(defCfg.Policy.FailOn, wantFailOn) {
+		t.Fatalf("default FailOn = %v, want %v", defCfg.Policy.FailOn, wantFailOn)
+	}
+	if defCfg.Checks.Clock.Step != "" || defCfg.Checks.Clock.StepDuration != 0 || defCfg.Checks.Clock.MaxSteps != nil {
+		t.Fatalf("expected disabled clock by default, got %+v", defCfg.Checks.Clock)
+	}
+
+	// Valid checks.idempotency + checks.clock with default max_steps=2.
+	okPath := filepath.Join(dir, "ok.yaml")
+	okYAML := `version: 1
+checks:
+  idempotency:
+    - "coupons.Service.Redeem"
+    - "^coupons\\.Service\\.Cancel$"
+  clock:
+    step: 24h
+`
+	if err := os.WriteFile(okPath, []byte(okYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(okPath)
+	if err != nil {
+		t.Fatalf("LoadConfig(ok): %v", err)
+	}
+	if len(cfg.Checks.Idempotency) != 2 || cfg.Checks.Clock.StepDuration != 24*time.Hour ||
+		cfg.Checks.Clock.MaxSteps == nil || *cfg.Checks.Clock.MaxSteps != 2 {
+		t.Fatalf("unexpected checks config: %+v", cfg.Checks)
+	}
+	opts := cfg.CheckOpts()
+	if len(opts.Checks.Idempotency) != 2 || opts.Checks.Clock.StepDuration != 24*time.Hour {
+		t.Fatalf("CheckOpts did not propagate Checks: %+v", opts.Checks)
+	}
+
+	// Explicit max_steps: 0 must be preserved (not overwritten with default 2).
+	zeroPath := filepath.Join(dir, "zero.yaml")
+	if err := os.WriteFile(zeroPath, []byte("version: 1\nchecks:\n  clock:\n    step: 1h\n    max_steps: 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	zCfg, err := LoadConfig(zeroPath)
+	if err != nil {
+		t.Fatalf("LoadConfig(zero): %v", err)
+	}
+	if zCfg.Checks.Clock.MaxSteps == nil || *zCfg.Checks.Clock.MaxSteps != 0 {
+		t.Fatalf("explicit max_steps=0 overwritten: %+v", zCfg.Checks.Clock)
+	}
+
+	// Invalid configurations must be rejected.
+	for name, badYAML := range map[string]string{
+		"empty_idem":     "version: 1\nchecks:\n  idempotency: ['']\n",
+		"bad_idem_regex": "version: 1\nchecks:\n  idempotency: ['[unclosed']\n",
+		"bad_clock_step": "version: 1\nchecks:\n  clock:\n    step: notadur\n",
+		"zero_step":      "version: 1\nchecks:\n  clock:\n    step: 0s\n",
+		"neg_step":       "version: 1\nchecks:\n  clock:\n    step: -1h\n",
+		"neg_max_steps":  "version: 1\nchecks:\n  clock:\n    step: 1h\n    max_steps: -1\n",
+		"unknown_checks": "version: 1\nchecks:\n  bogus: true\n",
+		"unknown_clock":  "version: 1\nchecks:\n  clock:\n    bogus: 1\n",
+	} {
+		p := filepath.Join(dir, name+".yaml")
+		if err := os.WriteFile(p, []byte(badYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadConfig(p); err == nil {
+			t.Errorf("%s: expected validation error, got nil", name)
+		}
+	}
+}
+
+func TestReportIdempotencyPolicyAndFormat(t *testing.T) {
+	invs := []*Invariant{{Name: "r1", Doc: "rule 1"}}
+	sp := &SeedSpace{Root: "coupon", Tables: []*coneTable{{T: &Table{Name: "coupon"}, Vars: []*Column{{Name: "status"}}}}}
+	actions := []planAction{
+		{Entry: "coupons.Service.Redeem", Idempotent: true},
+		{Entry: AdvanceClockEntry},
+	}
+	h := &harness{unwired: map[string]string{}}
+	res := &results{
+		nodes: map[int]*rNode{
+			0: {ID: 0, Parent: -1, Action: -1, Seed: "i0", Reach: true},
+			1: {ID: 1, Parent: 0, Action: 0, Args: "1", Depth: 1, Reach: true},
+		},
+		idems: []*rOut{
+			{
+				Type:    "idempotency",
+				From:    1,
+				Action:  0,
+				Args:    "1",
+				Before:  []string{"coupon(status=redeemed uses==1×1)"},
+				After:   []string{"coupon(status=redeemed uses==2×1)"},
+				Log:     []string{"BEGIN", "GetCoupon", "MarkRedeemed", "COMMIT"},
+				Changed: true,
+			},
+		},
+		stats: map[int]map[string]any{
+			0: {"runs": float64(2)},
+		},
+		violCount: map[string]int{},
+		reachViol: map[string]int{},
+	}
+
+	// Without "idempotency" in fail_on, report must not fail.
+	rep := buildReport(invs, sp, nil, actions, h, res, time.Second, time.Second, PolicyCfg{FailOn: []string{"reachable", "race"}})
+	if rep.Failed {
+		t.Fatalf("expected Failed=false when fail_on excludes idempotency, got reasons=%v", rep.FailReasons)
+	}
+	if len(rep.Idempotency) != 1 {
+		t.Fatalf("Idempotency len = %d, want 1", len(rep.Idempotency))
+	}
+	id := rep.Idempotency[0]
+	if id.Entry != "coupons.Service.Redeem" || id.Seed != "i0" || !id.StateChanged ||
+		!reflect.DeepEqual(id.Trace, []string{"coupons.Service.Redeem(1)"}) {
+		t.Fatalf("unexpected ReportIdempotency: %+v", id)
+	}
+	// Synthetic AdvanceClock action must not inflate Summary.Actions.
+	if rep.Summary.Actions != 1 {
+		t.Fatalf("Summary.Actions = %d, want 1 (excluding synthetic AdvanceClock)", rep.Summary.Actions)
+	}
+
+	// With "idempotency" in fail_on, EvaluatePolicy must fail with the exact reason.
+	rep.EvaluatePolicy(PolicyCfg{FailOn: []string{"idempotency"}})
+	if !rep.Failed || !reflect.DeepEqual(rep.FailReasons, []string{"non-idempotent entrypoint: coupons.Service.Redeem"}) {
+		t.Fatalf("EvaluatePolicy(idempotency) failed=%v reasons=%v", rep.Failed, rep.FailReasons)
+	}
+
+	// FormatText must render NON-IDEMPOTENT section cleanly.
+	var txt bytes.Buffer
+	if err := FormatText(&txt, rep); err != nil {
+		t.Fatalf("FormatText: %v", err)
+	}
+	for _, want := range []string{
+		"NON-IDEMPOTENT coupons.Service.Redeem",
+		"reach: initial state i0 → coupons.Service.Redeem(1)",
+		"call:  coupons.Service.Redeem(1)",
+		"ran:   BEGIN → GetCoupon → MarkRedeemed → COMMIT",
+		"*uses==2",
+	} {
+		if !strings.Contains(txt.String(), want) {
+			t.Errorf("FormatText output missing %q:\n%s", want, txt.String())
+		}
+	}
+
+	// FormatJSON round-trip must preserve Idempotency and FailReasons.
+	var jbuf bytes.Buffer
+	if err := FormatJSON(&jbuf, rep); err != nil {
+		t.Fatalf("FormatJSON: %v", err)
+	}
+	var decoded Report
+	if err := json.Unmarshal(jbuf.Bytes(), &decoded); err != nil {
+		t.Fatalf("JSON unmarshal: %v", err)
+	}
+	if !decoded.Failed || len(decoded.Idempotency) != 1 || decoded.Idempotency[0].Entry != "coupons.Service.Redeem" || !decoded.Idempotency[0].StateChanged {
+		t.Fatalf("unexpected JSON round-trip: %+v", decoded)
+	}
+}
+
+func TestCodegenWiresClockToContext(t *testing.T) {
+	p, err := LoadProject(filepath.Join("..", "..", "testdata", "clock_idem"))
+	if err != nil {
+		t.Fatalf("LoadProject: %v", err)
+	}
+	a, err := Analyze(p)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	work := t.TempDir()
+	h, err := a.generate(work, a.Entries, "sqlite")
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	var found bool
+	for _, localPath := range h.overlay {
+		if !strings.HasSuffix(localPath, ".go") || strings.HasSuffix(localPath, "registry.go") || strings.HasSuffix(localPath, "run_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(localPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(b), "Now: func() zztime.Time { return zzplothole.Now(ctx) }") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected generated wrapper to wire Service.Now to zzplothole.Now(ctx)")
 	}
 }

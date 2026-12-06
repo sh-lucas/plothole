@@ -7,8 +7,9 @@ type plotholeInv struct {
 }
 
 type plotholeAction struct {
-	Entry string            `json:"entry"`
-	Args  []json.RawMessage `json:"args"`
+	Entry      string            `json:"entry"`
+	Args       []json.RawMessage `json:"args"`
+	Idempotent bool              `json:"idempotent,omitempty"`
 }
 
 type plotholeSeed struct {
@@ -41,6 +42,11 @@ type plotholePlan struct {
 	ReachStates    int                            `json:"reach_states"`
 	RaceStates     int                            `json:"race_states"`
 	NoLegal        bool                           `json:"no_legal"`
+	ClockBase      string                         `json:"clock_base,omitempty"`
+	ClockStepMS    int64                          `json:"clock_step_ms,omitempty"`
+	ClockStepLabel string                         `json:"clock_step_label,omitempty"`
+	ClockMaxSteps  int                            `json:"clock_max_steps,omitempty"`
+	ClockActionIdx int                            `json:"clock_action_idx"`
 	DeadlineMS     int64                          `json:"deadline_ms"`
 	MaxRows        map[string]int                 `json:"max_rows"`
 	Workers        int                            `json:"workers"`
@@ -62,20 +68,22 @@ type plotholeTableDump struct {
 }
 
 type plotholeNode struct {
-	ID     int    `json:"id"`
-	Parent int    `json:"parent"`
-	Action int    `json:"action"`
-	Args   string `json:"args"`
-	Depth  int    `json:"depth"`
-	Key    string `json:"key"`
-	Seed   string `json:"seed,omitempty"`
-	Reach  bool   `json:"reach,omitempty"`
-	focus  string
-	root   string
-	novel  bool
-	prio   int
-	dump   []plotholeTableDump
-	bad    map[string]bool
+	ID        int    `json:"id"`
+	Parent    int    `json:"parent"`
+	Action    int    `json:"action"`
+	Args      string `json:"args"`
+	Depth     int    `json:"depth"`
+	Key       string `json:"key"`
+	Seed      string `json:"seed,omitempty"`
+	Reach     bool   `json:"reach,omitempty"`
+	ClockStep int    `json:"clock_step,omitempty"`
+	dbKey     string
+	focus     string
+	root      string
+	novel     bool
+	prio      int
+	dump      []plotholeTableDump
+	bad       map[string]bool
 }
 
 type plotholeOut struct {
@@ -96,6 +104,7 @@ type plotholeOut struct {
 	ArgsB    string              `json:"args_b,omitempty"`
 	K        int                 `json:"k,omitempty"`
 	Seq      bool                `json:"seq,omitempty"`
+	Changed  bool                `json:"changed,omitempty"`
 }
 
 type plotholePGSeq struct {
@@ -912,6 +921,15 @@ type plotholeEnv struct {
 	seqs       []plotholePGSeq
 	uuidCols   []plotholePGUUIDCol
 	insertCols map[string][]string
+	clockBase  time.Time
+	clockStep  time.Duration
+}
+
+func (env *plotholeEnv) clockCtx(ctx context.Context, clockStep int) context.Context {
+	if env.clockStep <= 0 {
+		return ctx
+	}
+	return zzplothole.WithClock(ctx, env.clockBase.Add(time.Duration(clockStep)*env.clockStep))
 }
 
 func (env *plotholeEnv) trackDB(dbName string) {
@@ -1188,17 +1206,19 @@ type plotholeJob struct {
 }
 
 type plotholeJobResult struct {
-	out     plotholeOut
-	newDump []plotholeTableDump
-	newKey  string
-	pretty  []string
-	bad     map[string]bool
-	changed bool
-	skipped bool
-	yields  int
-	focus   string
-	root    string
-	tooBig  bool
+	out          plotholeOut
+	resolvedArgs []json.RawMessage
+	newDump      []plotholeTableDump
+	newKey       string
+	newDBKey     string
+	pretty       []string
+	bad          map[string]bool
+	changed      bool
+	skipped      bool
+	yields       int
+	focus        string
+	root         string
+	tooBig       bool
 }
 
 func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJobResult) {
@@ -1238,6 +1258,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 		}
 		args[i] = r
 	}
+	res.resolvedArgs = args
 	var argStr []string
 	for _, a := range args {
 		argStr = append(argStr, string(a))
@@ -1248,7 +1269,8 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 	rec.yieldN, rec.yieldAt = 0, 0
 	rec.mu.Unlock()
 	rec.on.Store(true)
-	ctx, cancel := context.WithTimeout(context.WithValue(bg, plotholeAKey{}, true), time.Duration(plan.TimeoutMS)*time.Millisecond)
+	baseCtx := env.clockCtx(context.WithValue(bg, plotholeAKey{}, true), j.node.ClockStep)
+	ctx, cancel := context.WithTimeout(baseCtx, time.Duration(plan.TimeoutMS)*time.Millisecond)
 	func() {
 		defer func() {
 			if p := recover(); p != nil {
@@ -1280,7 +1302,12 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 		res.out.After = after
 	}
 	if res.changed && needDump {
-		res.newKey = afterKey
+		res.newDBKey = afterKey
+		if plan.ClockStepMS > 0 {
+			res.newKey = fmt.Sprintf("%s|clock=%d", afterKey, j.node.ClockStep)
+		} else {
+			res.newKey = afterKey
+		}
 		res.pretty = after
 		dmp, derr := plotholePGDump(bg, wk.inspectPool, plan.TopoTables)
 		if derr != nil {
@@ -1305,6 +1332,146 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 		}
 	}
 	return
+}
+
+type plotholeIdemJob struct {
+	fromNode     *plotholeNode
+	afterNode    *plotholeNode
+	action       int
+	firstArgs    string
+	resolvedArgs []json.RawMessage
+	dump         []plotholeTableDump
+	pretty       []string
+	bad          map[string]bool
+	clockStep    int
+}
+
+func plotholePGIsAutoUpdatedCol(col string) bool {
+	switch strings.ToLower(col) {
+	case "updated_at", "updated_em", "modified_at", "atualizado_em", "last_updated_at":
+		return true
+	}
+	return false
+}
+
+// plotholePGIdemSnap returns a canonical full-DB snapshot across all public tables (excluding
+// auto-updated timestamp columns like updated_at) so idempotency checks detect duplicate rows,
+// outbox/log inserts, and unbucketed numeric changes.
+func plotholePGIdemSnap(ctx context.Context, pool *pgxpool.Pool, tables []string) (string, error) {
+	var parts []string
+	for _, t := range tables {
+		rows, err := pool.Query(ctx, fmt.Sprintf("SELECT * FROM public.%s", plotholePGQuoteIdent(t)))
+		if err != nil {
+			return "", fmt.Errorf("idem snap %s: %w", t, err)
+		}
+		fds := rows.FieldDescriptions()
+		var keep []int
+		for i, fd := range fds {
+			if !plotholePGIsAutoUpdatedCol(fd.Name) {
+				keep = append(keep, i)
+			}
+		}
+		var trows []string
+		for rows.Next() {
+			vals, err := rows.Values()
+			if err != nil {
+				rows.Close()
+				return "", err
+			}
+			lits := make([]string, len(keep))
+			for j, idx := range keep {
+				lits[j] = plotholePGFormatVal(vals[idx])
+			}
+			trows = append(trows, strings.Join(lits, "\x1f"))
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return "", err
+		}
+		rows.Close()
+		sort.Strings(trows)
+		parts = append(parts, t+":["+strings.Join(trows, "\x1e")+"]")
+	}
+	return strings.Join(parts, "\n"), nil
+}
+
+func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, changed bool, ok bool) {
+	plan := env.plan
+	out = plotholeOut{Type: "idempotency", Action: job.action, Args: job.firstArgs}
+	wk, err := env.worker(w)
+	if err != nil {
+		out.InfraErr = "idem open: " + err.Error()
+		return out, false, false
+	}
+	if err := env.prepare(wk); err != nil {
+		out.InfraErr = "idem reset: " + err.Error()
+		return out, false, false
+	}
+	bg := context.Background()
+	if err := env.restore(bg, wk, job.dump); err != nil {
+		out.InfraErr = "idem restore: " + err.Error()
+		return out, false, false
+	}
+	rec := wk.rec
+	rec.mu.Lock()
+	for name := range job.bad {
+		rec.pre[name] = true
+	}
+	rec.mu.Unlock()
+	if err := plotholePGSnapshot(bg, wk.inspectPool, plan.PreTables); err != nil {
+		out.InfraErr = "idem snapshot: " + err.Error()
+		return out, false, false
+	}
+	act := plan.Actions[job.action]
+	_, before := plotholeKey(bg, wk.inspectPool, plan)
+	beforeSnap, err := plotholePGIdemSnap(bg, wk.inspectPool, plan.TopoTables)
+	if err != nil {
+		out.InfraErr = "idem snap: " + err.Error()
+		return out, false, false
+	}
+	rec.mu.Lock()
+	rec.yieldN, rec.yieldAt = 0, 0
+	rec.mu.Unlock()
+	rec.on.Store(true)
+	ctx, cancel := context.WithTimeout(env.clockCtx(bg, job.clockStep), time.Duration(plan.TimeoutMS)*time.Millisecond)
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				out.Panic = fmt.Sprint(p)
+			}
+		}()
+		fn := zzplothole.Entries[act.Entry]
+		if fn == nil {
+			out.InfraErr = "plothole: unknown entry"
+			return
+		}
+		if err := fn(ctx, wk.sqlDB, wk.appPool, job.resolvedArgs); err != nil {
+			out.Err = err.Error()
+		}
+	}()
+	cancel()
+	rec.on.Store(false)
+	rec.mu.Lock()
+	out.Viol = append([]plotholeViolation(nil), rec.viol...)
+	logCopy := append([]string(nil), rec.log...)
+	rec.mu.Unlock()
+	if out.InfraErr != "" {
+		return out, false, false
+	}
+	_, after := plotholeKey(bg, wk.inspectPool, plan)
+	afterSnap, err := plotholePGIdemSnap(bg, wk.inspectPool, plan.TopoTables)
+	if err != nil {
+		out.InfraErr = "idem snap: " + err.Error()
+		return out, false, false
+	}
+	changed = afterSnap != beforeSnap
+	if changed || len(out.Viol) > 0 {
+		out.Changed = changed
+		out.Before = before
+		out.After = after
+		out.Log = logCopy
+	}
+	return out, changed, true
 }
 
 func (env *plotholeEnv) call(wk *plotholeWorker, ctx context.Context, act plotholeAction) (args string, err string, ok bool) {
@@ -1373,7 +1540,7 @@ func (env *plotholeEnv) runPair(w int, node *plotholeNode, a, b, k int) (res plo
 	rec.mu.Unlock()
 	rec.on.Store(true)
 	to := time.Duration(plan.TimeoutMS) * time.Millisecond
-	ctxA, cancelA := context.WithTimeout(context.WithValue(bg, plotholeAKey{}, true), 2*to)
+	ctxA, cancelA := context.WithTimeout(env.clockCtx(context.WithValue(bg, plotholeAKey{}, true), node.ClockStep), 2*to)
 	defer cancelA()
 	type done struct {
 		args, err string
@@ -1388,7 +1555,7 @@ func (env *plotholeEnv) runPair(w int, node *plotholeNode, a, b, k int) (res plo
 	okB := true
 	select {
 	case <-paused:
-		ctxB, cancelB := context.WithTimeout(context.WithValue(bg, plotholeBKey{}, true), to)
+		ctxB, cancelB := context.WithTimeout(env.clockCtx(context.WithValue(bg, plotholeBKey{}, true), node.ClockStep), to)
 		doneB := make(chan done, 1)
 		go func() {
 			x, e, o := env.call(wk, ctxB, plan.Actions[b])
@@ -1430,7 +1597,7 @@ func (env *plotholeEnv) runPair(w int, node *plotholeNode, a, b, k int) (res plo
 			rec.on.Store(false)
 			return res, false // a has fewer yield points than k
 		}
-		ctxB, cancelB := context.WithTimeout(context.WithValue(bg, plotholeBKey{}, true), to)
+		ctxB, cancelB := context.WithTimeout(env.clockCtx(context.WithValue(bg, plotholeBKey{}, true), node.ClockStep), to)
 		x, e, o := env.call(wk, ctxB, plan.Actions[b])
 		cancelB()
 		res.ArgsB = x
@@ -1486,6 +1653,17 @@ func TestPlothole(t *testing.T) {
 		adminPool: adminPool,
 		plan:      &plan,
 	}
+	if plan.ClockStepMS > 0 {
+		env.clockStep = time.Duration(plan.ClockStepMS) * time.Millisecond
+		if plan.ClockBase != "" {
+			if parsed, err := time.Parse(time.RFC3339, plan.ClockBase); err == nil {
+				env.clockBase = parsed
+			}
+		}
+		if env.clockBase.IsZero() {
+			env.clockBase = time.Now().UTC().Truncate(time.Second)
+		}
+	}
 	defer env.close()
 
 	for _, tb := range plan.TopoTables {
@@ -1528,6 +1706,12 @@ func TestPlothole(t *testing.T) {
 	expanded := map[string]bool{}
 	var nodes []*plotholeNode
 	var initial, legal []*plotholeNode
+	stateKey := func(dbKey string, step int) string {
+		if plan.ClockStepMS > 0 {
+			return fmt.Sprintf("%s|clock=%d", dbKey, step)
+		}
+		return dbKey
+	}
 	nodeKey := map[*plotholeNode]string{}
 
 	for _, s := range plan.Seeds {
@@ -1549,7 +1733,8 @@ func TestPlothole(t *testing.T) {
 			enc.Encode(plotholeOut{Type: "seed_error", Err: s.Name + ": seqs: " + err.Error()})
 			continue
 		}
-		key, pretty := plotholeKey(bg, wk0.inspectPool, &plan)
+		dbKey, pretty := plotholeKey(bg, wk0.inspectPool, &plan)
+		key := stateKey(dbKey, 0)
 		dmp, err := plotholePGDump(bg, wk0.inspectPool, plan.TopoTables)
 		if err != nil {
 			enc.Encode(plotholeOut{Type: "seed_error", Err: s.Name + ": dump: " + err.Error()})
@@ -1563,6 +1748,7 @@ func TestPlothole(t *testing.T) {
 			Key:    strings.Join(pretty, " "),
 			Seed:   s.Name,
 			Reach:  s.Initial,
+			dbKey:  dbKey,
 			focus:  plotholeFocus(bg, wk0.inspectPool, &plan),
 			novel:  true,
 			root:   rootKey,
@@ -1610,6 +1796,9 @@ func TestPlothole(t *testing.T) {
 	seenFocus := map[string]bool{}
 	seenRoot := map[string]bool{}
 	entryChanged := map[string]bool{}
+	var idemJobs []plotholeIdemJob
+	idemCandSeen := map[string]bool{}
+	idemCandPerEntry := map[string]int{}
 	for _, n := range initial {
 		seenFocus[n.focus] = true
 	}
@@ -1619,6 +1808,9 @@ func TestPlothole(t *testing.T) {
 		for _, n := range frontier {
 			expanded[nodeKey[n]] = true
 			for a := range plan.Actions {
+				if (plan.ClockActionIdx >= 0 && a == plan.ClockActionIdx) || plan.Actions[a].Entry == "plothole.AdvanceClock" {
+					continue
+				}
 				jobs = append(jobs, plotholeJob{node: n, action: a})
 			}
 		}
@@ -1701,19 +1893,21 @@ func TestPlothole(t *testing.T) {
 					effective[j.node.ID] = append(effective[j.node.ID], plotholeEff{j.action, r.yields})
 				}
 			}
+			var afterNode *plotholeNode
 			if grow && r.changed && r.newKey != "" && !r.tooBig {
 				if ex := seen[r.newKey]; ex != nil && !ex.Reach && !expanded[r.newKey] {
-					ex.Parent, ex.Action, ex.Args, ex.Depth, ex.Reach = j.node.ID, j.action, r.out.Args, j.node.Depth+1, true
+					ex.Parent, ex.Action, ex.Args, ex.Depth, ex.Reach, ex.ClockStep = j.node.ID, j.action, r.out.Args, j.node.Depth+1, true, j.node.ClockStep
 					ex.novel = !seenFocus[ex.focus]
 					seenFocus[ex.focus] = true
 					ex.prio = 1
+					afterNode = ex
 					newFrontier = append(newFrontier, ex)
 					enc.Encode(plotholeOut{Type: "node", Node: ex})
 				} else if ex == nil && len(nodes) < plan.MaxStates {
 					n := &plotholeNode{
 						ID: len(nodes), Parent: j.node.ID, Action: j.action, Args: r.out.Args,
-						Depth: j.node.Depth + 1, Key: strings.Join(r.pretty, " "), Reach: j.node.Reach,
-						focus: r.focus, root: r.root, novel: !seenFocus[r.focus], dump: r.newDump, bad: r.bad,
+						Depth: j.node.Depth + 1, Key: strings.Join(r.pretty, " "), Reach: j.node.Reach, ClockStep: j.node.ClockStep,
+						dbKey: r.newDBKey, focus: r.focus, root: r.root, novel: !seenFocus[r.focus], dump: r.newDump, bad: r.bad,
 					}
 					seenFocus[r.focus] = true
 					n.prio = 2
@@ -1728,10 +1922,73 @@ func TestPlothole(t *testing.T) {
 					entryChanged[tr] = true
 					seen[r.newKey] = n
 					nodeKey[n] = r.newKey
+					afterNode = n
 					nodes = append(nodes, n)
 					newFrontier = append(newFrontier, n)
 					enc.Encode(plotholeOut{Type: "node", Node: n})
 				}
+			}
+			if grow && j.node.Reach && plan.Actions[j.action].Idempotent &&
+				r.changed && r.out.InfraErr == "" && r.out.Err == "" && r.out.Panic == "" && len(r.out.Viol) == 0 && len(r.newDump) > 0 {
+				entry := plan.Actions[j.action].Entry
+				ck := fmt.Sprintf("%s|%s|%s", entry, r.newKey, r.out.Args)
+				if !idemCandSeen[ck] && idemCandPerEntry[entry] < 16 {
+					idemCandSeen[ck] = true
+					idemCandPerEntry[entry]++
+					idemJobs = append(idemJobs, plotholeIdemJob{
+						fromNode:     j.node,
+						afterNode:    afterNode,
+						action:       j.action,
+						firstArgs:    r.out.Args,
+						resolvedArgs: r.resolvedArgs,
+						dump:         r.newDump,
+						pretty:       r.pretty,
+						bad:          r.bad,
+						clockStep:    j.node.ClockStep,
+					})
+				}
+			}
+		}
+		if grow && plan.ClockActionIdx >= 0 && plan.ClockStepMS > 0 && plan.ClockMaxSteps > 0 {
+			stepLabel := plan.ClockStepLabel
+			if stepLabel == "" {
+				stepLabel = env.clockStep.String()
+			}
+			for _, n := range frontier {
+				if n.ClockStep >= plan.ClockMaxSteps || len(nodes) >= plan.MaxStates {
+					continue
+				}
+				nextStep := n.ClockStep + 1
+				nextKey := stateKey(n.dbKey, nextStep)
+				if seen[nextKey] != nil {
+					continue
+				}
+				badCopy := map[string]bool{}
+				for k, v := range n.bad {
+					badCopy[k] = v
+				}
+				cn := &plotholeNode{
+					ID:        len(nodes),
+					Parent:    n.ID,
+					Action:    plan.ClockActionIdx,
+					Args:      "+" + stepLabel,
+					Depth:     n.Depth + 1,
+					Key:       n.Key,
+					Reach:     n.Reach,
+					ClockStep: nextStep,
+					dbKey:     n.dbKey,
+					focus:     n.focus,
+					root:      n.root,
+					novel:     false,
+					prio:      1,
+					dump:      n.dump,
+					bad:       badCopy,
+				}
+				seen[nextKey] = cn
+				nodeKey[cn] = nextKey
+				nodes = append(nodes, cn)
+				newFrontier = append(newFrontier, cn)
+				enc.Encode(plotholeOut{Type: "node", Node: cn})
 			}
 		}
 		return newFrontier
@@ -1769,6 +2026,75 @@ func TestPlothole(t *testing.T) {
 				continue
 			}
 			queues[nn.prio] = append(queues[nn.prio], nn)
+		}
+	}
+
+	// phase 1b: opt-in idempotency checks (re-run with exact resolved arguments on post-state).
+	if len(idemJobs) > 0 {
+		plotholePhase(&plan, 0.5)
+		fmt.Fprintf(os.Stderr, "plothole: idempotency: %d checks\n", len(idemJobs))
+		idemOuts := make([]plotholeOut, len(idemJobs))
+		idemChanged := make([]bool, len(idemJobs))
+		idemOK := make([]bool, len(idemJobs))
+		var wg sync.WaitGroup
+		next := make(chan int)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for i := range next {
+					if plotholeLate(&plan) {
+						continue
+					}
+					idemOuts[i], idemChanged[i], idemOK[i] = env.runIdem(w+1, idemJobs[i])
+				}
+			}(w)
+		}
+		for i := range idemJobs {
+			next <- i
+		}
+		close(next)
+		wg.Wait()
+		idemEmitted := map[string]int{}
+		idemDedup := map[string]bool{}
+		for i, outRec := range idemOuts {
+			if outRec.InfraErr != "" {
+				msg := outRec.InfraErr
+				if len(msg) > 120 {
+					msg = msg[:120]
+				}
+				stats[idemJobs[i].action].InfraErrs[msg]++
+				continue
+			}
+			if !idemOK[i] || (!idemChanged[i] && len(outRec.Viol) == 0) {
+				continue
+			}
+			job := idemJobs[i]
+			entry := plan.Actions[job.action].Entry
+			dk := entry + "|" + job.firstArgs + "|" + strings.Join(outRec.Before, " ")
+			if idemDedup[dk] || idemEmitted[entry] >= maxEx {
+				continue
+			}
+			idemDedup[dk] = true
+			idemEmitted[entry]++
+			if job.afterNode != nil {
+				outRec.From = job.afterNode.ID
+			} else {
+				syn := &plotholeNode{
+					ID:        len(nodes),
+					Parent:    job.fromNode.ID,
+					Action:    job.action,
+					Args:      job.firstArgs,
+					Depth:     job.fromNode.Depth + 1,
+					Key:       strings.Join(job.pretty, " "),
+					Reach:     job.fromNode.Reach,
+					ClockStep: job.clockStep,
+				}
+				nodes = append(nodes, syn)
+				enc.Encode(plotholeOut{Type: "node", Node: syn})
+				outRec.From = syn.ID
+			}
+			enc.Encode(outRec)
 		}
 	}
 

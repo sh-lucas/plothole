@@ -44,6 +44,23 @@ func Ctx(ctx context.Context, db *sql.DB, pg any) context.Context {
 	return ctx
 }
 
+type clockKey struct{}
+
+// WithClock attaches a controlled timestamp to ctx for injected func() time.Time clocks.
+func WithClock(ctx context.Context, t time.Time) context.Context {
+	return context.WithValue(ctx, clockKey{}, t)
+}
+
+// Now returns the controlled timestamp from ctx, or time.Now() if unset.
+func Now(ctx context.Context) time.Time {
+	if ctx != nil {
+		if t, ok := ctx.Value(clockKey{}).(time.Time); ok {
+			return t
+		}
+	}
+	return time.Now()
+}
+
 var responseWriterType = reflect.TypeOf((*http.ResponseWriter)(nil)).Elem()
 
 // Result turns an entrypoint's results into an error: a non-nil final error, or an HTTP-like

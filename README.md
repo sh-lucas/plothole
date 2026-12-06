@@ -1,13 +1,15 @@
 # Plothole
 
-Plothole is a semantic state invariant checker for Go + `sqlc` modules (currently targeting SQLite via `modernc.org/sqlite`). Postgres (and maybe MongoDB) are already targeted for the future.
+Plothole is a semantic state invariant checker for Go + `sqlc` modules, supporting **SQLite** (`modernc.org/sqlite`) and **PostgreSQL** (`github.com/jackc/pgx/v5`).
 
-`plothole` treats the database as global program state and each exported entrypoint as a state transition. You write SQL violation queries (invariants that must return 0 rows), and `plothole` compiles and runs your real Go code via `go test -overlay` against isolated SQLite instances to find:
+`plothole` treats the database as global program state and each exported entrypoint as a state transition. You write SQL violation queries (invariants that must return 0 rows), and `plothole` compiles and runs your real Go code via `go test -overlay` against isolated database instances to find:
 
 - **Single-step and multi-step sequence bugs** (`VIOLATED (reachable)`), with a reproducible call trace from an initial state
 - **Unreached legal pre-state violations** (`VIOLATED (only from legal pre-states ...)`), checked one step from pairwise-covered small legal states
 - **Transition invariant violations**, comparing the post-state against `pre.<table>` captured before the request
-- **Concurrency races** (`RACE`), by pausing request `A` at yield points outside transactions, running request `B` to completion, resuming `A`, and filtering out violations reproducible sequentially (`A;B` or `B;A`)
+- **Concurrency races** (`RACE`), by pausing request `A` at yield points (including intra-transaction yield points on PostgreSQL with lock-wait detection via `pg_blocking_pids`), running request `B`, resuming `A`, and filtering out violations reproducible sequentially (`A;B` or `B;A`)
+- **Opt-in idempotency bugs** (`NON-IDEMPOTENT`), by re-executing configured entrypoints with the exact concrete arguments on their resulting state
+- **Time-dependent bugs** via a thread-safe controlled clock (`plothole.AdvanceClock(+step)`)
 
 ## Example
 
@@ -25,10 +27,10 @@ WHERE o.status = 'shipped'
   );
 ```
 
-Run `plothole` directly against the Go + `sqlc` module:
+Run `plothole` using its `plothole.yaml` config:
 
 ```sh
-plothole check -C testdata/orders -inv testdata/orders/invariants.sql
+plothole check -c testdata/orders/plothole.yaml
 ```
 
 Output (excerpt):
@@ -47,33 +49,142 @@ VIOLATED (reachable)  shipped_requires_confirmed_payment — An order can only r
 
 Each handler looks reasonable on its own (`Pay` confirms the payment and marks the order `paid`, `Ship` checks `status == "paid"`), but `Refund` marks the payment `refunded` without updating `orders.status`. Without writing a single test case, `plothole` executes the real Go code and finds the multi-step sequence `Pay(1) → Refund(1) → Ship(1)` that violates the invariant.
 
-This exact runnable example lives in `testdata/orders/` and is verified by `TestOrdersExample` (see also `testdata/toy/` for single-step, sequence, transition, and concurrency-race examples).
+Runnable fixtures in `testdata/` cover each feature set:
+- `testdata/orders/` — multi-step sequence bug (`TestOrdersExample`)
+- `testdata/toy/` — single-step, sequence, transition (`pre.*`), and SQLite concurrency-race examples (`TestToy`)
+- `testdata/uuid_items/` — UUID PKs, composite PK child tables, `seeds.column_values`, `state.numeric_buckets`, and `//go:build plothole` wiring hooks (`TestUUIDItems`)
+- `testdata/pg_bank/` — PostgreSQL `pgx/v5`, ENUMs/UUIDs/BIGSERIAL, `pre.*` transitions, and intra-transaction races vs `SELECT ... FOR UPDATE` (`TestPGBank`)
+- `testdata/clock_idem/` — controlled clock (`AdvanceClock`) and opt-in idempotency checking (`TestClockAndIdempotency`)
 
 ## Install
 
 Requires Go 1.27+ (matching `go.mod`).
 
 ```sh
-go install github.com/sh-lucas/plothole/cmd/plothole@v0.1.0
+go install github.com/sh-lucas/plothole/cmd/plothole@latest
 ```
 
-## Usage
+## Quickstart & CLI
+
+Initialize a starter `plothole.yaml` (and `invariants.sql` stub if missing) in a Go + `sqlc` module:
+
+```sh
+plothole init -C /path/to/module
+```
+
+All commands read `./plothole.yaml` (or `./plothole.yml`) by default, or accept `-c FILE`:
 
 ```sh
 # List exported entrypoints that write state and the tables/columns they modify
-plothole entries -C /path/to/module
+plothole entries -c plothole.yaml
 
 # Find every entrypoint and call site writing a table or table.column
-plothole writers -C /path/to/module account.status
+plothole writers -c plothole.yaml account.status
 
-# Inspect the generated pre-state space for an invariants file
-plothole seeds -C /path/to/module -inv invariants.sql
+# Inspect the generated pre-state space for the configured invariants
+plothole seeds -c plothole.yaml
 
-# Run invariant checks against real module code
-plothole check -C /path/to/module -inv invariants.sql -v
+# Run invariant, race, idempotency, and clock checks against real module code
+plothole check -c plothole.yaml -v
+
+# Emit machine-readable JSON report (for CI)
+plothole check -c plothole.yaml -format json
 ```
 
-### Invariants file format
+### Exit Codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Ok — no findings matching `policy.fail_on` and no infrastructure errors |
+| `1` | Policy failure — violation, race, non-idempotent entrypoint, or partial run matching `policy.fail_on` |
+| `2` | Usage, config validation, harness build, or harness/seed infrastructure error |
+
+### `check` Override Flags
+
+| Flag | Description |
+|---|---|
+| `-c FILE` | Path to `plothole.yaml` (default: `./plothole.yaml` or `./plothole.yml`) |
+| `-only LIST` | Comma-separated subset of invariant names to check |
+| `-format FMT` | Output format override: `text` or `json` |
+| `-reach N` | Reachability search depth from initial states (`0` disables) |
+| `-reach-states N` | Max states expanded during reachability search |
+| `-max-runs N` | Max runs budget |
+| `-workers N` | Parallel harness workers (`0` = `NumCPU`, capped by `postgres.max_workers` on Postgres) |
+| `-timeout DUR` | Time budget split across phases (`PARTIAL` report when spent) |
+| `-keep` / `-work DIR` | Keep generated harness/plan directory or write artifacts to `DIR` |
+| `-v` | Verbose progress on stderr |
+
+## Configuration (`plothole.yaml`)
+
+Unknown YAML fields are strictly rejected. Full configuration schema:
+
+```yaml
+version: 1
+module: .
+engine: auto # auto | sqlite | postgres (auto inspects sqlc.yaml)
+invariants: invariants.sql
+
+postgres:
+  dsn_env: PLOTHOLE_PG_DSN # env var name only (plain-text DSNs are disallowed)
+  max_workers: 4
+  intra_tx_races: true     # yield inside transactions + detect row locks via pg_blocking_pids
+  lock_timeout: 2s
+
+entries:
+  include: "" # regexp over pkg.Type.Method
+  exclude: "" # regexp over pkg.Type.Method
+
+seeds:
+  column_values:
+    # Override or supplement CHECK/ENUM domains per table.column
+    item.status: ["draft", "published", "archived"]
+
+inputs:
+  # Explicit argument tuples per pkg.Type.Method; {"$id":"table","col":"id","i":0} resolves live keys
+  items.Service.AddStock:
+    - [{"$id": "item", "col": "id", "i": 0}, 5]
+
+state:
+  log_tables: [] # append-only tables tracked by row existence instead of full row multiset
+  numeric_buckets:
+    # Track numeric columns in the abstract state via threshold buckets
+    coupon.uses: [0, 1, 2]
+
+checks:
+  # Opt-in idempotency check: regexps matching pkg.Type.Method
+  idempotency:
+    - coupons.Service.Redeem
+    - coupons.Service.Cancel
+  # Opt-in thread-safe controlled clock
+  clock:
+    step: 24h     # positive Go duration; empty disables clock advancement
+    max_steps: 2  # default 2 when step is set; max AdvanceClock transitions per path
+
+search:
+  reach_depth: 10
+  reach_states: 800
+  max_seeds: 2000
+  max_runs: 400000
+  arg_variants: 16
+  race_states: 40
+  no_legal: false
+  workers: 0
+  timeout: 30m
+
+policy:
+  fail_on:
+    - reachable
+    - race
+    - partial
+    - idempotency # also accepts "legal"
+  ignore: []      # invariant names to ignore in policy evaluation
+
+output:
+  format: text    # text | json
+  artifacts_dir: ""
+```
+
+### Invariants File Format
 
 Each invariant is a named SQL violation query that must return **0 rows** when the rule holds. The first column identifies the offending row.
 
@@ -89,32 +200,43 @@ SELECT a.id FROM account a JOIN pre.account o ON o.id = a.id
 WHERE o.status = 'closed' AND a.status <> 'closed';
 ```
 
-The tables and `CHECK (...)` domain columns referenced by your invariants define the state space enumerated by `plothole`.
+## Real-World Schema & Wiring Support
 
-### Main `check` flags
+- **UUIDs, Composite PKs, and `$id` Resolution**: Plothole detects `UUID` columns (both SQLite and Postgres, including `gen_random_uuid()` defaults), generates deterministic UUIDs (`00000000-0000-4000-8000-...`), handles composite primary and foreign keys, decodes `encoding.TextUnmarshaler` / `json.Unmarshaler` inputs, and resolves `{"$id":"table","col":"id","i":0}` placeholders against live rows in the current state.
+- **Wiring Hooks (`//go:build plothole`)**: The harness compiles target code with `-tags plothole`. For services that need custom initialization or request context values (such as authenticated user IDs), add a `//go:build plothole` file in your package defining:
+  - `func PlotholeNew<Type>(db *sql.DB) *<Type>` (or `*pgxpool.Pool`) — overrides constructor wiring for `<Type>`
+  - `func PlotholeContext(ctx context.Context, db *sql.DB) context.Context` (or `(ctx)` / `(ctx, pool)`) — populates context values before each entrypoint call
+- **PostgreSQL (`pgx/v5`)**:
+  - Set `PLOTHOLE_PG_DSN` (or the env var named by `postgres.dsn_env`) to a PostgreSQL instance where `plothole` can create and drop isolated `plothole_<runid>_*` databases.
+  - Child harness processes receive a sanitized environment (all `PG*`, `DATABASE_URL`, and `dsn_env` stripped) and only connect to isolated per-worker databases cloned from a template DB.
+  - `intra_tx_races: true` (default) pauses transaction `A` inside open transactions via a `pgx.QueryTracer`, runs `B` concurrently, and monitors `pg_blocking_pids` to release `A` immediately when `B` is properly serialized by a row lock (such as `SELECT ... FOR UPDATE`).
 
-| Flag | Default | Description |
-|---|---|---|
-| `-C DIR` | `.` | Target module directory (must contain `go.mod` and `sqlc.yaml`) |
-| `-inv FILE` | *(required)* | Invariants SQL file |
-| `-only LIST` | `""` | Comma-separated subset of invariant names to check |
-| `-entries REGEXP` | `""` | Filter entrypoints by `pkg.Type.Method` key |
-| `-reach N` | `10` | Reachability search depth from initial states (`0` disables) |
-| `-reach-states N` | `800` | Max states expanded during reachability search |
-| `-no-legal` | `false` | Skip phase 2 (unreached legal pre-states); faster, reachable results only |
-| `-race N` | `40` | Reachable states used for interleaving search (`0` disables) |
-| `-args N` | `16` | Max argument variants tried per entrypoint |
-| `-max-seeds N` | `2000` | Max pre-states kept |
-| `-max-runs N` | `400000` | Max runs budget |
-| `-workers N` | `NumCPU` | Parallel harness workers |
-| `-timeout DUR` | `30m` | Time budget split across phases (`PARTIAL` report when spent) |
-| `-keep` / `-work DIR` | `false` / `""` | Keep generated harness/plan directory |
-| `-v` | `false` | Verbose progress on stderr |
+## Opt-In Checks
+
+### Idempotency (`checks.idempotency`)
+
+When an entrypoint matches any regexp in `checks.idempotency` (anchor with `^...$` for exact matching) and succeeds with a state change from a reachable state, `plothole` re-executes the **exact same entrypoint with the exact same concrete resolved arguments** (without re-resolving `$id` placeholders) against the resulting post-state.
+
+If the second call mutates any row across any database table (compared via a canonical full-database snapshot excluding auto-updated timestamp columns such as `updated_at` / `modified_at`) or violates any invariant, `plothole` reports `NON-IDEMPOTENT <entry>` (and fails with exit code `1` when `"idempotency"` is in `policy.fail_on`, which is enabled by default).
+
+### Controlled Clock (`checks.clock`)
+
+When `checks.clock.step` is set (for example `24h` with `max_steps: 2`), `plothole`:
+1. Injects a thread-safe per-request clock through `context.Context` (`zzplothole.WithClock` / `zzplothole.Now(ctx)`), anchored at the same base timestamp used to generate seed rows.
+2. Automatically wires injected `func() time.Time` fields and constructor parameters to `func() time.Time { return zzplothole.Now(ctx) }`.
+3. Explores synthetic `plothole.AdvanceClock(+<step>)` transitions during reachability search (up to `max_steps` per path), keeping states at different clock steps distinct.
+
+> **Scope limitation**: `checks.clock` controls **injected `func() time.Time` clocks** wired by `plothole` (via `context.Context`). It does **not** intercept direct `time.Now()` calls in Go code or database-side SQL functions such as `now()`, `CURRENT_TIMESTAMP`, or `datetime('now')`.
 
 ## Tests
 
 ```sh
-go test -v ./...
-```
+# Fast unit tests only
+go test -short -v ./...
 
-Common development commands (`build`, `test`, `test-short`, `vet`, `check`) are also available in the root `justfile` (`just --list`).
+# Full unit + SQLite integration suite
+go test -v ./...
+
+# Include PostgreSQL integration test (requires a local PostgreSQL server)
+PLOTHOLE_PG_DSN="postgres://postgres@localhost:5432/postgres?sslmode=disable" go test -v -run TestPGBank ./cmd/plothole
+```
