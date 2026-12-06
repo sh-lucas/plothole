@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -30,14 +31,27 @@ func TestRunUsageAndErrors(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := Run([]string{"check"}, &out, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "check needs -inv FILE") {
-		t.Fatalf("Run(check) = %d (%q), want 1 with missing -inv error", code, errBuf.String())
+	missingCfg := filepath.Join(t.TempDir(), "missing.yaml")
+	if code := Run([]string{"check", "-c", missingCfg}, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), "config") {
+		t.Fatalf("Run(check missing -c) = %d (%q), want 2 with config error", code, errBuf.String())
 	}
 
 	out.Reset()
 	errBuf.Reset()
-	if code := Run([]string{"writers"}, &out, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "writers needs TABLE[.COLUMN]") {
-		t.Fatalf("Run(writers) = %d (%q), want 1 with missing TABLE error", code, errBuf.String())
+	if code := Run([]string{"writers", "-c", missingCfg}, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), "writers needs exactly one TABLE[.COLUMN]") {
+		t.Fatalf("Run(writers) = %d (%q), want 2 with missing TABLE error", code, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"writers", "orders.status", "-c", missingCfg}, &out, &errBuf); code != 2 {
+		t.Fatalf("Run(writers pos before -c) = %d, want 2", code)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"entries", "-c", missingCfg, "extra"}, &out, &errBuf); code != 2 {
+		t.Fatalf("Run(entries extra arg) = %d, want 2", code)
 	}
 
 	out.Reset()
@@ -48,24 +62,46 @@ func TestRunUsageAndErrors(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := Run([]string{"check", "-h"}, &out, &errBuf); code != 0 || !strings.Contains(errBuf.String(), "flags for check:") {
-		t.Fatalf("Run(check -h) = %d (%q), want 0 with check flags", code, errBuf.String())
+	if code := Run([]string{"check", "-h"}, &out, &errBuf); code != 0 || !strings.Contains(errBuf.String(), "flags:") {
+		t.Fatalf("Run(check -h) = %d (%q), want 0 with flags", code, errBuf.String())
 	}
 
 	out.Reset()
 	errBuf.Reset()
-	if code := Run([]string{"entries", "-C", filepath.Join(t.TempDir(), "does-not-exist")}, &out, &errBuf); code != 1 {
-		t.Fatalf("Run(entries missing -C) = %d, want 1", code)
+	if code := Run([]string{"entries", "-c", missingCfg}, &out, &errBuf); code != 2 {
+		t.Fatalf("Run(entries missing -c) = %d, want 2", code)
+	}
+}
+
+func TestRunInit(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/initmod\n\ngo 1.27\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "schema.sql"), []byte("CREATE TABLE t (id INTEGER PRIMARY KEY);\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "queries.sql"), []byte("-- name: GetT :one\nSELECT id FROM t;\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "sqlc.yaml"), []byte("version: '2'\nsql:\n  - engine: sqlite\n    queries: queries.sql\n    schema: schema.sql\n    gen:\n      go:\n        package: db\n        out: db\n"), 0o644)
+
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"init", "-C", dir}, &out, &errBuf); code != 0 {
+		t.Fatalf("init exited %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "plothole.yaml") || !strings.Contains(out.String(), "invariants.sql") {
+		t.Fatalf("unexpected init stdout: %q", out.String())
+	}
+
+	// Second call without -force fails with exit 2
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"init", "-C", dir}, &out, &errBuf); code != 2 {
+		t.Fatalf("second init exited %d, want 2", code)
 	}
 }
 
 func TestRunSeedsFast(t *testing.T) {
 	t.Setenv("PLOTHOLE_FAST", "1")
-	ordersDir := filepath.Join("..", "..", "testdata", "orders")
-	invFile := filepath.Join(ordersDir, "invariants.sql")
+	ordersCfg := filepath.Join("..", "..", "testdata", "orders", "plothole.yaml")
 
 	var out, errBuf bytes.Buffer
-	if code := Run([]string{"seeds", "-C", ordersDir, "-inv", invFile}, &out, &errBuf); code != 0 {
+	if code := Run([]string{"seeds", "-c", ordersCfg}, &out, &errBuf); code != 0 {
 		t.Fatalf("seeds fast exited %d: %s", code, errBuf.String())
 	}
 	if !strings.Contains(out.String(), "root orders;") {
@@ -74,11 +110,10 @@ func TestRunSeedsFast(t *testing.T) {
 }
 
 func TestRunEntriesWritersSeeds(t *testing.T) {
-	ordersDir := filepath.Join("..", "..", "testdata", "orders")
-	invFile := filepath.Join(ordersDir, "invariants.sql")
+	ordersCfg := filepath.Join("..", "..", "testdata", "orders", "plothole.yaml")
 
 	var out, errBuf bytes.Buffer
-	if code := Run([]string{"entries", "-C", ordersDir}, &out, &errBuf); code != 0 {
+	if code := Run([]string{"entries", "-c", ordersCfg}, &out, &errBuf); code != 0 {
 		t.Fatalf("entries exited %d: %s", code, errBuf.String())
 	}
 	for _, want := range []string{"orders.Service.Pay", "orders.Service.Refund", "orders.Service.Ship"} {
@@ -89,7 +124,7 @@ func TestRunEntriesWritersSeeds(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := Run([]string{"writers", "-C", ordersDir, "orders.status"}, &out, &errBuf); code != 0 {
+	if code := Run([]string{"writers", "-c", ordersCfg, "orders.status"}, &out, &errBuf); code != 0 {
 		t.Fatalf("writers exited %d: %s", code, errBuf.String())
 	}
 	if !strings.Contains(out.String(), "orders.Service.Ship") || !strings.Contains(out.String(), "SetOrderStatus") {
@@ -98,7 +133,7 @@ func TestRunEntriesWritersSeeds(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := Run([]string{"seeds", "-C", ordersDir, "-inv", invFile}, &out, &errBuf); code != 0 {
+	if code := Run([]string{"seeds", "-c", ordersCfg}, &out, &errBuf); code != 0 {
 		t.Fatalf("seeds exited %d: %s", code, errBuf.String())
 	}
 	if !strings.Contains(out.String(), "root orders;") {

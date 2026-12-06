@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+const ReportSchemaVersion = 1
+
 type rViol struct {
 	Inv  string   `json:"inv"`
 	Rows []string `json:"rows"`
@@ -58,6 +60,194 @@ type results struct {
 	raceSt    int
 	partial   bool
 	seedErrs  []string
+}
+
+// Report is the structured outcome of a plothole check run.
+type Report struct {
+	SchemaVersion int                  `json:"schema_version"`
+	Summary       ReportSummary        `json:"summary"`
+	Scope         ReportScope          `json:"scope"`
+	Reachability  ReportReachability   `json:"reachability"`
+	Violations    []ReportViolation    `json:"violations"`
+	RaceStats     ReportRaceStats      `json:"race_stats"`
+	Races         []ReportRace         `json:"races"`
+	Holds         []ReportHold         `json:"holds"`
+	Coverage      []ReportCoverage     `json:"coverage"`
+	Unwired       []ReportUnwired      `json:"unwired,omitempty"`
+	ContextNotes  []string             `json:"context_notes,omitempty"`
+	SeedErrors    []string             `json:"seed_errors,omitempty"`
+	HarnessErrors []ReportHarnessError `json:"harness_errors,omitempty"`
+	Warnings      []string             `json:"warnings,omitempty"`
+	Partial       bool                 `json:"partial"`
+	Failed        bool                 `json:"failed"`
+	FailReasons   []string             `json:"fail_reasons,omitempty"`
+}
+
+type ReportSummary struct {
+	Invariants  int   `json:"invariants"`
+	Entrypoints int   `json:"entrypoints"`
+	Actions     int   `json:"actions"`
+	PreStates   int   `json:"pre_states"`
+	Runs        int   `json:"runs"`
+	TotalMS     int64 `json:"total_ms"`
+	RunMS       int64 `json:"run_ms"`
+}
+
+type ReportScopeTable struct {
+	Name   string   `json:"name"`
+	Vars   []string `json:"vars,omitempty"`
+	Rows   string   `json:"rows"`
+	Depth  int      `json:"depth"`
+	Parent string   `json:"parent,omitempty"`
+}
+
+type ReportScope struct {
+	Tables     []ReportScopeTable `json:"tables"`
+	Legal      int                `json:"legal"`
+	Candidates int                `json:"candidates"`
+	Used       int                `json:"used"`
+}
+
+type ReportReachability struct {
+	Initial  int `json:"initial"`
+	Reached  int `json:"reached"`
+	Expanded int `json:"expanded"`
+}
+
+type ReportViolation struct {
+	Invariant string              `json:"invariant"`
+	Doc       string              `json:"doc,omitempty"`
+	Reachable bool                `json:"reachable"`
+	Ignored   bool                `json:"ignored,omitempty"`
+	By        []ReportViolationBy `json:"by"`
+}
+
+type ReportViolationBy struct {
+	Entry          string          `json:"entry"`
+	Count          int             `json:"count"`
+	TotalRuns      int             `json:"total_runs"`
+	ReachableCount int             `json:"reachable_count"`
+	Examples       []ReportExample `json:"examples"`
+}
+
+type ReportExample struct {
+	Reachable    bool     `json:"reachable"`
+	Seed         string   `json:"seed"`
+	Trace        []string `json:"trace,omitempty"`
+	Pre          string   `json:"pre"`
+	Call         string   `json:"call"`
+	Args         string   `json:"args"`
+	Ran          []string `json:"ran"`
+	FailAt       int      `json:"fail_at"`
+	Err          string   `json:"err,omitempty"`
+	Panic        string   `json:"panic,omitempty"`
+	Post         string   `json:"post"`
+	Rows         []string `json:"rows"`
+	WritesBefore []string `json:"writes_before,omitempty"`
+}
+
+type ReportRaceStats struct {
+	Runs   int `json:"runs"`
+	States int `json:"states"`
+}
+
+type ReportRace struct {
+	Invariant  string   `json:"invariant"`
+	Doc        string   `json:"doc,omitempty"`
+	Ignored    bool     `json:"ignored,omitempty"`
+	EntryA     string   `json:"entry_a"`
+	EntryB     string   `json:"entry_b"`
+	Seed       string   `json:"seed"`
+	Trace      []string `json:"trace,omitempty"`
+	Pre        string   `json:"pre,omitempty"`
+	ArgsA      string   `json:"args_a"`
+	ArgsB      string   `json:"args_b"`
+	YieldPoint int      `json:"yield_point"`
+	Ran        []string `json:"ran"`
+	Errs       string   `json:"errs,omitempty"`
+	Rows       []string `json:"rows"`
+}
+
+type ReportHold struct {
+	Invariant           string   `json:"invariant"`
+	Doc                 string   `json:"doc,omitempty"`
+	ExercisedEntries    int      `json:"exercised_entries"`
+	ZeroCoverageEntries []string `json:"zero_coverage_entries,omitempty"`
+	UnwiredEntries      []string `json:"unwired_entries,omitempty"`
+}
+
+type ReportCoverage struct {
+	Entry           string `json:"entry"`
+	CompletedPct    int    `json:"completed_pct"`
+	OkRuns          int    `json:"ok_runs"`
+	TotalRuns       int    `json:"total_runs"`
+	TopFailureCount int    `json:"top_failure_count,omitempty"`
+	TopFailure      string `json:"top_failure,omitempty"`
+}
+
+type ReportUnwired struct {
+	Entry  string `json:"entry"`
+	Reason string `json:"reason"`
+}
+
+type ReportHarnessError struct {
+	Message string `json:"message"`
+	Count   int    `json:"count"`
+}
+
+// HasInfraError reports whether any harness infrastructure or seed loading error occurred.
+func (r *Report) HasInfraError() bool {
+	return len(r.HarnessErrors) > 0 || len(r.SeedErrors) > 0
+}
+
+// EvaluatePolicy applies ignore rules and sets Failed / FailReasons according to fail_on.
+func (r *Report) EvaluatePolicy(p PolicyCfg) {
+	ignored := map[string]bool{}
+	for _, name := range p.Ignore {
+		if name != "" {
+			ignored[name] = true
+		}
+	}
+	want := map[string]bool{}
+	for _, f := range p.FailOn {
+		want[f] = true
+	}
+	r.Failed = false
+	r.FailReasons = nil
+	reasonSeen := map[string]bool{}
+	addReason := func(reason string) {
+		if !reasonSeen[reason] {
+			reasonSeen[reason] = true
+			r.FailReasons = append(r.FailReasons, reason)
+			r.Failed = true
+		}
+	}
+	for i := range r.Violations {
+		v := &r.Violations[i]
+		v.Ignored = ignored[v.Invariant]
+		if v.Ignored {
+			continue
+		}
+		if v.Reachable && want["reachable"] {
+			addReason("reachable violation: " + v.Invariant)
+		}
+		if !v.Reachable && want["legal"] {
+			addReason("legal pre-state violation: " + v.Invariant)
+		}
+	}
+	for i := range r.Races {
+		rc := &r.Races[i]
+		rc.Ignored = ignored[rc.Invariant]
+		if rc.Ignored {
+			continue
+		}
+		if want["race"] {
+			addReason("race: " + rc.Invariant)
+		}
+	}
+	if r.Partial && want["partial"] {
+		addReason("partial run (timeout budget exhausted)")
+	}
 }
 
 func loadResults(path string) (*results, error) {
@@ -141,15 +331,41 @@ func (r *results) trace(id int, actions []planAction) (seed string, steps []stri
 	return "?", steps
 }
 
-func report(w io.Writer, a *Analysis, invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planAction, actEntry map[int]*Entry,
-	h *harness, r *results, total, runTime time.Duration) error {
+func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planAction,
+	h *harness, r *results, total, runTime time.Duration, policy PolicyCfg) *Report {
 	runs := 0
 	for _, st := range r.stats {
 		runs += num(st, "runs")
 	}
-	fmt.Fprintf(w, "plothole check — %d invariants, %d entrypoints, %d actions, %d pre-states, %d runs (%s total, %s running)\n",
-		len(invs), len(h.entries), len(actions), len(seeds), runs, total.Round(time.Second), runTime.Round(time.Second))
-	var tdesc []string
+	rep := &Report{
+		SchemaVersion: ReportSchemaVersion,
+		Summary: ReportSummary{
+			Invariants:  len(invs),
+			Entrypoints: len(h.entries),
+			Actions:     len(actions),
+			PreStates:   len(seeds),
+			Runs:        runs,
+			TotalMS:     total.Milliseconds(),
+			RunMS:       runTime.Milliseconds(),
+		},
+		Scope: ReportScope{
+			Legal:      sp.Legal,
+			Candidates: sp.Candidates,
+			Used:       len(seeds),
+		},
+		RaceStats: ReportRaceStats{
+			Runs:   r.raceRuns,
+			States: r.raceSt,
+		},
+		Partial:      r.partial,
+		Violations:   []ReportViolation{},
+		Races:        []ReportRace{},
+		Holds:        []ReportHold{},
+		Coverage:     []ReportCoverage{},
+		ContextNotes: append([]string(nil), h.ctxNotes...),
+		SeedErrors:   append([]string(nil), r.seedErrs...),
+	}
+
 	for _, ct := range sp.Tables {
 		var vs []string
 		for _, c := range ct.Vars {
@@ -162,35 +378,45 @@ func report(w io.Writer, a *Analysis, invs []*Invariant, sp *SeedSpace, seeds []
 		case ct.Depth >= 2:
 			n = "0-1 row"
 		}
-		tdesc = append(tdesc, fmt.Sprintf("%s[%s; %s]", ct.T.Name, strings.Join(vs, ","), n))
+		rep.Scope.Tables = append(rep.Scope.Tables, ReportScopeTable{
+			Name:   ct.T.Name,
+			Vars:   vs,
+			Rows:   n,
+			Depth:  ct.Depth,
+			Parent: ct.Parent,
+		})
 	}
-	fmt.Fprintf(w, "scope: %s; %d legal pre-states (all invariants hold) of %d candidates, %d used (pairwise cover)\n",
-		strings.Join(tdesc, " "), sp.Legal, sp.Candidates, len(seeds))
+
 	harnessErrs := map[string]int{}
 	for _, st := range r.stats {
-		if m, ok := st["errs"].(map[string]any); ok {
+		if m, ok := st["infra_errs"].(map[string]any); ok {
 			for msg, n := range m {
-				for _, pfx := range []string{"reset:", "restore:", "snapshot:", "open:", "plothole:"} {
-					if strings.HasPrefix(msg, pfx) {
-						harnessErrs[msg] += int(n.(float64))
-					}
+				if f, ok := n.(float64); ok {
+					harnessErrs[msg] += int(f)
 				}
 			}
 		}
 	}
-	for msg, n := range harnessErrs {
-		fmt.Fprintf(w, "HARNESS ERROR (%d runs): %s — those runs tested nothing\n", n, msg)
+	var heKeys []string
+	for msg := range harnessErrs {
+		heKeys = append(heKeys, msg)
 	}
-	if r.partial {
-		fmt.Fprintf(w, "PARTIAL: the -timeout budget ran out; the counts below cover only the runs that were done\n")
+	sort.Strings(heKeys)
+	for _, msg := range heKeys {
+		rep.HarnessErrors = append(rep.HarnessErrors, ReportHarnessError{Message: msg, Count: harnessErrs[msg]})
 	}
+
 	nReach := 0
 	for _, n := range r.nodes {
 		if n.Reach {
 			nReach++
 		}
 	}
-	fmt.Fprintf(w, "reachability: %d initial states (root rows without dependents), %d states reached, %d expanded\n\n", sp.Initial, nReach, r.reachExp)
+	rep.Reachability = ReportReachability{
+		Initial:  sp.Initial,
+		Reached:  nReach,
+		Expanded: r.reachExp,
+	}
 
 	type key struct{ inv, entry string }
 	byInvEntry := map[key][]*rOut{}
@@ -200,9 +426,12 @@ func report(w io.Writer, a *Analysis, invs []*Invariant, sp *SeedSpace, seeds []
 		inv, act, _ := strings.Cut(k, "|")
 		var ai int
 		fmt.Sscan(act, &ai)
-		countIE[key{inv, actions[ai].Entry}] += n
-		reachIE[key{inv, actions[ai].Entry}] += r.reachViol[k]
+		if ai >= 0 && ai < len(actions) {
+			countIE[key{inv, actions[ai].Entry}] += n
+			reachIE[key{inv, actions[ai].Entry}] += r.reachViol[k]
+		}
 	}
+
 	focus := map[string]map[string]bool{}
 	for _, ct := range sp.Tables {
 		f := map[string]bool{}
@@ -214,11 +443,14 @@ func report(w io.Writer, a *Analysis, invs []*Invariant, sp *SeedSpace, seeds []
 		}
 		focus[ct.T.Name] = f
 	}
+
 	isReach := func(o *rOut) bool { n := r.nodes[o.From]; return n != nil && n.Reach }
 	for _, v := range r.viols {
 		for _, vv := range v.Viol {
-			k := key{vv.Inv, actions[v.Action].Entry}
-			byInvEntry[k] = append(byInvEntry[k], v)
+			if v.Action >= 0 && v.Action < len(actions) {
+				k := key{vv.Inv, actions[v.Action].Entry}
+				byInvEntry[k] = append(byInvEntry[k], v)
+			}
 		}
 	}
 	for k := range byInvEntry {
@@ -233,24 +465,42 @@ func report(w io.Writer, a *Analysis, invs []*Invariant, sp *SeedSpace, seeds []
 			return false
 		})
 	}
+
 	entryByKey := map[string]*Entry{}
 	for _, e := range h.entries {
 		entryByKey[e.Key] = e
 	}
-	// effective runs per entry: completed without error
+	invDoc := map[string]string{}
+	for _, inv := range invs {
+		invDoc[inv.Name] = inv.Doc
+	}
+
 	okRuns := map[string]int{}
 	allRuns := map[string]int{}
 	for ai, st := range r.stats {
+		if ai < 0 || ai >= len(actions) {
+			continue
+		}
 		e := actions[ai].Entry
 		allRuns[e] += num(st, "runs")
 		bad := 0
 		if errs, ok := st["errs"].(map[string]any); ok {
 			for _, n := range errs {
-				bad += int(n.(float64))
+				if f, ok := n.(float64); ok {
+					bad += int(f)
+				}
+			}
+		}
+		if ierrs, ok := st["infra_errs"].(map[string]any); ok {
+			for _, n := range ierrs {
+				if f, ok := n.(float64); ok {
+					bad += int(f)
+				}
 			}
 		}
 		okRuns[e] += num(st, "runs") - bad
 	}
+
 	var violated, preserved []*Invariant
 	for _, inv := range invs {
 		found := false
@@ -277,14 +527,19 @@ func report(w io.Writer, a *Analysis, invs []*Invariant, sp *SeedSpace, seeds []
 		}
 		return (ri > 0) && (rj == 0)
 	})
+
 	for _, inv := range violated {
-		tag := "VIOLATED (only from legal pre-states not reached from an initial state)"
+		isInvReach := false
 		for k, n := range reachIE {
 			if k.inv == inv.Name && n > 0 {
-				tag = "VIOLATED (reachable)"
+				isInvReach = true
 			}
 		}
-		fmt.Fprintf(w, "%s  %s — %s\n", tag, inv.Name, inv.Doc)
+		rv := ReportViolation{
+			Invariant: inv.Name,
+			Doc:       inv.Doc,
+			Reachable: isInvReach,
+		}
 		var ks []key
 		for k := range countIE {
 			if k.inv == inv.Name {
@@ -298,11 +553,15 @@ func report(w io.Writer, a *Analysis, invs []*Invariant, sp *SeedSpace, seeds []
 			return ks[i].entry < ks[j].entry
 		})
 		for _, k := range ks {
-			fmt.Fprintf(w, "  by %s — %d of %d runs broke it (%d from reachable states)\n", k.entry, countIE[k], allRuns[k.entry], reachIE[k])
-			exs := byInvEntry[k]
+			vby := ReportViolationBy{
+				Entry:          k.entry,
+				Count:          countIE[k],
+				TotalRuns:      allRuns[k.entry],
+				ReachableCount: reachIE[k],
+			}
 			shown := 0
 			seenPre := map[string]bool{}
-			for _, ex := range exs {
+			for _, ex := range byInvEntry[k] {
 				if shown == 2 {
 					break
 				}
@@ -321,41 +580,26 @@ func report(w io.Writer, a *Analysis, invs []*Invariant, sp *SeedSpace, seeds []
 						vv = x
 					}
 				}
-				if isReach(ex) {
-					seed, steps := r.trace(ex.From, actions)
-					if len(steps) == 0 {
-						fmt.Fprintf(w, "    reach: initial state %s\n", seed)
-					} else {
-						fmt.Fprintf(w, "    reach: initial state %s → %s\n", seed, strings.Join(steps, " → "))
-					}
+				rex := ReportExample{
+					Reachable: isReach(ex),
+					Call:      k.entry,
+					Args:      ex.Args,
+					Ran:       append([]string(nil), ex.Log...),
+					FailAt:    vv.At,
+					Err:       ex.Err,
+					Panic:     ex.Panic,
+					Rows:      append([]string(nil), vv.Rows...),
+				}
+				if rex.Reachable {
+					rex.Seed, rex.Trace = r.trace(ex.From, actions)
 				} else {
-					seedName := "?"
-					if n := r.nodes[ex.From]; n != nil {
-						seedName = n.Seed
+					rex.Seed = "?"
+					if n := r.nodes[ex.From]; n != nil && n.Seed != "" {
+						rex.Seed = n.Seed
 					}
-					fmt.Fprintf(w, "    reach: none found (legal pre-state %s)\n", seedName)
 				}
-				preS, postS := stateView(ex.Before, ex.After, focus)
-				fmt.Fprintf(w, "    pre:   %s\n", preS)
-				fmt.Fprintf(w, "    call:  %s(%s)\n", k.entry, ex.Args)
-				var steps []string
-				for i, l := range ex.Log {
-					if i == vv.At {
-						steps = append(steps, "⟂")
-					}
-					steps = append(steps, l)
-				}
-				if vv.At >= len(ex.Log) {
-					steps = append(steps, "⟂")
-				}
-				fmt.Fprintf(w, "    ran:   %s   (⟂ = first commit where it fails)\n", strings.Join(steps, " → "))
-				if ex.Err != "" || ex.Panic != "" {
-					fmt.Fprintf(w, "    then:  %s%s\n", ex.Err, ex.Panic)
-				}
-				fmt.Fprintf(w, "    post:  %s   (* = changed)\n", postS)
-				fmt.Fprintf(w, "    rows:  %s\n", strings.Join(vv.Rows, ", "))
+				rex.Pre, rex.Post = stateView(ex.Before, ex.After, focus)
 				if e := entryByKey[k.entry]; e != nil {
-					var ws []string
 					seen := map[string]bool{}
 					for i, l := range ex.Log {
 						if i >= vv.At {
@@ -364,24 +608,26 @@ func report(w io.Writer, a *Analysis, invs []*Invariant, sp *SeedSpace, seeds []
 						for _, p := range writeSites(e, l) {
 							if !seen[l+p] {
 								seen[l+p] = true
-								ws = append(ws, l+" @ "+p)
+								rex.WritesBefore = append(rex.WritesBefore, l+" @ "+p)
 							}
 						}
 					}
-					if len(ws) > 0 {
-						fmt.Fprintf(w, "    writes before ⟂: %s\n", strings.Join(ws, "; "))
-					}
 				}
+				vby.Examples = append(vby.Examples, rex)
 			}
+			rv.By = append(rv.By, vby)
 		}
-		fmt.Fprintln(w)
+		rep.Violations = append(rep.Violations, rv)
 	}
+
 	if r.raceRuns > 0 {
-		fmt.Fprintf(w, "INTERLEAVINGS — %d runs from %d reachable states: A paused before a statement outside a transaction, B ran to the end, A resumed\n", r.raceRuns, r.raceSt)
 		type rk struct{ inv, a, b string }
 		groups := map[rk][]*rOut{}
 		var order []rk
 		for _, x := range r.races {
+			if x.Action < 0 || x.Action >= len(actions) || x.B < 0 || x.B >= len(actions) {
+				continue
+			}
 			for _, v := range x.Viol {
 				k := rk{v.Inv, actions[x.Action].Entry, actions[x.B].Entry}
 				if groups[k] == nil {
@@ -389,9 +635,6 @@ func report(w io.Writer, a *Analysis, invs []*Invariant, sp *SeedSpace, seeds []
 				}
 				groups[k] = append(groups[k], x)
 			}
-		}
-		if len(order) == 0 {
-			fmt.Fprintln(w, "  no violation that the sequential orders A;B and B;A do not also produce")
 		}
 		sort.Slice(order, func(i, j int) bool {
 			if order[i].inv != order[j].inv {
@@ -401,64 +644,92 @@ func report(w io.Writer, a *Analysis, invs []*Invariant, sp *SeedSpace, seeds []
 		})
 		for _, k := range order {
 			x := groups[k][0]
-			fmt.Fprintf(w, "  RACE  %s — A=%s ‖ B=%s (neither A;B nor B;A breaks it)\n", k.inv, k.a, k.b)
 			seed, steps := r.trace(x.From, actions)
-			fmt.Fprintf(w, "    reach: initial state %s", seed)
-			if len(steps) > 0 {
-				fmt.Fprintf(w, " → %s", strings.Join(steps, " → "))
-			}
-			fmt.Fprintln(w)
+			pre := ""
 			if n := r.nodes[x.From]; n != nil {
-				fmt.Fprintf(w, "    pre:   %s\n", n.Key)
+				pre = n.Key
 			}
-			fmt.Fprintf(w, "    A:     %s(%s), paused at yield point %d\n", k.a, x.Args, x.K)
-			fmt.Fprintf(w, "    B:     %s(%s)\n", k.b, x.ArgsB)
-			fmt.Fprintf(w, "    ran:   %s   (‖ = B runs here)\n", strings.Join(x.Log, " → "))
-			if x.Err != "" {
-				fmt.Fprintf(w, "    errs:  %s\n", x.Err)
-			}
+			var rows []string
 			for _, v := range x.Viol {
 				if v.Inv == k.inv {
-					fmt.Fprintf(w, "    rows:  %s\n", strings.Join(v.Rows, ", "))
+					rows = append(rows, v.Rows...)
 				}
 			}
+			rep.Races = append(rep.Races, ReportRace{
+				Invariant:  k.inv,
+				Doc:        invDoc[k.inv],
+				EntryA:     k.a,
+				EntryB:     k.b,
+				Seed:       seed,
+				Trace:      steps,
+				Pre:        pre,
+				ArgsA:      x.Args,
+				ArgsB:      x.ArgsB,
+				YieldPoint: x.K,
+				Ran:        append([]string(nil), x.Log...),
+				Errs:       x.Err,
+				Rows:       rows,
+			})
 		}
-		fmt.Fprintln(w)
 	}
+
+	var uk []string
+	for k := range h.unwired {
+		uk = append(uk, k)
+	}
+	sort.Strings(uk)
+	for _, k := range uk {
+		rep.Unwired = append(rep.Unwired, ReportUnwired{Entry: k, Reason: h.unwired[k]})
+	}
+
 	for _, inv := range preserved {
 		touch := 0
+		var zeroCov []string
 		for _, e := range h.entries {
 			if okRuns[e.Key] > 0 {
 				touch++
+			} else {
+				zeroCov = append(zeroCov, e.Key)
 			}
 		}
-		fmt.Fprintf(w, "HOLDS (in scope)  %s — no completed run of %d entrypoints broke it\n", inv.Name, touch)
+		sort.Strings(zeroCov)
+		rep.Holds = append(rep.Holds, ReportHold{
+			Invariant:           inv.Name,
+			Doc:                 inv.Doc,
+			ExercisedEntries:    touch,
+			ZeroCoverageEntries: zeroCov,
+			UnwiredEntries:      append([]string(nil), uk...),
+		})
 	}
-	fmt.Fprintln(w)
-	// coverage
-	fmt.Fprintln(w, "COVERAGE")
-	var keys []string
+
+	var covKeys []string
 	for k := range allRuns {
-		keys = append(keys, k)
+		covKeys = append(covKeys, k)
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
+	sort.Strings(covKeys)
+	for _, k := range covKeys {
 		ok, all := okRuns[k], allRuns[k]
 		if all == 0 {
 			continue
 		}
 		pct := 100 * ok / all
-		line := fmt.Sprintf("  %-48s %3d%% runs completed", k, pct)
+		rc := ReportCoverage{
+			Entry:        k,
+			CompletedPct: pct,
+			OkRuns:       ok,
+			TotalRuns:    all,
+		}
 		if pct < 100 {
-			// top error
 			errs := map[string]int{}
 			for ai, st := range r.stats {
-				if actions[ai].Entry != k {
+				if ai < 0 || ai >= len(actions) || actions[ai].Entry != k {
 					continue
 				}
 				if m, ok := st["errs"].(map[string]any); ok {
 					for msg, n := range m {
-						errs[msg] += int(n.(float64))
+						if f, ok := n.(float64); ok {
+							errs[msg] += int(f)
+						}
 					}
 				}
 			}
@@ -468,22 +739,159 @@ func report(w io.Writer, a *Analysis, invs []*Invariant, sp *SeedSpace, seeds []
 					best, bn = msg, n
 				}
 			}
-			line += fmt.Sprintf("; top failure (%d): %s", bn, best)
+			rc.TopFailureCount = bn
+			rc.TopFailure = best
+		}
+		rep.Coverage = append(rep.Coverage, rc)
+	}
+
+	for _, ig := range policy.Ignore {
+		if ig != "" {
+			if _, ok := invDoc[ig]; !ok {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("policy.ignore references unknown invariant %q", ig))
+			}
+		}
+	}
+	rep.EvaluatePolicy(policy)
+	return rep
+}
+
+// FormatJSON renders r as a single formatted JSON document to w.
+func FormatJSON(w io.Writer, r *Report) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(r)
+}
+
+// FormatText renders r in human-readable text format to w.
+func FormatText(w io.Writer, r *Report) error {
+	totalDur := time.Duration(r.Summary.TotalMS) * time.Millisecond
+	runDur := time.Duration(r.Summary.RunMS) * time.Millisecond
+	fmt.Fprintf(w, "plothole check — %d invariants, %d entrypoints, %d actions, %d pre-states, %d runs (%s total, %s running)\n",
+		r.Summary.Invariants, r.Summary.Entrypoints, r.Summary.Actions, r.Summary.PreStates, r.Summary.Runs,
+		totalDur.Round(time.Second), runDur.Round(time.Second))
+	var tdesc []string
+	for _, tb := range r.Scope.Tables {
+		tdesc = append(tdesc, fmt.Sprintf("%s[%s; %s]", tb.Name, strings.Join(tb.Vars, ","), tb.Rows))
+	}
+	fmt.Fprintf(w, "scope: %s; %d legal pre-states (all invariants hold) of %d candidates, %d used (pairwise cover)\n",
+		strings.Join(tdesc, " "), r.Scope.Legal, r.Scope.Candidates, r.Scope.Used)
+	for _, he := range r.HarnessErrors {
+		fmt.Fprintf(w, "HARNESS ERROR (%d runs): %s — those runs tested nothing\n", he.Count, he.Message)
+	}
+	for _, wmsg := range r.Warnings {
+		fmt.Fprintf(w, "WARNING: %s\n", wmsg)
+	}
+	if r.Partial {
+		fmt.Fprintf(w, "PARTIAL: the timeout budget ran out; the counts below cover only the runs that were done\n")
+	}
+	fmt.Fprintf(w, "reachability: %d initial states (root rows without dependents), %d states reached, %d expanded\n\n",
+		r.Reachability.Initial, r.Reachability.Reached, r.Reachability.Expanded)
+
+	for _, v := range r.Violations {
+		tag := "VIOLATED (only from legal pre-states not reached from an initial state)"
+		if v.Reachable {
+			tag = "VIOLATED (reachable)"
+		}
+		if v.Ignored {
+			tag = "IGNORED " + tag
+		}
+		fmt.Fprintf(w, "%s  %s — %s\n", tag, v.Invariant, v.Doc)
+		for _, by := range v.By {
+			fmt.Fprintf(w, "  by %s — %d of %d runs broke it (%d from reachable states)\n",
+				by.Entry, by.Count, by.TotalRuns, by.ReachableCount)
+			for _, ex := range by.Examples {
+				if ex.Reachable {
+					if len(ex.Trace) == 0 {
+						fmt.Fprintf(w, "    reach: initial state %s\n", ex.Seed)
+					} else {
+						fmt.Fprintf(w, "    reach: initial state %s → %s\n", ex.Seed, strings.Join(ex.Trace, " → "))
+					}
+				} else {
+					fmt.Fprintf(w, "    reach: none found (legal pre-state %s)\n", ex.Seed)
+				}
+				fmt.Fprintf(w, "    pre:   %s\n", ex.Pre)
+				fmt.Fprintf(w, "    call:  %s(%s)\n", ex.Call, ex.Args)
+				var steps []string
+				for i, l := range ex.Ran {
+					if i == ex.FailAt {
+						steps = append(steps, "⟂")
+					}
+					steps = append(steps, l)
+				}
+				if ex.FailAt >= len(ex.Ran) {
+					steps = append(steps, "⟂")
+				}
+				fmt.Fprintf(w, "    ran:   %s   (⟂ = first commit where it fails)\n", strings.Join(steps, " → "))
+				if ex.Err != "" || ex.Panic != "" {
+					fmt.Fprintf(w, "    then:  %s%s\n", ex.Err, ex.Panic)
+				}
+				fmt.Fprintf(w, "    post:  %s   (* = changed)\n", ex.Post)
+				fmt.Fprintf(w, "    rows:  %s\n", strings.Join(ex.Rows, ", "))
+				if len(ex.WritesBefore) > 0 {
+					fmt.Fprintf(w, "    writes before ⟂: %s\n", strings.Join(ex.WritesBefore, "; "))
+				}
+			}
+		}
+		fmt.Fprintln(w)
+	}
+
+	if r.RaceStats.Runs > 0 {
+		fmt.Fprintf(w, "INTERLEAVINGS — %d runs from %d reachable states: A paused before a statement outside a transaction, B ran to the end, A resumed\n",
+			r.RaceStats.Runs, r.RaceStats.States)
+		if len(r.Races) == 0 {
+			fmt.Fprintln(w, "  no violation that the sequential orders A;B and B;A do not also produce")
+		}
+		for _, rc := range r.Races {
+			prefix := "RACE"
+			if rc.Ignored {
+				prefix = "IGNORED RACE"
+			}
+			fmt.Fprintf(w, "  %s  %s — A=%s ‖ B=%s (neither A;B nor B;A breaks it)\n", prefix, rc.Invariant, rc.EntryA, rc.EntryB)
+			fmt.Fprintf(w, "    reach: initial state %s", rc.Seed)
+			if len(rc.Trace) > 0 {
+				fmt.Fprintf(w, " → %s", strings.Join(rc.Trace, " → "))
+			}
+			fmt.Fprintln(w)
+			if rc.Pre != "" {
+				fmt.Fprintf(w, "    pre:   %s\n", rc.Pre)
+			}
+			fmt.Fprintf(w, "    A:     %s(%s), paused at yield point %d\n", rc.EntryA, rc.ArgsA, rc.YieldPoint)
+			fmt.Fprintf(w, "    B:     %s(%s)\n", rc.EntryB, rc.ArgsB)
+			fmt.Fprintf(w, "    ran:   %s   (‖ = B runs here)\n", strings.Join(rc.Ran, " → "))
+			if rc.Errs != "" {
+				fmt.Fprintf(w, "    errs:  %s\n", rc.Errs)
+			}
+			fmt.Fprintf(w, "    rows:  %s\n", strings.Join(rc.Rows, ", "))
+		}
+		fmt.Fprintln(w)
+	}
+
+	for _, hd := range r.Holds {
+		caveat := ""
+		if len(hd.ZeroCoverageEntries) > 0 || len(hd.UnwiredEntries) > 0 {
+			caveat = fmt.Sprintf(" [warning: %d zero-coverage, %d unwired]", len(hd.ZeroCoverageEntries), len(hd.UnwiredEntries))
+		}
+		fmt.Fprintf(w, "HOLDS (in scope)  %s — no completed run of %d entrypoints broke it%s\n",
+			hd.Invariant, hd.ExercisedEntries, caveat)
+	}
+	fmt.Fprintln(w)
+
+	fmt.Fprintln(w, "COVERAGE")
+	for _, c := range r.Coverage {
+		line := fmt.Sprintf("  %-48s %3d%% runs completed", c.Entry, c.CompletedPct)
+		if c.CompletedPct < 100 && c.TopFailureCount > 0 {
+			line += fmt.Sprintf("; top failure (%d): %s", c.TopFailureCount, c.TopFailure)
 		}
 		fmt.Fprintln(w, line)
 	}
-	var uk []string
-	for k := range h.unwired {
-		uk = append(uk, k)
+	for _, u := range r.Unwired {
+		fmt.Fprintf(w, "  %-48s not run: %s\n", u.Entry, u.Reason)
 	}
-	sort.Strings(uk)
-	for _, k := range uk {
-		fmt.Fprintf(w, "  %-48s not run: %s\n", k, h.unwired[k])
-	}
-	for _, n := range h.ctxNotes {
+	for _, n := range r.ContextNotes {
 		fmt.Fprintf(w, "  %s\n", n)
 	}
-	for _, e := range r.seedErrs {
+	for _, e := range r.SeedErrors {
 		fmt.Fprintf(w, "  pre-state failed to load: %s\n", e)
 	}
 	return nil
@@ -529,11 +937,9 @@ func stateView(pre, post []string, focus map[string]map[string]bool) (string, st
 		}
 		preOut = append(preOut, r.table+"("+strings.Join(kv, " ")+r.mult+")")
 	}
-	used := map[string]int{}
 	var postOut []string
 	for _, s := range post {
 		r := parseViewRow(s)
-		// match the pre row of the same table sharing most values
 		var best *viewRow
 		bestN := -1
 		for i := range byTable[r.table] {
@@ -548,7 +954,6 @@ func stateView(pre, post []string, focus map[string]map[string]bool) (string, st
 				best, bestN = c, n
 			}
 		}
-		used[r.table]++
 		var kv []string
 		for j, p := range r.kv {
 			changed := best == nil || j >= len(best.kv) || best.kv[j] != p

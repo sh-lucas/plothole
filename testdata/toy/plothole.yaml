@@ -1,0 +1,11 @@
+version: 1
+module: .
+invariants: invariants.sql
+search:
+  workers: 4
+policy:
+  fail_on:
+    - reachable
+    - race
+output:
+  format: text

@@ -2,7 +2,9 @@ package plothole
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -139,11 +141,220 @@ func TestReportMissingNodeNoPanic(t *testing.T) {
 		violCount: map[string]int{"r1|0": 1},
 		reachViol: map[string]int{},
 	}
-	if err := report(&buf, nil, invs, sp, nil, actions, nil, h, res, time.Second, time.Second); err != nil {
-		t.Fatalf("report: %v", err)
+	rep := buildReport(invs, sp, nil, actions, h, res, time.Second, time.Second, PolicyCfg{FailOn: []string{"reachable", "race"}})
+	if err := FormatText(&buf, rep); err != nil {
+		t.Fatalf("FormatText: %v", err)
 	}
 	if !strings.Contains(buf.String(), "legal pre-state ?") {
 		t.Fatalf("expected fallback seed name '?', got:\n%s", buf.String())
+	}
+	if rep.Failed {
+		t.Fatalf("unreached legal violation should not fail with default fail_on [reachable, race]")
+	}
+	rep.EvaluatePolicy(PolicyCfg{FailOn: []string{"legal"}})
+	if !rep.Failed {
+		t.Fatalf("expected legal violation to fail when fail_on includes legal")
+	}
+	rep.EvaluatePolicy(PolicyCfg{FailOn: []string{"legal"}, Ignore: []string{"r1"}})
+	if rep.Failed || !rep.Violations[0].Ignored {
+		t.Fatalf("expected ignored invariant r1 not to fail: failed=%v ignored=%v", rep.Failed, rep.Violations[0].Ignored)
+	}
+
+	var jbuf bytes.Buffer
+	if err := FormatJSON(&jbuf, rep); err != nil {
+		t.Fatalf("FormatJSON: %v", err)
+	}
+	var decoded Report
+	if err := json.Unmarshal(jbuf.Bytes(), &decoded); err != nil {
+		t.Fatalf("JSON round-trip failed: %v", err)
+	}
+	if decoded.SchemaVersion != ReportSchemaVersion || len(decoded.Violations) != 1 || !decoded.Violations[0].Ignored {
+		t.Fatalf("unexpected decoded JSON report: %+v", decoded)
+	}
+}
+
+func TestConfigLoadValidationAndInit(t *testing.T) {
+	dir := t.TempDir()
+	// Strict unknown field rejection
+	badCfg := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(badCfg, []byte("version: 1\nunknown_key: true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(badCfg); err == nil || !strings.Contains(err.Error(), "unknown_key") {
+		t.Fatalf("expected unknown field error, got %v", err)
+	}
+
+	// Valid config with explicit zero overrides and empty fail_on
+	okCfg := filepath.Join(dir, "ok.yaml")
+	content := `version: 1
+module: .
+invariants: inv.sql
+search:
+  reach_depth: 0
+  race_states: 0
+policy:
+  fail_on: []
+  ignore: [foo]
+output:
+  format: json
+`
+	if err := os.WriteFile(okCfg, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(okCfg)
+	if err != nil {
+		t.Fatalf("LoadConfig(ok): %v", err)
+	}
+	if *cfg.Search.ReachDepth != 0 || *cfg.Search.RaceStates != 0 {
+		t.Fatalf("explicit 0 values were overwritten: reach=%d race=%d", *cfg.Search.ReachDepth, *cfg.Search.RaceStates)
+	}
+	if len(cfg.Policy.FailOn) != 0 {
+		t.Fatalf("explicit empty fail_on was overwritten: %v", cfg.Policy.FailOn)
+	}
+	if cfg.Invariants != filepath.Join(dir, "inv.sql") {
+		t.Fatalf("Invariants path not resolved relative to config: %q", cfg.Invariants)
+	}
+	if cfg.Output.Format != "json" {
+		t.Fatalf("Format = %q, want json", cfg.Output.Format)
+	}
+
+	// InitConfig on minimal Go+sqlc project
+	proj := t.TempDir()
+	os.WriteFile(filepath.Join(proj, "go.mod"), []byte("module example.com/p\n\ngo 1.27\n"), 0o644)
+	os.WriteFile(filepath.Join(proj, "schema.sql"), []byte("CREATE TABLE t (id INTEGER PRIMARY KEY);\n"), 0o644)
+	os.WriteFile(filepath.Join(proj, "queries.sql"), []byte("-- name: GetT :one\nSELECT id FROM t;\n"), 0o644)
+	os.WriteFile(filepath.Join(proj, "sqlc.yaml"), []byte("version: '2'\nsql:\n  - engine: sqlite\n    queries: queries.sql\n    schema: schema.sql\n    gen:\n      go:\n        package: db\n        out: db\n"), 0o644)
+	cfgPath, invCreated, err := InitConfig(proj, false)
+	if err != nil || !invCreated {
+		t.Fatalf("InitConfig failed: path=%q invCreated=%v err=%v", cfgPath, invCreated, err)
+	}
+	if _, err := LoadConfig(cfgPath); err != nil {
+		t.Fatalf("generated plothole.yaml failed LoadConfig: %v", err)
+	}
+	if _, _, err := InitConfig(proj, false); err == nil {
+		t.Fatalf("expected InitConfig without -force to fail when plothole.yaml exists")
+	}
+}
+
+func TestExpandSQLPathsIgnoresDownMigrations(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"001_init.up.sql", "001_init.down.sql", "002_extra.sql", "003_drop.DOWN.SQL"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("-- sql\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := expandSQLPaths(dir)
+	if err != nil {
+		t.Fatalf("expandSQLPaths: %v", err)
+	}
+	want := []string{
+		filepath.Join(dir, "001_init.up.sql"),
+		filepath.Join(dir, "002_extra.sql"),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("expandSQLPaths = %v, want %v", got, want)
+	}
+}
+
+func TestReportHasInfraError(t *testing.T) {
+	r := &Report{}
+	if r.HasInfraError() {
+		t.Fatalf("empty report should not have infra error")
+	}
+	r.SeedErrors = []string{"s0: foreign_key_check failed"}
+	if !r.HasInfraError() {
+		t.Fatalf("seed error should trigger HasInfraError")
+	}
+	r2 := &Report{HarnessErrors: []ReportHarnessError{{Message: "reset: busy", Count: 1}}}
+	if !r2.HasInfraError() {
+		t.Fatalf("harness error should trigger HasInfraError")
+	}
+
+	// Domain errors starting with "open:" or "restore:" must NOT become harness infra errors.
+	invs := []*Invariant{{Name: "r1", Doc: "rule 1"}}
+	sp := &SeedSpace{Root: "t"}
+	actions := []planAction{{Entry: "pkg.Svc.Do"}}
+	h := &harness{unwired: map[string]string{}}
+	res := &results{
+		nodes: map[int]*rNode{},
+		stats: map[int]map[string]any{
+			0: {
+				"runs":       float64(2),
+				"errs":       map[string]any{"open: account already open": float64(1)},
+				"infra_errs": map[string]any{},
+			},
+		},
+		violCount: map[string]int{},
+		reachViol: map[string]int{},
+		partial:   true,
+	}
+	rep := buildReport(invs, sp, nil, actions, h, res, time.Second, time.Second, PolicyCfg{
+		FailOn: []string{"reachable", "race", "partial"},
+		Ignore: []string{"nonexistent_inv"},
+	})
+	if rep.HasInfraError() {
+		t.Fatalf("domain error 'open: ...' wrongly classified as infra error: %+v", rep.HarnessErrors)
+	}
+	if !rep.Failed || len(rep.FailReasons) == 0 || !strings.Contains(rep.FailReasons[0], "partial") {
+		t.Fatalf("expected partial failure, got failed=%v reasons=%v", rep.Failed, rep.FailReasons)
+	}
+	if len(rep.Warnings) != 1 || !strings.Contains(rep.Warnings[0], "nonexistent_inv") {
+		t.Fatalf("expected unknown ignore warning, got %v", rep.Warnings)
+	}
+}
+
+func TestSeedGenFKOutsideConePassesFKCheck(t *testing.T) {
+	s, db, err := LoadSchema([]string{`
+		CREATE TABLE customer (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+		CREATE TABLE orders (
+			id INTEGER PRIMARY KEY,
+			customer_id INTEGER NOT NULL REFERENCES customer(id),
+			status TEXT NOT NULL CHECK (status IN ('open', 'closed'))
+		);
+	`})
+	if err != nil {
+		t.Fatalf("LoadSchema: %v", err)
+	}
+	defer db.Close()
+	invs := []*Invariant{{
+		Name: "no_closed",
+		SQL:  "SELECT o.id FROM orders o WHERE o.status = 'closed'",
+		Refs: Refs("SELECT o.id FROM orders o WHERE o.status = 'closed'"),
+	}}
+	sg := &SeedGen{S: s, Invs: invs, Now: "2026-01-01 00:00:00", MaxChildren: 2, MaxSeeds: 100, MaxCand: 10000}
+	seeds, sp, err := sg.Generate(db)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if len(seeds) == 0 || len(sp.Catalog) != 1 || sp.Catalog[0] != "customer" {
+		t.Fatalf("expected customer catalog seed, got seeds=%d catalog=%v", len(seeds), sp.Catalog)
+	}
+	// Verify every generated seed passes PRAGMA foreign_key_check on a fresh DB.
+	for _, sd := range seeds {
+		_, checkDB, err := LoadSchema(s.SQL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := checkDB.Exec("PRAGMA foreign_keys=ON"); err != nil {
+			t.Fatal(err)
+		}
+		for _, st := range sd.Stmts {
+			if _, err := checkDB.Exec(st); err != nil {
+				checkDB.Close()
+				t.Fatalf("seed %s stmt %s failed: %v", sd.Name, st, err)
+			}
+		}
+		rows, err := checkDB.Query("PRAGMA foreign_key_check")
+		if err != nil {
+			checkDB.Close()
+			t.Fatal(err)
+		}
+		hasFKViolation := rows.Next()
+		rows.Close()
+		checkDB.Close()
+		if hasFKViolation {
+			t.Fatalf("seed %s failed PRAGMA foreign_key_check", sd.Name)
+		}
 	}
 }
 
@@ -175,11 +386,509 @@ func TestRunCheckOnlyNoMatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Analyze: %v", err)
 	}
-	err = RunCheck(a, CheckOpts{
+	_, err = RunCheck(a, CheckOpts{
 		InvFile: filepath.Join(toyDir, "invariants.sql"),
 		Only:    "does_not_exist",
 	})
 	if err == nil || !strings.Contains(err.Error(), "no invariants matched") {
 		t.Fatalf("expected no invariants matched error, got %v", err)
+	}
+}
+
+func TestLoadSchemaCompositePKAndFK(t *testing.T) {
+	s, db, err := LoadSchema([]string{`
+		CREATE TABLE parent (
+			b TEXT NOT NULL,
+			a INTEGER NOT NULL,
+			PRIMARY KEY (b, a)
+		);
+		CREATE TABLE doc (
+			id UUID PRIMARY KEY,
+			alt_id TEXT NOT NULL DEFAULT (uuid()),
+			code TEXT NOT NULL
+		);
+		CREATE TABLE child (
+			id INTEGER PRIMARY KEY,
+			doc_id UUID NOT NULL REFERENCES doc,
+			pb TEXT NOT NULL,
+			pa INTEGER NOT NULL,
+			FOREIGN KEY (pb, pa) REFERENCES parent(b, a)
+		);
+	`})
+	if err != nil {
+		t.Fatalf("LoadSchema: %v", err)
+	}
+	defer db.Close()
+
+	// Composite PK order (b=1, a=2)
+	parent := s.Tables["parent"]
+	pks := parent.PKCols()
+	if len(pks) != 2 || pks[0].Name != "b" || pks[0].PKOrder != 1 || pks[1].Name != "a" || pks[1].PKOrder != 2 {
+		t.Fatalf("parent.PKCols() = %+v, want [b(1), a(2)]", pks)
+	}
+	if parent.PK() != "rowid" {
+		t.Fatalf("parent.PK() = %q, want rowid for composite PK", parent.PK())
+	}
+
+	// IsUUID detection (declared type & default)
+	doc := s.Tables["doc"]
+	if !doc.ByName["id"].IsUUID() {
+		t.Fatalf("doc.id should be UUID")
+	}
+	if !doc.ByName["alt_id"].IsUUID() {
+		t.Fatalf("doc.alt_id with DEFAULT (uuid()) should be UUID")
+	}
+	if doc.ByName["code"].IsUUID() {
+		t.Fatalf("doc.code plain TEXT should not be UUID")
+	}
+
+	// Single-column FK (with omitted target column resolved to doc.id) + composite FK
+	child := s.Tables["child"]
+	if child.ByName["doc_id"].FKTable != "doc" || child.ByName["doc_id"].FKColumn != "id" {
+		t.Fatalf("doc_id FK = (%q, %q), want (doc, id)", child.ByName["doc_id"].FKTable, child.ByName["doc_id"].FKColumn)
+	}
+	if child.ByName["pb"].FKTable != "" || child.ByName["pa"].FKTable != "" {
+		t.Fatalf("composite FK columns should not populate single-column FKTable shortcut")
+	}
+	if len(child.FKs) != 2 {
+		t.Fatalf("child.FKs len = %d, want 2: %+v", len(child.FKs), child.FKs)
+	}
+	var foundComp bool
+	for _, fk := range child.FKs {
+		if fk.RefTable == "parent" {
+			foundComp = true
+			if !reflect.DeepEqual(fk.Cols, []string{"pb", "pa"}) || !reflect.DeepEqual(fk.RefCols, []string{"b", "a"}) {
+				t.Fatalf("composite FK = %+v, want cols=[pb pa] ref=[b a]", fk)
+			}
+		}
+	}
+	if !foundComp {
+		t.Fatalf("composite FK to parent not found in %+v", child.FKs)
+	}
+}
+
+func TestSeedGenUUIDCompositePKAndColumnValues(t *testing.T) {
+	s, db, err := LoadSchema([]string{`
+		CREATE TABLE tag (
+			id TEXT PRIMARY KEY,
+			label TEXT NOT NULL
+		);
+		CREATE TABLE item (
+			id UUID PRIMARY KEY,
+			status TEXT NOT NULL,
+			tier TEXT NOT NULL
+		);
+		CREATE TABLE item_tag (
+			item_id UUID NOT NULL REFERENCES item(id),
+			tag_id TEXT NOT NULL REFERENCES tag(id),
+			active INTEGER NOT NULL CHECK (active IN (0, 1)),
+			PRIMARY KEY (item_id, tag_id)
+		);
+	`})
+	if err != nil {
+		t.Fatalf("LoadSchema: %v", err)
+	}
+	defer db.Close()
+
+	invSQL := `SELECT i.id FROM item i WHERE i.status = 'archived' AND EXISTS (SELECT 1 FROM item_tag t WHERE t.item_id = i.id AND t.active = 1)`
+	invs := []*Invariant{{Name: "archived_no_tag", SQL: invSQL, Refs: Refs(invSQL)}}
+	sg := &SeedGen{
+		S:           s,
+		Invs:        invs,
+		Now:         "2026-01-01 00:00:00",
+		MaxChildren: 3,
+		MaxSeeds:    200,
+		MaxCand:     50000,
+		ColumnValues: map[string][]string{
+			"item.status": {"draft", "published", "archived"},
+			"item.tier":   {"pro", "free"},
+		},
+	}
+	seeds, sp, err := sg.Generate(db)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if sp.Root != "item" {
+		t.Fatalf("Root = %q, want item", sp.Root)
+	}
+	if len(seeds) == 0 {
+		t.Fatalf("expected non-empty seeds")
+	}
+
+	sawUUID := false
+	sawMultiChild := false
+	sawTierOverride := false
+	statuses := map[string]bool{}
+
+	for _, sd := range seeds {
+		_, checkDB, err := LoadSchema(s.SQL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := checkDB.Exec("PRAGMA foreign_keys=ON"); err != nil {
+			t.Fatal(err)
+		}
+		for _, st := range sd.Stmts {
+			if strings.Contains(st, "00000000-0000-4000-8000-000000000001") {
+				sawUUID = true
+			}
+			if strings.Contains(st, "'pro'") {
+				sawTierOverride = true
+			}
+			if _, err := checkDB.Exec(st); err != nil {
+				checkDB.Close()
+				t.Fatalf("seed %s stmt %s failed: %v", sd.Name, st, err)
+			}
+		}
+		var st string
+		if err := checkDB.QueryRow("SELECT status FROM item LIMIT 1").Scan(&st); err == nil {
+			statuses[st] = true
+		}
+		var nTag, nItemTag int
+		_ = checkDB.QueryRow("SELECT COUNT(*) FROM tag").Scan(&nTag)
+		_ = checkDB.QueryRow("SELECT COUNT(*) FROM item_tag").Scan(&nItemTag)
+		if nTag < 3 {
+			checkDB.Close()
+			t.Fatalf("catalog table tag has %d rows, want >= MaxChildren (3)", nTag)
+		}
+		if nItemTag >= 2 {
+			sawMultiChild = true
+		}
+		rows, err := checkDB.Query("PRAGMA foreign_key_check")
+		if err != nil {
+			checkDB.Close()
+			t.Fatal(err)
+		}
+		hasFKViolation := rows.Next()
+		rows.Close()
+		checkDB.Close()
+		if hasFKViolation {
+			t.Fatalf("seed %s failed PRAGMA foreign_key_check", sd.Name)
+		}
+	}
+	if !sawUUID {
+		t.Fatalf("expected deterministic UUID in generated seeds")
+	}
+	if !sawMultiChild {
+		t.Fatalf("expected seeds with >=2 composite-PK child rows")
+	}
+	if !sawTierOverride {
+		t.Fatalf("expected seeds.column_values override 'pro' in fillValue for item.tier")
+	}
+	for _, want := range []string{"draft", "published", "archived"} {
+		if !statuses[want] {
+			t.Fatalf("missing configured status %q in generated seeds: %v", want, statuses)
+		}
+	}
+}
+
+func TestConfigPhase2Fields(t *testing.T) {
+	dir := t.TempDir()
+	okCfg := filepath.Join(dir, "phase2.yaml")
+	content := `version: 1
+module: .
+invariants: inv.sql
+seeds:
+  column_values:
+    Item.Status: ["draft", "published"]
+inputs:
+  items.Service.AddStock:
+    - [{"$id": "item", "col": "id", "i": 0}, 5]
+state:
+  log_tables: ["Audit_Log"]
+  numeric_buckets:
+    Item.Stock: [100, 0, 100, -5]
+`
+	if err := os.WriteFile(okCfg, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(okCfg)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if !reflect.DeepEqual(cfg.Seeds.ColumnValues["item.status"], []string{"draft", "published"}) {
+		t.Fatalf("ColumnValues = %+v", cfg.Seeds.ColumnValues)
+	}
+	if !reflect.DeepEqual(cfg.State.LogTables, []string{"audit_log"}) {
+		t.Fatalf("LogTables = %+v", cfg.State.LogTables)
+	}
+	if !reflect.DeepEqual(cfg.State.NumericBuckets["item.stock"], []float64{-5, 0, 100}) {
+		t.Fatalf("NumericBuckets = %+v, want [-5 0 100]", cfg.State.NumericBuckets)
+	}
+	if len(cfg.Inputs["items.Service.AddStock"]) != 1 {
+		t.Fatalf("Inputs = %+v", cfg.Inputs)
+	}
+	opts := cfg.CheckOpts()
+	if len(opts.ColumnValues) != 1 || len(opts.ExplicitInputs) != 1 || len(opts.LogTables) != 1 || len(opts.NumericBuckets) != 1 {
+		t.Fatalf("CheckOpts did not propagate Phase 2 config: %+v", opts)
+	}
+
+	// Invalid table.col formats and empty values must be rejected.
+	for name, badYAML := range map[string]string{
+		"bad_col_val_key": "version: 1\nseeds:\n  column_values:\n    nodot: [a]\n",
+		"empty_col_val":   "version: 1\nseeds:\n  column_values:\n    t.c: []\n",
+		"bad_bucket_key":  "version: 1\nstate:\n  numeric_buckets:\n    a.b.c: [1]\n",
+		"empty_bucket":    "version: 1\nstate:\n  numeric_buckets:\n    t.c: []\n",
+		"unknown_seeds":   "version: 1\nseeds:\n  bogus: 1\n",
+		"unknown_state":   "version: 1\nstate:\n  bogus: 1\n",
+	} {
+		p := filepath.Join(dir, name+".yaml")
+		if err := os.WriteFile(p, []byte(badYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadConfig(p); err == nil {
+			t.Errorf("%s: expected validation error, got nil", name)
+		}
+	}
+}
+
+func TestInputGenIDInferenceAndExplicit(t *testing.T) {
+	itemsDir := filepath.Join("..", "..", "testdata", "uuid_items")
+	p, err := LoadProject(itemsDir)
+	if err != nil {
+		t.Fatalf("LoadProject: %v", err)
+	}
+	a, err := Analyze(p)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	files, err := p.SchemaSQLText()
+	if err != nil {
+		t.Fatalf("SchemaSQLText: %v", err)
+	}
+	s, db, err := LoadSchema(files)
+	if err != nil {
+		t.Fatalf("LoadSchema: %v", err)
+	}
+	defer db.Close()
+
+	byKey := map[string]*Entry{}
+	for _, e := range a.Entries {
+		byKey[e.Key] = e
+	}
+	addStock := byKey["items.Service.AddStock"]
+	attachTag := byKey["items.Service.AttachTag"]
+	if addStock == nil || attachTag == nil {
+		t.Fatalf("expected AddStock and AttachTag entries, got %v", byKey)
+	}
+
+	// Auto-generated: itemID -> {"$id":"item","col":"id","i":0/1}, delta -> boundary ints including -1, 0, 1, 100
+	ig := newInputGen(s, addStock, a.consts, nil, nil, "item")
+	acts := ig.actions(addStock, 16)
+	var sawID0, sawNeg, sawZero, sawOne, sawHundred bool
+	for _, args := range acts {
+		if len(args) != 2 {
+			t.Fatalf("AddStock args len = %d, want 2", len(args))
+		}
+		if strings.Contains(string(args[0]), `"$id":"item"`) && strings.Contains(string(args[0]), `"col":"id"`) && strings.Contains(string(args[0]), `"i":0`) {
+			sawID0 = true
+		}
+		switch string(args[1]) {
+		case "-1":
+			sawNeg = true
+		case "0":
+			sawZero = true
+		case "1":
+			sawOne = true
+		case "100":
+			sawHundred = true
+		}
+	}
+	if !sawID0 || !sawNeg || !sawZero || !sawOne || !sawHundred {
+		t.Fatalf("unexpected AddStock actions: id0=%v neg=%v zero=%v one=%v 100=%v", sawID0, sawNeg, sawZero, sawOne, sawHundred)
+	}
+
+	// AttachTag: itemID -> item.id, tagID -> tag.id
+	igTag := newInputGen(s, attachTag, a.consts, nil, nil, "item")
+	tagActs := igTag.actions(attachTag, 16)
+	var sawItemAndTag bool
+	for _, args := range tagActs {
+		if len(args) == 2 && strings.Contains(string(args[0]), `"$id":"item"`) && strings.Contains(string(args[1]), `"$id":"tag"`) {
+			sawItemAndTag = true
+		}
+	}
+	if !sawItemAndTag {
+		t.Fatalf("expected AttachTag to infer $id for both item and tag, got %v", tagActs)
+	}
+
+	// ExplicitInputs overrides generated actions for that entry
+	explicit := map[string][][]any{
+		"items.Service.AddStock": {
+			{map[string]any{"$id": "item", "col": "id", "i": 0}, 42},
+		},
+	}
+	igExp := newInputGen(s, addStock, a.consts, nil, explicit, "item")
+	expActs := igExp.actions(addStock, 16)
+	if len(expActs) != 1 || string(expActs[0][1]) != "42" {
+		t.Fatalf("ExplicitInputs override failed: got %v", expActs)
+	}
+}
+
+func TestRegistryAssignUnmarshalers(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module regtest\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "registry.go"), []byte(registrySrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testSrc := `package zzplothole
+
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+	"time"
+)
+
+type fakeUUID [16]byte
+
+func (u *fakeUUID) UnmarshalText(b []byte) error {
+	if len(b) < 4 {
+		return fmt.Errorf("short uuid")
+	}
+	copy(u[:], b)
+	return nil
+}
+
+type customJSON struct {
+	Raw string
+}
+
+func (c *customJSON) UnmarshalJSON(b []byte) error {
+	c.Raw = "json:" + string(b)
+	return nil
+}
+
+type holder struct {
+	ID    fakeUUID
+	IDPtr *fakeUUID
+	Meta  customJSON
+	MetaP *customJSON
+	When  *time.Time
+}
+
+func TestAssignUnmarshalers(t *testing.T) {
+	var h holder
+	arg := json.RawMessage(` + "`" + `{"ID":"00000000-0000-4000-8000-000000000001","IDPtr":"00000000-0000-4000-8000-000000000002","Meta":{"k":1},"MetaP":99,"When":"2026-01-02T03:04:05Z"}` + "`" + `)
+	if err := Decode([]json.RawMessage{arg}, 0, &h); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if string(h.ID[:8]) != "00000000" {
+		t.Fatalf("ID = %q", string(h.ID[:]))
+	}
+	if h.IDPtr == nil || string(h.IDPtr[:8]) != "00000000" {
+		t.Fatalf("IDPtr = %v", h.IDPtr)
+	}
+	if h.Meta.Raw != ` + "`" + `json:{"k":1}` + "`" + ` {
+		t.Fatalf("Meta.Raw = %q", h.Meta.Raw)
+	}
+	if h.MetaP == nil || h.MetaP.Raw != "json:99" {
+		t.Fatalf("MetaP = %+v", h.MetaP)
+	}
+	if h.When == nil || h.When.UTC().Format(time.RFC3339) != "2026-01-02T03:04:05Z" {
+		t.Fatalf("When = %v", h.When)
+	}
+	// Top-level direct TextUnmarshaler & pointer
+	var u fakeUUID
+	if err := Decode([]json.RawMessage{json.RawMessage(` + "`" + `"abcd-1234"` + "`" + `)}, 0, &u); err != nil {
+		t.Fatalf("Decode top-level fakeUUID: %v", err)
+	}
+	if string(u[:9]) != "abcd-1234" {
+		t.Fatalf("u = %q", string(u[:]))
+	}
+	var up *fakeUUID
+	if err := Decode([]json.RawMessage{json.RawMessage(` + "`" + `"efgh-5678"` + "`" + `)}, 0, &up); err != nil {
+		t.Fatalf("Decode top-level *fakeUUID: %v", err)
+	}
+	if up == nil || string(up[:9]) != "efgh-5678" {
+		t.Fatalf("up = %v", up)
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "registry_test.go"), []byte(testSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("go", "test", "-v", ".")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("registry template test failed: %v\n%s", err, out)
+	}
+}
+
+func TestPhase2ReviewFixes(t *testing.T) {
+	// 1. SeedGen with composite PK where both columns are FKs into cone tables must not abort on UNIQUE.
+	s, db, err := LoadSchema([]string{`
+		CREATE TABLE item (id INTEGER PRIMARY KEY, status TEXT NOT NULL CHECK (status IN ('open', 'closed')));
+		CREATE TABLE tag (id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('a', 'b')));
+		CREATE TABLE item_tag (
+			item_id INTEGER NOT NULL REFERENCES item(id),
+			tag_id INTEGER NOT NULL REFERENCES tag(id),
+			PRIMARY KEY (item_id, tag_id)
+		);
+	`})
+	if err != nil {
+		t.Fatalf("LoadSchema: %v", err)
+	}
+	defer db.Close()
+	invSQL := "SELECT i.id FROM item i JOIN item_tag it ON it.item_id = i.id JOIN tag t ON t.id = it.tag_id WHERE i.status = 'closed' AND t.kind = 'b'"
+	sg := &SeedGen{S: s, Invs: []*Invariant{{Name: "r", SQL: invSQL, Refs: Refs(invSQL)}}, Now: "2026-01-01 00:00:00", MaxChildren: 2, MaxSeeds: 100, MaxCand: 10000}
+	seeds, _, err := sg.Generate(db)
+	if err != nil {
+		t.Fatalf("Generate composite cone FK failed: %v", err)
+	}
+	if len(seeds) == 0 {
+		t.Fatalf("expected legal seeds for composite cone FK schema")
+	}
+
+	// 2. SeedGen with FK to non-PK UNIQUE column uses consistent fillValue.
+	s2, db2, err := LoadSchema([]string{`
+		CREATE TABLE acct (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE);
+		CREATE TABLE post (
+			id INTEGER PRIMARY KEY,
+			author TEXT NOT NULL REFERENCES acct(email),
+			state TEXT NOT NULL CHECK (state IN ('draft', 'pub'))
+		);
+	`})
+	if err != nil {
+		t.Fatalf("LoadSchema(2): %v", err)
+	}
+	defer db2.Close()
+	invSQL2 := "SELECT p.id FROM post p WHERE p.state = 'pub'"
+	sg2 := &SeedGen{S: s2, Invs: []*Invariant{{Name: "r2", SQL: invSQL2, Refs: Refs(invSQL2)}}, Now: "2026-01-01 00:00:00", MaxChildren: 2, MaxSeeds: 100, MaxCand: 10000}
+	seeds2, _, err := sg2.Generate(db2)
+	if err != nil {
+		t.Fatalf("Generate(2): %v", err)
+	}
+	for _, sd := range seeds2 {
+		_, checkDB, err := LoadSchema(s2.SQL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkDB.Exec("PRAGMA foreign_keys=ON")
+		for _, st := range sd.Stmts {
+			if _, err := checkDB.Exec(st); err != nil {
+				checkDB.Close()
+				t.Fatalf("seed %s failed (%s): %v", sd.Name, st, err)
+			}
+		}
+		rows, _ := checkDB.Query("PRAGMA foreign_key_check")
+		bad := rows.Next()
+		rows.Close()
+		checkDB.Close()
+		if bad {
+			t.Fatalf("seed %s failed PRAGMA foreign_key_check for non-PK UNIQUE FK", sd.Name)
+		}
+	}
+
+	// 3. validateOptsAgainstSchema catches typos in config keys.
+	ws := validateOptsAgainstSchema(s, []*Entry{{Key: "pkg.Svc.Do"}}, CheckOpts{
+		ColumnValues:   map[string][]string{"typo.col": {"a"}, "item.badcol": {"b"}},
+		NumericBuckets: map[string][]float64{"item.missing": {0}},
+		LogTables:      []string{"no_such_log"},
+		ExplicitInputs: map[string][][]any{"pkg.Svc.Nope": {{1}}},
+	})
+	if len(ws) != 5 {
+		t.Fatalf("expected 5 warnings for config typos, got %d: %v", len(ws), ws)
 	}
 }

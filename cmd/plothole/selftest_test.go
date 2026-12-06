@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sh-lucas/plothole/internal/plothole"
 )
 
 func buildPlothole(t *testing.T) string {
@@ -17,6 +22,24 @@ func buildPlothole(t *testing.T) string {
 	return bin
 }
 
+func runPlothole(bin string, args ...string) (stdout, stderr string, exitCode int) {
+	cmd := exec.Command(bin, args...)
+	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod")
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			exitCode = ee.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	return outBuf.String(), errBuf.String(), exitCode
+}
+
 // TestToy runs check on testdata/toy, a small Go + sqlc module with four planted bugs:
 // Refund (one step), Close after PlaceHold → Freeze (reachable only through a sequence),
 // Withdraw reading the balance outside its transaction (only under interleaving), and
@@ -26,14 +49,11 @@ func TestToy(t *testing.T) {
 		t.Skip("builds and runs a harness")
 	}
 	bin := buildPlothole(t)
-	toyDir := filepath.Join("..", "..", "testdata", "toy")
-	cmd := exec.Command(bin, "check", "-C", toyDir, "-inv", filepath.Join(toyDir, "invariants.sql"), "-workers", "4")
-	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("check: %v\n%s", err, out)
+	toyCfg := filepath.Join("..", "..", "testdata", "toy", "plothole.yaml")
+	rep, errOut, code := runPlothole(bin, "check", "-c", toyCfg, "-workers", "4")
+	if code != 1 {
+		t.Fatalf("check exit = %d, want 1 (violations expected)\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
 	}
-	rep := string(out)
 	for _, want := range []string{
 		"VIOLATED (reachable)  balance_matches_ledger",
 		"  by bank.Service.Refund",
@@ -62,6 +82,19 @@ func TestToy(t *testing.T) {
 	if t.Failed() {
 		t.Log(rep)
 	}
+
+	// Checking only a holding invariant must exit 0 and emit valid JSON when -format json is passed.
+	jsonOut, errOut, code := runPlothole(bin, "check", "-c", toyCfg, "-only", "balance_not_negative", "-format", "json", "-workers", "4")
+	if code != 0 {
+		t.Fatalf("holding check exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, jsonOut, errOut)
+	}
+	var parsed plothole.Report
+	if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil {
+		t.Fatalf("invalid JSON stdout: %v\n%s", err, jsonOut)
+	}
+	if parsed.Failed || len(parsed.Violations) != 0 || len(parsed.Holds) != 1 || parsed.Holds[0].Invariant != "balance_not_negative" {
+		t.Fatalf("unexpected JSON report for holding invariant: %+v", parsed)
+	}
 }
 
 // TestOrdersExample runs check on testdata/orders, the exact README example:
@@ -71,14 +104,11 @@ func TestOrdersExample(t *testing.T) {
 		t.Skip("builds and runs a harness")
 	}
 	bin := buildPlothole(t)
-	ordersDir := filepath.Join("..", "..", "testdata", "orders")
-	cmd := exec.Command(bin, "check", "-C", ordersDir, "-inv", filepath.Join(ordersDir, "invariants.sql"), "-workers", "4")
-	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("check: %v\n%s", err, out)
+	ordersCfg := filepath.Join("..", "..", "testdata", "orders", "plothole.yaml")
+	rep, errOut, code := runPlothole(bin, "check", "-c", ordersCfg, "-workers", "4")
+	if code != 1 {
+		t.Fatalf("check exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
 	}
-	rep := string(out)
 	for _, want := range []string{
 		"VIOLATED (reachable)  shipped_requires_confirmed_payment",
 		"  by orders.Service.Ship",
@@ -96,6 +126,45 @@ func TestOrdersExample(t *testing.T) {
 		"by orders.Service.Refund —",
 		"by orders.Service.Cancel —",
 		"by orders.Service.Create —",
+	} {
+		if strings.Contains(rep, bad) {
+			t.Errorf("report has %q", bad)
+		}
+	}
+	if t.Failed() {
+		t.Log(rep)
+	}
+}
+
+// TestUUIDItems runs check on testdata/uuid_items, exercising UUID PKs, composite PK child tables,
+// seeds.column_values, state.numeric_buckets, TextUnmarshaler decoding, and //go:build plothole
+// wiring hooks (PlotholeNewService + PlotholeContext).
+func TestUUIDItems(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a harness")
+	}
+	bin := buildPlothole(t)
+	cfg := filepath.Join("..", "..", "testdata", "uuid_items", "plothole.yaml")
+	rep, errOut, code := runPlothole(bin, "check", "-c", cfg, "-workers", "4")
+	if code != 1 {
+		t.Fatalf("check exit = %d, want 1 (archived_without_active_tag violation expected)\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
+	}
+	for _, want := range []string{
+		"VIOLATED (reachable)  archived_without_active_tag",
+		"  by items.Service.Archive",
+		"00000000-0000-4000-8000-000000000001",
+		"HOLDS (in scope)  stock_non_negative",
+	} {
+		if !strings.Contains(rep, want) {
+			t.Errorf("report lacks %q", want)
+		}
+	}
+	for _, bad := range []string{
+		"by items.Service.Publish —",
+		"by items.Service.AddStock —",
+		"by items.Service.AttachTag —",
+		"seed errors:",
+		"harness errors:",
 	} {
 		if strings.Contains(rep, bad) {
 			t.Errorf("report has %q", bad)

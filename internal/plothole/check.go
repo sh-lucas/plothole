@@ -22,23 +22,28 @@ import (
 )
 
 type CheckOpts struct {
-	InvFile     string
-	Only        string
-	MaxRuns     int
-	MaxSeeds    int
-	Workers     int
-	Keep        bool
-	Verbose     bool
-	Out         string
-	Timeout     time.Duration
-	Reach       int       // reachability search depth from initial states (0 = off)
-	ReachMax    int       // max states expanded by the search
-	Entries     string    // regexp: only entrypoints whose key matches
-	Race        int       // reachable states used for the interleaving search (0 = off)
-	ArgVariants int       // max argument lists per entrypoint
-	NoLegal     bool      // skip phase 2 (one step from unreached legal pre-states)
-	Stdout      io.Writer // report destination (default: os.Stdout)
-	Stderr      io.Writer // verbose progress destination (default: os.Stderr)
+	InvFile        string
+	Only           string
+	MaxRuns        int
+	MaxSeeds       int
+	Workers        int
+	Keep           bool
+	Verbose        bool
+	Out            string
+	Timeout        time.Duration
+	Reach          int                  // reachability search depth from initial states (0 = off)
+	ReachMax       int                  // max states expanded by the search
+	Entries        string               // regexp: only entrypoints whose key matches
+	EntriesExclude string               // regexp: exclude entrypoints whose key matches
+	Race           int                  // reachable states used for the interleaving search (0 = off)
+	ArgVariants    int                  // max argument lists per entrypoint
+	NoLegal        bool                 // skip phase 2 (one step from unreached legal pre-states)
+	Policy         PolicyCfg            // fail_on and ignore rules
+	ColumnValues   map[string][]string  // "table.col" -> override domain/default values
+	ExplicitInputs map[string][][]any   // entry key -> explicit argument lists
+	LogTables      []string             // tables tracked by row existence in abstract state
+	NumericBuckets map[string][]float64 // "table.col" -> sorted bucket thresholds
+	Stderr         io.Writer            // verbose progress destination (default: os.Stderr)
 }
 
 //go:embed templates/harness_runtime.go.txt
@@ -48,28 +53,29 @@ var runtimeSrc string
 var registrySrc string
 
 type plan struct {
-	Schema      []string            `json:"schema"`
-	Invariants  []planInv           `json:"invariants"`
-	StateTables map[string][]string `json:"state_tables"`
-	FocusTables map[string][]string `json:"focus_tables"`
-	PreTables   []string            `json:"pre_tables"`
-	RootTables  map[string][]string `json:"root_tables"`
-	LogTables   []string            `json:"log_tables"`
-	Seeds       []Seed              `json:"seeds"`
-	Actions     []planAction        `json:"actions"`
-	Depth       int                 `json:"depth"`
-	MaxStates   int                 `json:"max_states"`
-	ReachDepth  int                 `json:"reach_depth"`
-	ReachStates int                 `json:"reach_states"`
-	RaceStates  int                 `json:"race_states"`
-	NoLegal     bool                `json:"no_legal"`
-	DeadlineMS  int64               `json:"deadline_ms"`
-	MaxRows     map[string]int      `json:"max_rows"`
-	Workers     int                 `json:"workers"`
-	TimeoutMS   int                 `json:"timeout_ms"`
-	Out         string              `json:"out"`
-	TmpDir      string              `json:"tmpdir"`
-	MaxViolEx   int                 `json:"max_viol_examples"`
+	Schema         []string                        `json:"schema"`
+	Invariants     []planInv                       `json:"invariants"`
+	StateTables    map[string][]string             `json:"state_tables"`
+	FocusTables    map[string][]string             `json:"focus_tables"`
+	PreTables      []string                        `json:"pre_tables"`
+	RootTables     map[string][]string             `json:"root_tables"`
+	LogTables      []string                        `json:"log_tables"`
+	NumericBuckets map[string]map[string][]float64 `json:"numeric_buckets,omitempty"`
+	Seeds          []Seed                          `json:"seeds"`
+	Actions        []planAction                    `json:"actions"`
+	Depth          int                             `json:"depth"`
+	MaxStates      int                             `json:"max_states"`
+	ReachDepth     int                             `json:"reach_depth"`
+	ReachStates    int                             `json:"reach_states"`
+	RaceStates     int                             `json:"race_states"`
+	NoLegal        bool                            `json:"no_legal"`
+	DeadlineMS     int64                           `json:"deadline_ms"`
+	MaxRows        map[string]int                  `json:"max_rows"`
+	Workers        int                             `json:"workers"`
+	TimeoutMS      int                             `json:"timeout_ms"`
+	Out            string                          `json:"out"`
+	TmpDir         string                          `json:"tmpdir"`
+	MaxViolEx      int                             `json:"max_viol_examples"`
 }
 
 type planInv struct {
@@ -146,6 +152,34 @@ func (a *Analysis) generate(work string, entries []*Entry) (*harness, error) {
 			reg, types.TypeString(k.Key, nil)+"="+k.Pos, g.alias("context", "context"), g.alias("database/sql", "sql"), g.alias("context", "context"), g.alias("context", "context"), ke, ve)
 		h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("context %s = %s (read at %s)", types.TypeString(k.Key, nil), ve, k.Pos))
 	}
+	for _, sp := range a.ModPkgs {
+		if sp.Pkg.Name() == "main" || dirs[sp.Pkg.Path()] == "" {
+			continue
+		}
+		fn, ok := sp.Pkg.Scope().Lookup("PlotholeContext").(*types.Func)
+		if !ok {
+			continue
+		}
+		sig, ok := fn.Type().(*types.Signature)
+		if !ok || sig.TypeParams() != nil || sig.Results().Len() != 1 || !isContext(sig.Results().At(0).Type()) {
+			continue
+		}
+		switch {
+		case sig.Params().Len() == 2 && isContext(sig.Params().At(0).Type()) && isSQLDB(sig.Params().At(1).Type()):
+			g := genFor(sp.Pkg)
+			reg := g.alias(g.regPath(), "plothole")
+			fmt.Fprintf(bodies[sp.Pkg], "\t%s.RegisterCtx(%q, PlotholeContext)\n", reg, "zz_hook:"+sp.Pkg.Path())
+			h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("context hook %s.PlotholeContext(ctx, db)", sp.Pkg.Path()))
+		case sig.Params().Len() == 1 && isContext(sig.Params().At(0).Type()):
+			g := genFor(sp.Pkg)
+			reg := g.alias(g.regPath(), "plothole")
+			ctxPkg := g.alias("context", "context")
+			sqlPkg := g.alias("database/sql", "sql")
+			fmt.Fprintf(bodies[sp.Pkg], "\t%s.RegisterCtx(%q, func(ctx %s.Context, _ *%s.DB) %s.Context {\n\t\treturn PlotholeContext(ctx)\n\t})\n",
+				reg, "zz_hook:"+sp.Pkg.Path(), ctxPkg, sqlPkg, ctxPkg)
+			h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("context hook %s.PlotholeContext(ctx)", sp.Pkg.Path()))
+		}
+	}
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		return nil, err
 	}
@@ -208,23 +242,20 @@ func (a *Analysis) usesModernc() bool {
 	return err == nil && strings.Contains(string(b), "modernc.org/sqlite")
 }
 
-// RunCheck checks each invariant against every relevant entrypoint from small legal pre-states.
-func RunCheck(a *Analysis, o CheckOpts) error {
+// RunCheck checks each invariant against every relevant entrypoint from small legal pre-states
+// and returns the structured Report.
+func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	t0 := time.Now()
-	stdout := o.Stdout
-	if stdout == nil {
-		stdout = os.Stdout
-	}
 	stderr := o.Stderr
 	if stderr == nil {
 		stderr = os.Stderr
 	}
 	if !a.usesModernc() {
-		return fmt.Errorf("POC limitation: the target must use modernc.org/sqlite")
+		return nil, fmt.Errorf("POC limitation: the target must use modernc.org/sqlite")
 	}
 	invs, err := ParseInvariants(o.InvFile)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if o.Only != "" {
 		keep := map[string]bool{}
@@ -239,23 +270,27 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 		}
 		invs = f
 		if len(invs) == 0 {
-			return fmt.Errorf("no invariants matched -only=%q", o.Only)
+			return nil, fmt.Errorf("no invariants matched -only=%q", o.Only)
 		}
 	}
 	files, err := a.P.SchemaSQLText()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	schema, sdb, err := LoadSchema(files)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer sdb.Close()
+	colValues := map[string][]string{}
+	for k, v := range o.ColumnValues {
+		colValues[strings.ToLower(k)] = v
+	}
 	now := time.Now().UTC().Truncate(time.Second)
-	sg := &SeedGen{S: schema, Invs: invs, Now: now.Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: o.MaxSeeds, MaxCand: 2000000, Pref: CodePrefs(a.P), Inserts: a.P.inserts()}
+	sg := &SeedGen{S: schema, Invs: invs, Now: now.Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: o.MaxSeeds, MaxCand: 2000000, Pref: CodePrefs(a.P), Inserts: a.P.inserts(), ColumnValues: colValues}
 	seeds, space, err := sg.Generate(sdb)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cone := map[string]bool{}
 	stateTables := map[string][]string{}
@@ -281,7 +316,7 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 				continue
 			}
 			switch {
-			case len(c.Domain) > 0:
+			case len(c.Domain) > 0 || len(colValues[ct.T.Name+"."+c.Name]) > 0:
 				cols = append(cols, c.Name)
 			case !c.NotNull && (c.FKTable != "" || reTimeCol.MatchString(c.Name)):
 				cols = append(cols, "set:"+c.Name)
@@ -289,15 +324,64 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 		}
 		stateTables[ct.T.Name] = cols
 	}
-	var entryRe *regexp.Regexp
+	numBuckets := map[string]map[string][]float64{}
+	if len(o.NumericBuckets) > 0 {
+		bkeys := make([]string, 0, len(o.NumericBuckets))
+		for k := range o.NumericBuckets {
+			bkeys = append(bkeys, k)
+		}
+		sort.Strings(bkeys)
+		for _, k := range bkeys {
+			ts := o.NumericBuckets[k]
+			if len(ts) == 0 {
+				continue
+			}
+			tab, col, ok := strings.Cut(strings.ToLower(k), ".")
+			if !ok || tab == "" || col == "" {
+				continue
+			}
+			cp := append([]float64(nil), ts...)
+			sort.Float64s(cp)
+			dedup := cp[:0]
+			for _, v := range cp {
+				if len(dedup) == 0 || dedup[len(dedup)-1] != v {
+					dedup = append(dedup, v)
+				}
+			}
+			if numBuckets[tab] == nil {
+				numBuckets[tab] = map[string][]float64{}
+			}
+			numBuckets[tab][col] = dedup
+			// Ensure bucketed columns are observed in abstract state keys.
+			found := false
+			for _, existing := range stateTables[tab] {
+				if existing == col {
+					found = true
+					break
+				}
+			}
+			if !found {
+				stateTables[tab] = append(stateTables[tab], col)
+			}
+		}
+	}
+	var entryRe, excludeRe *regexp.Regexp
 	if o.Entries != "" {
 		if entryRe, err = regexp.Compile(o.Entries); err != nil {
-			return fmt.Errorf("-entries: %w", err)
+			return nil, fmt.Errorf("entries.include: %w", err)
+		}
+	}
+	if o.EntriesExclude != "" {
+		if excludeRe, err = regexp.Compile(o.EntriesExclude); err != nil {
+			return nil, fmt.Errorf("entries.exclude: %w", err)
 		}
 	}
 	var relevant []*Entry
 	for _, e := range a.Entries {
 		if entryRe != nil && !entryRe.MatchString(e.Key) {
+			continue
+		}
+		if excludeRe != nil && excludeRe.MatchString(e.Key) {
 			continue
 		}
 		for _, q := range e.Writes {
@@ -312,7 +396,7 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 	if work == "" {
 		work, err = os.MkdirTemp("", "plothole-")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		defer func() {
 			if !keepWork {
@@ -322,15 +406,13 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 	}
 	h, err := a.generate(work, relevant)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// actions
 	var actions []planAction
-	actEntry := map[int]*Entry{}
 	for _, e := range h.entries {
-		ig := newInputGen(schema, e, a.consts)
+		ig := newInputGen(schema, e, a.consts, colValues, o.ExplicitInputs, space.Root)
 		for _, args := range ig.actions(e, o.ArgVariants) {
-			actEntry[len(actions)] = e
 			actions = append(actions, planAction{Entry: e.Key, Args: args})
 		}
 	}
@@ -356,7 +438,7 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 			maxRows[ct.T.Name] = 4
 		}
 	}
-	pl := plan{MaxRows: maxRows, Schema: files, StateTables: stateTables, FocusTables: focusTables, RootTables: map[string][]string{space.Root: focusTables[space.Root]}, Seeds: seeds, Actions: actions, Depth: 1, MaxStates: 1 << 30, ReachDepth: o.Reach, ReachStates: o.ReachMax, RaceStates: o.Race, NoLegal: o.NoLegal,
+	pl := plan{MaxRows: maxRows, Schema: files, StateTables: stateTables, FocusTables: focusTables, RootTables: map[string][]string{space.Root: focusTables[space.Root]}, LogTables: o.LogTables, NumericBuckets: numBuckets, Seeds: seeds, Actions: actions, Depth: 1, MaxStates: 1 << 30, ReachDepth: o.Reach, ReachStates: o.ReachMax, RaceStates: o.Race, NoLegal: o.NoLegal,
 		Workers: workers, TimeoutMS: 5000, Out: filepath.Join(work, "results.jsonl"), TmpDir: work, MaxViolEx: 3}
 	preSeen := map[string]bool{}
 	for _, inv := range invs {
@@ -375,20 +457,20 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 	}
 	pb, err := json.Marshal(pl)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := os.WriteFile(filepath.Join(work, "plan.json"), pb, 0o644); err != nil {
-		return err
+		return nil, err
 	}
 	if o.Verbose {
 		fmt.Fprintf(stderr, "generated harness in %s: %d wired entrypoints (%d unwired), %d actions, %d pre-states\n", work, len(h.entries), len(h.unwired), len(actions), len(seeds))
 	}
 	bin := filepath.Join(work, "plothole.test")
-	build := exec.Command("go", "test", "-c", "-vet=off", "-overlay", filepath.Join(work, "overlay.json"), "-o", bin, "./zzplothole/run")
+	build := exec.Command("go", "test", "-c", "-tags", "plothole", "-vet=off", "-overlay", filepath.Join(work, "overlay.json"), "-o", bin, "./zzplothole/run")
 	build.Dir = a.P.Dir
 	if out, err := build.CombinedOutput(); err != nil {
 		keepWork = true
-		return fmt.Errorf("harness build failed (kept in %s):\n%s", work, out)
+		return nil, fmt.Errorf("harness build failed (kept in %s):\n%s", work, out)
 	}
 	tb := time.Now()
 	ctx := context.Background()
@@ -410,13 +492,56 @@ func RunCheck(a *Analysis, o CheckOpts) error {
 	if err != nil {
 		keepWork = true
 		os.WriteFile(filepath.Join(work, "run.log"), runOut, 0o644)
-		return fmt.Errorf("harness run failed (%v); log in %s/run.log:\n%s", err, work, tail(string(runOut), 30))
+		return nil, fmt.Errorf("harness run failed (%v); log in %s/run.log:\n%s", err, work, tail(string(runOut), 30))
 	}
-	rep, err := loadResults(pl.Out)
+	res, err := loadResults(pl.Out)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return report(stdout, a, invs, space, seeds, actions, actEntry, h, rep, time.Since(t0), time.Since(tb))
+	rep := buildReport(invs, space, seeds, actions, h, res, time.Since(t0), time.Since(tb), o.Policy)
+	rep.Warnings = append(rep.Warnings, validateOptsAgainstSchema(schema, a.Entries, o)...)
+	return rep, nil
+}
+
+func validateOptsAgainstSchema(schema *Schema, entries []*Entry, o CheckOpts) []string {
+	var warnings []string
+	entrySet := map[string]bool{}
+	for _, e := range entries {
+		entrySet[e.Key] = true
+	}
+	checkTableCol := func(section, key string) {
+		tbl, col, ok := strings.Cut(strings.ToLower(strings.TrimSpace(key)), ".")
+		if !ok {
+			return
+		}
+		t := schema.Tables[tbl]
+		if t == nil {
+			warnings = append(warnings, fmt.Sprintf("%s references unknown table %q", section, tbl))
+			return
+		}
+		if t.ByName[col] == nil {
+			warnings = append(warnings, fmt.Sprintf("%s references unknown column %q.%q", section, tbl, col))
+		}
+	}
+	for k := range o.ColumnValues {
+		checkTableCol("seeds.column_values", k)
+	}
+	for k := range o.NumericBuckets {
+		checkTableCol("state.numeric_buckets", k)
+	}
+	for _, t := range o.LogTables {
+		lt := strings.ToLower(strings.TrimSpace(t))
+		if schema.Tables[lt] == nil {
+			warnings = append(warnings, fmt.Sprintf("state.log_tables references unknown table %q", lt))
+		}
+	}
+	for k := range o.ExplicitInputs {
+		if !entrySet[k] {
+			warnings = append(warnings, fmt.Sprintf("inputs references unknown entrypoint %q", k))
+		}
+	}
+	sort.Strings(warnings)
+	return warnings
 }
 
 func tail(s string, n int) string {
@@ -445,7 +570,7 @@ func (b *syncBuffer) Bytes() []byte {
 }
 
 // InspectSeeds enumerates the pre-state space for invFile and prints a summary to w.
-func InspectSeeds(w io.Writer, a *Analysis, invFile string) error {
+func InspectSeeds(w io.Writer, a *Analysis, invFile string, colValues ...map[string][]string) error {
 	if w == nil {
 		w = os.Stdout
 	}
@@ -462,7 +587,11 @@ func InspectSeeds(w io.Writer, a *Analysis, invFile string) error {
 		return err
 	}
 	defer db.Close()
-	g := &SeedGen{S: s, Invs: invs, Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 2000000, Inserts: a.P.inserts()}
+	var cv map[string][]string
+	if len(colValues) > 0 {
+		cv = colValues[0]
+	}
+	g := &SeedGen{S: s, Invs: invs, Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 2000000, Inserts: a.P.inserts(), ColumnValues: cv}
 	t0 := time.Now()
 	seeds, sp, err := g.Generate(db)
 	if err != nil {

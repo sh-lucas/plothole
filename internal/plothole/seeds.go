@@ -43,14 +43,72 @@ type SeedSpace struct {
 }
 
 type SeedGen struct {
-	S           *Schema
-	Invs        []*Invariant
-	Now         string // SQL timestamp text
-	MaxChildren int
-	MaxSeeds    int
-	MaxCand     int
-	Pref        map[string]map[string]int // column name -> literal compared with '=' in the code's queries -> count
-	Inserts     []*DML                    // INSERT statements of the project: initial values of the root
+	S            *Schema
+	Invs         []*Invariant
+	Now          string // SQL timestamp text
+	MaxChildren  int
+	MaxSeeds     int
+	MaxCand      int
+	Pref         map[string]map[string]int // column name -> literal compared with '=' in the code's queries -> count
+	Inserts      []*DML                    // INSERT statements of the project: initial values of the root
+	ColumnValues map[string][]string       // "table.col" (lowercase) -> override domain/default values
+}
+
+// domainOf returns configured ColumnValues for table.col if present, otherwise the SQL CHECK IN domain.
+func (g *SeedGen) domainOf(table string, c *Column) []string {
+	if c == nil {
+		return nil
+	}
+	if len(g.ColumnValues) > 0 {
+		if vs := g.ColumnValues[strings.ToLower(table)+"."+c.Name]; len(vs) > 0 {
+			return vs
+		}
+	}
+	return c.Domain
+}
+
+// pkValue formats a deterministic SQL literal for primary key column c with 1-based sequence id.
+func pkValue(c *Column, id int) string {
+	if c == nil {
+		return strconv.Itoa(id)
+	}
+	if c.IsUUID() {
+		return fmt.Sprintf("'00000000-0000-4000-8000-%012d'", id)
+	}
+	if strings.Contains(c.Type, "INT") {
+		return strconv.Itoa(id)
+	}
+	return sqlLit(c, fmt.Sprintf("%s_%d", c.Name, id))
+}
+
+func (g *SeedGen) colPKValue(t *Table, c *Column, id int) string {
+	if t != nil && c != nil {
+		if dom := g.domainOf(t.Name, c); len(dom) > 0 {
+			idx := (id - 1) % len(dom)
+			if idx < 0 {
+				idx = 0
+			}
+			return sqlLit(c, dom[idx])
+		}
+	}
+	return pkValue(c, id)
+}
+
+func (g *SeedGen) refPKValue(refTable, refCol string, id int) string {
+	rt := g.S.Tables[refTable]
+	if rt == nil {
+		return strconv.Itoa(id)
+	}
+	rc := rt.ByName[refCol]
+	if rc == nil {
+		if pks := rt.PKCols(); len(pks) == 1 {
+			rc = pks[0]
+		}
+	}
+	if rc != nil && !rc.PK {
+		return g.fillValue(rt.Name, rc, id)
+	}
+	return g.colPKValue(rt, rc, id)
 }
 
 // rootInit returns, per root column, the SQL literals the project's INSERTs can give it
@@ -136,15 +194,18 @@ func sqlLit(c *Column, v string) string {
 }
 
 // fillValue is the value of a non-enumerated NOT NULL column without default.
-func (g *SeedGen) fillValue(c *Column, id int) string {
-	if len(c.Domain) > 0 {
-		best, bn := c.Domain[0], 0
-		for _, d := range c.Domain {
+func (g *SeedGen) fillValue(table string, c *Column, id int) string {
+	if dom := g.domainOf(table, c); len(dom) > 0 {
+		best, bn := dom[0], 0
+		for _, d := range dom {
 			if n := g.Pref[c.Name][d]; n > bn {
 				best, bn = d, n
 			}
 		}
 		return sqlLit(c, best)
+	}
+	if c.IsUUID() {
+		return pkValue(c, id)
 	}
 	t := c.Type
 	switch {
@@ -246,10 +307,10 @@ func (g *SeedGen) cone() (root string, cts []*coneTable, err error) {
 			cts = append(cts, ct)
 		}
 	}
-	// the root's lifecycle columns (text CHECK domains with 3+ values) are always enumerated:
+	// the root's lifecycle columns (text CHECK/override domains with 3+ values) are always enumerated:
 	// rules rarely mention them, but they gate almost every entrypoint
 	for _, c := range g.S.Tables[root].Columns {
-		if len(c.Domain) >= 3 && strings.Contains(c.Type, "TEXT") {
+		if len(g.domainOf(root, c)) >= 3 && strings.Contains(c.Type, "TEXT") {
 			if refCols[root] == nil {
 				refCols[root] = map[string]bool{}
 			}
@@ -267,7 +328,7 @@ func (g *SeedGen) cone() (root string, cts []*coneTable, err error) {
 			if c == nil || c.PK || c == ct.FKCol {
 				continue
 			}
-			if len(c.Domain) == 0 && c.FKTable == "" {
+			if len(g.domainOf(ct.T.Name, c)) == 0 && c.FKTable == "" {
 				continue
 			}
 			ct.Vars = append(ct.Vars, c)
@@ -275,10 +336,11 @@ func (g *SeedGen) cone() (root string, cts []*coneTable, err error) {
 		ct.Tuples = [][]string{nil}
 		for _, c := range ct.Vars {
 			var vals []string
-			if c.FKTable != "" && len(c.Domain) == 0 {
-				vals = []string{"1"}
+			dom := g.domainOf(ct.T.Name, c)
+			if c.FKTable != "" && len(dom) == 0 {
+				vals = []string{g.refPKValue(c.FKTable, c.FKColumn, 1)}
 			} else {
-				for _, d := range c.Domain {
+				for _, d := range dom {
 					vals = append(vals, sqlLit(c, d))
 				}
 			}
@@ -304,34 +366,115 @@ type rowBuilder struct {
 	order   []string
 }
 
+func (rb *rowBuilder) refValue(refTable, refCol string, k, depth int) string {
+	if depth > 8 {
+		return rb.g.refPKValue(refTable, refCol, k)
+	}
+	rt := rb.g.S.Tables[refTable]
+	if rt == nil {
+		return strconv.Itoa(k)
+	}
+	rc := rt.ByName[refCol]
+	if rc == nil {
+		if pks := rt.PKCols(); len(pks) == 1 {
+			rc = pks[0]
+		}
+	}
+	if rc == nil {
+		return strconv.Itoa(k)
+	}
+	if rc.FKTable != "" && rc.FKTable != refTable {
+		if rb.cone[rc.FKTable] {
+			return rb.refValue(rc.FKTable, rc.FKColumn, 1, depth+1)
+		}
+		return rb.refValue(rc.FKTable, rc.FKColumn, k, depth+1)
+	}
+	if !rc.PK {
+		return rb.g.fillValue(rt.Name, rc, k)
+	}
+	return rb.g.colPKValue(rt, rc, k)
+}
+
 // insert builds one row of t with id, overriding vals; FKs point to row k of their table.
 func (rb *rowBuilder) insert(t *Table, id, k int, vals map[string]string) string {
+	var compFKVals map[string]string
+	for _, fk := range t.FKs {
+		if len(fk.Cols) <= 1 {
+			continue
+		}
+		if rb.cone[fk.RefTable] && fk.RefTable != t.Name {
+			req := false
+			for _, cn := range fk.Cols {
+				if c := t.ByName[cn]; c != nil && (c.NotNull || c.PK) {
+					req = true
+					break
+				}
+			}
+			if !req {
+				continue
+			}
+			if compFKVals == nil {
+				compFKVals = map[string]string{}
+			}
+			for j, cn := range fk.Cols {
+				compFKVals[cn] = rb.refValue(fk.RefTable, fk.RefCols[j], 1, 0)
+			}
+		} else if fk.RefTable == t.Name {
+			req := false
+			for _, cn := range fk.Cols {
+				if c := t.ByName[cn]; c != nil && (c.NotNull || c.PK) {
+					req = true
+					break
+				}
+			}
+			if !req {
+				continue
+			}
+			if compFKVals == nil {
+				compFKVals = map[string]string{}
+			}
+			for j, cn := range fk.Cols {
+				compFKVals[cn] = rb.refValue(t.Name, fk.RefCols[j], id, 0)
+			}
+		} else {
+			rb.needCatalog(fk.RefTable)
+			if compFKVals == nil {
+				compFKVals = map[string]string{}
+			}
+			for j, cn := range fk.Cols {
+				compFKVals[cn] = rb.refValue(fk.RefTable, fk.RefCols[j], k, 0)
+			}
+		}
+	}
 	var cols, lits []string
 	for _, c := range t.Columns {
 		v, ok := vals[c.Name]
+		hasOverride := len(rb.g.ColumnValues) > 0 && len(rb.g.ColumnValues[t.Name+"."+c.Name]) > 0
 		switch {
 		case ok:
-		case c.PK && strings.Contains(c.Type, "INT"):
-			v = strconv.Itoa(id)
+		case compFKVals[c.Name] != "":
+			v = compFKVals[c.Name]
 		case c.FKTable != "":
 			if rb.cone[c.FKTable] && c.FKTable != t.Name {
-				if !c.NotNull {
+				if !c.NotNull && !c.PK {
 					continue
 				}
-				v = "1"
+				v = rb.refValue(c.FKTable, c.FKColumn, 1, 0)
 			} else if c.FKTable == t.Name {
-				if !c.NotNull {
+				if !c.NotNull && !c.PK {
 					continue
 				}
-				v = strconv.Itoa(id)
+				v = rb.refValue(t.Name, c.FKColumn, id, 0)
 			} else {
 				rb.needCatalog(c.FKTable)
-				v = strconv.Itoa(k)
+				v = rb.refValue(c.FKTable, c.FKColumn, k, 0)
 			}
-		case c.Default.Valid:
+		case c.PK:
+			v = rb.g.colPKValue(t, c, id)
+		case c.Default.Valid && !hasOverride:
 			continue
-		case c.NotNull:
-			v = rb.g.fillValue(c, id)
+		case c.NotNull || hasOverride:
+			v = rb.g.fillValue(t.Name, c, id)
 		default:
 			continue
 		}
@@ -355,6 +498,11 @@ func (rb *rowBuilder) needCatalog(t string) {
 			rb.needCatalog(c.FKTable)
 		}
 	}
+	for _, fk := range tb.FKs {
+		if fk.RefTable != "" && fk.RefTable != t && !rb.cone[fk.RefTable] {
+			rb.needCatalog(fk.RefTable)
+		}
+	}
 	rb.order = append(rb.order, t)
 }
 
@@ -374,9 +522,10 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 	for _, ct := range cts {
 		rb.insert(ct.T, 1, 1, nil)
 	}
+	catRows := max(2, g.MaxChildren)
 	var catalog []string
 	for i := 0; i < len(rb.order); i++ { // rb.order grows while building
-		for k := 1; k <= 2; k++ {
+		for k := 1; k <= catRows; k++ {
 			catalog = append(catalog, rb.insert(g.S.Tables[rb.order[i]], k, k, nil))
 		}
 	}
@@ -397,7 +546,7 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 		}
 	}
 	for i := prevCatalog; i < len(rb.order); i++ {
-		for k := 1; k <= 2; k++ {
+		for k := 1; k <= catRows; k++ {
 			catalog = append(catalog, rb.insert(g.S.Tables[rb.order[i]], k, k, nil))
 		}
 	}
@@ -439,7 +588,7 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 				vals[c.Name] = tu[j]
 			}
 			if ct.FKCol != nil {
-				vals[ct.FKCol.Name] = "1"
+				vals[ct.FKCol.Name] = rb.refValue(ct.FKCol.FKTable, ct.FKCol.FKColumn, 1, 0)
 			}
 			stmts = append(stmts, rb.insert(ct.T, r+1, r+1, vals))
 		}
@@ -511,19 +660,25 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 			ok := true
 			for _, st := range rows {
 				if _, err := conn.ExecContext(ctx, st); err != nil {
+					if isConstraintErr(err) {
+						ok = false
+						break
+					}
 					return fmt.Errorf("%s: %w", st, err)
 				}
 			}
-			for _, inv := range checkAt[i] {
-				r, err := conn.QueryContext(ctx, inv.SQL)
-				if err != nil {
-					return fmt.Errorf("invariant %s: %w", inv.Name, err)
-				}
-				bad := r.Next()
-				r.Close()
-				if bad {
-					ok = false
-					break
+			if ok {
+				for _, inv := range checkAt[i] {
+					r, err := conn.QueryContext(ctx, inv.SQL)
+					if err != nil {
+						return fmt.Errorf("invariant %s: %w", inv.Name, err)
+					}
+					bad := r.Next()
+					r.Close()
+					if bad {
+						ok = false
+						break
+					}
 				}
 			}
 			if ok {
@@ -604,19 +759,25 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 				ok := true
 				for _, st := range rows {
 					if _, err := conn.ExecContext(ctx, st); err != nil {
+						if isConstraintErr(err) {
+							ok = false
+							break
+						}
 						return false, fmt.Errorf("%s: %w", st, err)
 					}
 				}
-				for _, inv := range checkAt[i] {
-					r, err := conn.QueryContext(ctx, inv.SQL)
-					if err != nil {
-						return false, fmt.Errorf("invariant %s: %w", inv.Name, err)
-					}
-					bad := r.Next()
-					r.Close()
-					if bad {
-						ok = false
-						break
+				if ok {
+					for _, inv := range checkAt[i] {
+						r, err := conn.QueryContext(ctx, inv.SQL)
+						if err != nil {
+							return false, fmt.Errorf("invariant %s: %w", inv.Name, err)
+						}
+						bad := r.Next()
+						r.Close()
+						if bad {
+							ok = false
+							break
+						}
 					}
 				}
 				done := false
@@ -773,6 +934,18 @@ func featurePairs(fs []string) [][2]string {
 // choice is one multiset of rows (var tuples) for a cone table.
 type choice struct {
 	rows [][]string
+}
+
+func isConstraintErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToUpper(err.Error())
+	return strings.Contains(s, "UNIQUE CONSTRAINT") ||
+		strings.Contains(s, "PRIMARY KEY") ||
+		strings.Contains(s, "CHECK CONSTRAINT") ||
+		strings.Contains(s, "NOT NULL CONSTRAINT") ||
+		strings.Contains(s, "FOREIGN KEY CONSTRAINT")
 }
 
 // attachPre attaches an empty copy of every table as schema "pre", so transition invariants

@@ -168,7 +168,11 @@ func expandSQLPaths(path string) ([]string, error) {
 	}
 	var out []string
 	for _, e := range ents {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+		if e.IsDir() {
+			continue
+		}
+		lower := strings.ToLower(e.Name())
+		if strings.HasSuffix(lower, ".sql") && !strings.HasSuffix(lower, ".down.sql") {
 			out = append(out, filepath.Join(path, e.Name()))
 		}
 	}

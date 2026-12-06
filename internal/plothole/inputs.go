@@ -13,11 +13,15 @@ import (
 // inputGen proposes argument values from types: ids that exist in the pre-states, the
 // constants of named types, the domain values the entry mentions, both booleans.
 type inputGen struct {
-	domainVals map[string]bool // every CHECK IN value of the schema
+	schema     *Schema
+	entry      *Entry
+	root       string
+	explicit   map[string][][]any
+	domainVals map[string]bool // every CHECK IN / configured domain value of the schema
 	strs       []string        // per entry: domain values mentioned by the entry's code
 	now        string
 	consts     []*types.Const      // module string constants reachable from the entry
-	colDomain  map[string][]string // snake_case column name -> CHECK IN values (text columns)
+	colDomain  map[string][]string // snake_case column name -> CHECK IN / configured values (text columns)
 }
 
 func snake(s string) string {
@@ -103,24 +107,7 @@ func (ig *inputGen) alts(t types.Type, depth int) []any {
 		}
 		for i := 0; i < u.NumFields(); i++ {
 			f := u.Field(i)
-			a := ig.alts(f.Type(), depth+1)
-			if isPlainInt(f.Type()) && !reIDField.MatchString(f.Name()) {
-				a = []any{0, 1, 100} // amounts, counts: 0 passes "a <= b" style validations
-			}
-			if b, ok := f.Type().(*types.Basic); ok && b.Info()&types.IsString != 0 {
-				if m := ig.nameMatched(f.Name()); len(m) > 0 {
-					a = m
-				} else if d := ig.colDomain[snake(f.Name())]; len(d) > 0 {
-					a = nil
-					for _, v := range d {
-						a = append(a, v)
-					}
-				} else if v, ok := formatValue(f.Name()); ok {
-					a = []any{v, "x"}
-				} else if reDateField.MatchString(f.Name()) {
-					a = []any{ig.day(1), ig.day(0)}
-				}
-			}
+			a := ig.altsFor(f.Name(), f.Type(), depth+1)
 			def[f.Name()] = a[0]
 			if len(a) > 1 {
 				fieldAlts = append(fieldAlts, struct {
@@ -145,16 +132,78 @@ func (ig *inputGen) alts(t types.Type, depth int) []any {
 	return []any{nil}
 }
 
+// altsFor refines alts using parameter/field name, schema FKs/PKs, and domain heuristics.
+func (ig *inputGen) altsFor(name string, t types.Type, depth int) []any {
+	t = types.Unalias(t)
+	if p, ok := t.(*types.Pointer); ok {
+		if idA := ig.idAlts(name, p.Elem()); len(idA) > 0 {
+			return []any{nil, idA[0]}
+		}
+		return ig.alts(t, depth)
+	}
+	if idA := ig.idAlts(name, t); len(idA) > 0 {
+		return idA
+	}
+	if name != "" && isPlainInt(t) && !isIDName(name) {
+		if depth == 0 {
+			if isUnsignedInt(t) {
+				return []any{1, 2, 0, 100}
+			}
+			return []any{1, 2, 0, -1, 100}
+		}
+		if isUnsignedInt(t) {
+			return []any{0, 1, 100}
+		}
+		return []any{0, 1, -1, 100} // amounts, counts: boundary values (0 passes "a <= b" style validations)
+	}
+	if isUUIDLikeType(t) {
+		return []any{"00000000-0000-4000-8000-000000000099", "00000000-0000-4000-8000-000000000100"}
+	}
+	if name != "" {
+		if b, ok := t.(*types.Basic); ok && b.Info()&types.IsString != 0 {
+			if m := ig.nameMatched(name); len(m) > 0 {
+				return m
+			} else if d := ig.colDomain[snake(name)]; len(d) > 0 {
+				a := make([]any, 0, len(d))
+				for _, v := range d {
+					a = append(a, v)
+				}
+				return a
+			} else if v, ok := formatValue(name); ok {
+				return []any{v, "x"}
+			} else if reDateField.MatchString(name) {
+				return []any{ig.day(1), ig.day(0)}
+			}
+		}
+	}
+	return ig.alts(t, depth)
+}
+
 // actions returns the argument lists to try for e (params after ctx), at most limit.
 func (ig *inputGen) actions(e *Entry, limit int) [][]json.RawMessage {
+	if len(ig.explicit) > 0 {
+		if exp, ok := ig.explicit[e.Key]; ok {
+			var out [][]json.RawMessage
+			for _, combo := range exp {
+				var args []json.RawMessage
+				for _, v := range combo {
+					b, _ := json.Marshal(v)
+					args = append(args, b)
+				}
+				out = append(out, args)
+			}
+			return out
+		}
+	}
 	sig := e.Method.Type().(*types.Signature)
 	var params [][]any
 	for i := 0; i < sig.Params().Len(); i++ {
-		pt := sig.Params().At(i).Type()
+		p := sig.Params().At(i)
+		pt := p.Type()
 		if i == 0 && isContext(pt) {
 			continue
 		}
-		params = append(params, ig.alts(pt, 0))
+		params = append(params, ig.altsFor(p.Name(), pt, 0))
 	}
 	total := 1
 	for _, p := range params {
@@ -220,30 +269,63 @@ func (ig *inputGen) nameMatched(field string) []any {
 	return out
 }
 
-func newInputGen(s *Schema, e *Entry, consts []*types.Const) *inputGen {
-	ig := &inputGen{domainVals: map[string]bool{}, now: time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)}
+func newInputGen(s *Schema, e *Entry, consts []*types.Const, colValues map[string][]string, explicit map[string][][]any, root string) *inputGen {
+	ig := &inputGen{
+		schema:     s,
+		entry:      e,
+		root:       root,
+		explicit:   explicit,
+		domainVals: map[string]bool{},
+		now:        time.Now().UTC().Truncate(time.Second).Format(time.RFC3339),
+		colDomain:  map[string][]string{},
+	}
 	for _, c := range consts {
-		if e.StrConsts[constant.StringVal(c.Val())] {
+		if e != nil && e.StrConsts[constant.StringVal(c.Val())] {
 			ig.consts = append(ig.consts, c)
 		}
 	}
-	ig.colDomain = map[string][]string{}
-	for _, name := range s.Order {
-		t := s.Tables[name]
-		for _, c := range t.Columns {
-			if len(c.Domain) > 0 && strings.Contains(c.Type, "TEXT") && ig.colDomain[c.Name] == nil {
-				ig.colDomain[c.Name] = c.Domain
+	if len(colValues) > 0 {
+		keys := make([]string, 0, len(colValues))
+		for k := range colValues {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			_, col, ok := strings.Cut(strings.ToLower(k), ".")
+			if !ok {
+				continue
 			}
-			for _, d := range c.Domain {
+			vs := colValues[k]
+			if len(vs) > 0 && ig.colDomain[col] == nil {
+				ig.colDomain[col] = vs
+			}
+			for _, d := range vs {
 				if _, isNum := strconvNum(d); !isNum {
 					ig.domainVals[d] = true
 				}
 			}
 		}
 	}
-	for sc := range e.StrConsts {
-		if ig.domainVals[sc] {
-			ig.strs = append(ig.strs, sc)
+	if s != nil {
+		for _, name := range s.Order {
+			t := s.Tables[name]
+			for _, c := range t.Columns {
+				if len(c.Domain) > 0 && strings.Contains(c.Type, "TEXT") && ig.colDomain[c.Name] == nil {
+					ig.colDomain[c.Name] = c.Domain
+				}
+				for _, d := range c.Domain {
+					if _, isNum := strconvNum(d); !isNum {
+						ig.domainVals[d] = true
+					}
+				}
+			}
+		}
+	}
+	if e != nil {
+		for sc := range e.StrConsts {
+			if ig.domainVals[sc] {
+				ig.strs = append(ig.strs, sc)
+			}
 		}
 	}
 	sort.Strings(ig.strs)
@@ -251,6 +333,335 @@ func newInputGen(s *Schema, e *Entry, consts []*types.Const) *inputGen {
 		ig.strs = ig.strs[:16]
 	}
 	return ig
+}
+
+func (ig *inputGen) idAlts(name string, t types.Type) []any {
+	tab, col, ok := ig.inferIDTable(name, t)
+	if !ok {
+		return nil
+	}
+	return []any{
+		map[string]any{"$id": tab, "col": col, "i": 0},
+		map[string]any{"$id": tab, "col": col, "i": 1},
+	}
+}
+
+func isIDName(name string) bool {
+	if name == "" {
+		return false
+	}
+	low := strings.ToLower(name)
+	if low == "id" || low == "uuid" {
+		return true
+	}
+	if strings.HasSuffix(name, "ID") || strings.HasSuffix(name, "Id") || strings.HasSuffix(name, "UUID") {
+		return true
+	}
+	return strings.HasSuffix(low, "_id") || strings.HasSuffix(low, "_uuid")
+}
+
+func idStem(name string) string {
+	low := strings.ToLower(name)
+	if low == "id" || low == "uuid" {
+		return ""
+	}
+	switch {
+	case strings.HasSuffix(low, "_uuid"):
+		return strings.TrimSuffix(low, "_uuid")
+	case strings.HasSuffix(low, "_id"):
+		return strings.TrimSuffix(low, "_id")
+	case strings.HasSuffix(name, "UUID"):
+		return snake(strings.TrimSuffix(name, "UUID"))
+	case strings.HasSuffix(name, "ID"):
+		return snake(strings.TrimSuffix(name, "ID"))
+	case strings.HasSuffix(name, "Id"):
+		return snake(strings.TrimSuffix(name, "Id"))
+	}
+	return ""
+}
+
+func isUUIDLikeType(t types.Type) bool {
+	n, ok := types.Unalias(t).(*types.Named)
+	if !ok || isNamedT(n, "time", "Time") {
+		return false
+	}
+	name := strings.ToLower(n.Obj().Name())
+	switch u := n.Underlying().(type) {
+	case *types.Array:
+		if b, ok := u.Elem().Underlying().(*types.Basic); ok && (b.Kind() == types.Byte || b.Kind() == types.Uint8) && u.Len() == 16 {
+			return strings.Contains(name, "uuid")
+		}
+		return false
+	case *types.Basic:
+		return u.Info()&types.IsString != 0 && strings.Contains(name, "uuid")
+	case *types.Struct:
+		// Only match explicit UUID struct types (e.g. pgtype.UUID), never sqlc param structs like GetByUUIDParams.
+		return name == "uuid" || name == "nulluuid"
+	default:
+		return false
+	}
+}
+
+func isUnsignedInt(t types.Type) bool {
+	b, ok := types.Unalias(t).Underlying().(*types.Basic)
+	return ok && b.Info()&types.IsUnsigned != 0
+}
+
+func hasUnmarshalText(n *types.Named) bool {
+	return types.NewMethodSet(types.NewPointer(n)).Lookup(nil, "UnmarshalText") != nil
+}
+
+func idValueKind(t types.Type, name string) (isInt, isStr bool) {
+	t = types.Unalias(t)
+	if n, ok := t.(*types.Named); ok {
+		if b, ok := n.Underlying().(*types.Basic); ok && b.Info()&(types.IsString|types.IsInteger) != 0 {
+			if len(namedConsts(n)) > 0 {
+				return false, false
+			}
+		}
+		if isUUIDLikeType(n) {
+			return false, true
+		}
+		if isIDName(name) && !isNamedT(n, "time", "Time") && hasUnmarshalText(n) {
+			return false, true
+		}
+	}
+	if b, ok := t.Underlying().(*types.Basic); ok {
+		if b.Info()&types.IsInteger != 0 {
+			return true, false
+		}
+		if b.Info()&types.IsString != 0 {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func colMatchesIDKind(c *Column, isInt, isStr bool) bool {
+	if c == nil {
+		return isInt
+	}
+	if strings.Contains(c.Type, "INT") {
+		return isInt
+	}
+	return isStr
+}
+
+func tableSinglePK(tb *Table) (string, *Column, bool) {
+	if tb == nil || tb.View {
+		return "", nil, false
+	}
+	pks := tb.PKCols()
+	if len(pks) == 1 {
+		return pks[0].Name, pks[0], true
+	}
+	if len(pks) == 0 {
+		return "rowid", nil, true
+	}
+	return "", nil, false
+}
+
+func tableMatchesStem(table, stem string) bool {
+	if table == stem || table == stem+"s" || table == stem+"es" {
+		return true
+	}
+	if strings.TrimSuffix(table, "s") == stem {
+		return true
+	}
+	if strings.HasSuffix(stem, "y") && table == strings.TrimSuffix(stem, "y")+"ies" {
+		return true
+	}
+	return false
+}
+
+func whereParamCols(sqlText string) map[string]bool {
+	ts := tokenize(sqlText)
+	out := map[string]bool{}
+	inWhere := false
+	for i := 0; i < len(ts); i++ {
+		if !inWhere {
+			if ts[i].is("WHERE") {
+				inWhere = true
+			}
+			continue
+		}
+		if ts[i].is("GROUP") || ts[i].is("ORDER") || ts[i].is("LIMIT") || ts[i].is("RETURNING") {
+			break
+		}
+		// [alias.]col = param
+		if i+2 < len(ts) && ts[i].k == "i" && ts[i+1].k == "o" && ts[i+1].v == "=" && ts[i+2].k == "p" {
+			out[strings.ToLower(ts[i].v)] = true
+		}
+		// param = [alias.]col
+		if i+2 < len(ts) && ts[i].k == "p" && ts[i+1].k == "o" && ts[i+1].v == "=" && ts[i+2].k == "i" {
+			if i+4 < len(ts) && ts[i+3].v == "." && ts[i+4].k == "i" {
+				out[strings.ToLower(ts[i+4].v)] = true
+			} else {
+				out[strings.ToLower(ts[i+2].v)] = true
+			}
+		}
+	}
+	return out
+}
+
+func (ig *inputGen) inferIDTable(name string, t types.Type) (string, string, bool) {
+	if ig.schema == nil {
+		return "", "", false
+	}
+	isInt, isStr := idValueKind(t, name)
+	if !isInt && !isStr {
+		return "", "", false
+	}
+	namedID := isIDName(name)
+	uuidType := isUUIDLikeType(t)
+	if !namedID && !uuidType {
+		return "", "", false
+	}
+
+	stem := idStem(name)
+	if stem != "" {
+		// 1. Direct table name match (singular/plural)
+		for _, tname := range ig.schema.Order {
+			tb := ig.schema.Tables[tname]
+			if !tableMatchesStem(tb.Name, stem) {
+				continue
+			}
+			if pkName, pkCol, ok := tableSinglePK(tb); ok && colMatchesIDKind(pkCol, isInt, isStr) {
+				return tb.Name, pkName, true
+			}
+		}
+		// 2. FK column name match (prioritizing tables touched by the entry)
+		sn := snake(name)
+		var ordered []string
+		seen := map[string]bool{}
+		if ig.entry != nil {
+			for _, q := range ig.entry.Writes {
+				if q.DML != nil && !seen[q.DML.Table] {
+					seen[q.DML.Table] = true
+					ordered = append(ordered, q.DML.Table)
+				}
+			}
+			for _, q := range ig.entry.Reads {
+				for _, rt := range q.Reads {
+					if !seen[rt] {
+						seen[rt] = true
+						ordered = append(ordered, rt)
+					}
+				}
+			}
+		}
+		sort.Strings(ordered)
+		for _, tname := range ig.schema.Order {
+			if !seen[tname] {
+				ordered = append(ordered, tname)
+			}
+		}
+		for _, tname := range ordered {
+			tb := ig.schema.Tables[tname]
+			if tb == nil {
+				continue
+			}
+			if c := tb.ByName[sn]; c != nil && c.FKTable != "" {
+				rt := ig.schema.Tables[c.FKTable]
+				if rt != nil && !rt.View {
+					rc := rt.ByName[c.FKColumn]
+					if colMatchesIDKind(rc, isInt, isStr) {
+						return rt.Name, c.FKColumn, true
+					}
+				}
+			}
+		}
+		// 3. Direct single-PK column name match
+		for _, tname := range ig.schema.Order {
+			tb := ig.schema.Tables[tname]
+			if pkName, pkCol, ok := tableSinglePK(tb); ok && pkName == sn && colMatchesIDKind(pkCol, isInt, isStr) {
+				return tb.Name, pkName, true
+			}
+		}
+		if namedID {
+			return "", "", false
+		}
+	}
+
+	// Bare id/uuid (or untitled UUID type): infer from entry reads, writes, and FKs.
+	if ig.entry == nil {
+		return "", "", false
+	}
+	cands := map[string]string{} // table -> pkCol
+	for _, tname := range ig.schema.Order {
+		tb := ig.schema.Tables[tname]
+		if pkName, pkCol, ok := tableSinglePK(tb); ok && colMatchesIDKind(pkCol, isInt, isStr) {
+			cands[tb.Name] = pkName
+		}
+	}
+	if len(cands) == 0 {
+		return "", "", false
+	}
+	score := map[string]int{}
+	for _, q := range ig.entry.Writes {
+		if q.DML == nil {
+			continue
+		}
+		wp := whereParamCols(q.SQL)
+		wt := ig.schema.Tables[q.DML.Table]
+		switch q.DML.Kind {
+		case "UPDATE", "DELETE":
+			if wt != nil {
+				if pkName, ok := cands[wt.Name]; ok {
+					if wp[pkName] {
+						score[wt.Name] += 10
+					} else {
+						score[wt.Name] += 2
+					}
+				}
+				for colName := range wp {
+					if fc := wt.ByName[colName]; fc != nil && fc.FKTable != "" {
+						if _, ok := cands[fc.FKTable]; ok {
+							score[fc.FKTable] += 6
+						}
+					}
+				}
+			}
+		case "INSERT":
+			if wt != nil {
+				for _, fc := range wt.Columns {
+					if fc.FKTable != "" {
+						if _, ok := cands[fc.FKTable]; ok {
+							score[fc.FKTable] += 6
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, q := range ig.entry.Reads {
+		wp := whereParamCols(q.SQL)
+		for _, rtName := range q.Reads {
+			if pkName, ok := cands[rtName]; ok {
+				if wp[pkName] {
+					score[rtName] += 8
+				} else {
+					score[rtName] += 3
+				}
+			}
+		}
+	}
+	bestTable := ""
+	bestScore := 0
+	for _, tname := range ig.schema.Order {
+		sc := score[tname]
+		if sc <= 0 {
+			continue
+		}
+		if sc > bestScore || (sc == bestScore && tname == ig.root) {
+			bestTable = tname
+			bestScore = sc
+		}
+	}
+	if bestTable == "" {
+		return "", "", false
+	}
+	return bestTable, cands[bestTable], true
 }
 
 func strconvNum(s string) (float64, bool) {
@@ -289,8 +700,6 @@ func formatValue(field string) (string, bool) {
 	}
 	return "", false
 }
-
-var reIDField = regexp.MustCompile(`(ID|Id|_id)$`)
 
 func isPlainInt(t types.Type) bool {
 	if _, named := types.Unalias(t).(*types.Named); named {

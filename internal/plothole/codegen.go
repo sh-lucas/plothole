@@ -305,11 +305,13 @@ func (g *codeGen) construct(n *types.Named, wantPtr bool, depth int) (res, bool)
 		return res{}, false
 	}
 	type cand struct {
-		f      *types.Func
-		ptr    bool
-		hasErr bool
-		hasDB  bool
+		f          *types.Func
+		ptr        bool
+		hasErr     bool
+		hasDB      bool
+		isOverride bool
 	}
+	overrideName := "PlotholeNew" + n.Obj().Name()
 	var cs []cand
 	for _, name := range pkg.Scope().Names() {
 		f, ok := pkg.Scope().Lookup(name).(*types.Func)
@@ -331,7 +333,7 @@ func (g *codeGen) construct(n *types.Named, wantPtr bool, depth int) (res, bool)
 		if !types.Identical(r0, n) || (ptr && !wantPtr) {
 			continue
 		}
-		c := cand{f: f, ptr: ptr, hasErr: sig.Results().Len() == 2}
+		c := cand{f: f, ptr: ptr, hasErr: sig.Results().Len() == 2, isOverride: f.Name() == overrideName}
 		for i := 0; i < sig.Params().Len(); i++ {
 			if isSQLDB(sig.Params().At(i).Type()) {
 				c.hasDB = true
@@ -340,6 +342,9 @@ func (g *codeGen) construct(n *types.Named, wantPtr bool, depth int) (res, bool)
 		cs = append(cs, c)
 	}
 	sort.SliceStable(cs, func(i, j int) bool {
+		if cs[i].isOverride != cs[j].isOverride {
+			return cs[i].isOverride
+		}
 		if cs[i].hasDB != cs[j].hasDB {
 			return cs[i].hasDB
 		}

@@ -64,8 +64,9 @@ func Analyze(p *Project) (*Analysis, error) {
 	cfg := &packages.Config{
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports |
 			packages.NeedDeps | packages.NeedTypes | packages.NeedSyntax | packages.NeedTypesInfo | packages.NeedModule,
-		Dir:   p.Dir,
-		Tests: false,
+		Dir:        p.Dir,
+		BuildFlags: []string{"-tags=plothole"},
+		Tests:      false,
 	}
 	pkgs, err := packages.Load(cfg, "./...")
 	if err != nil {

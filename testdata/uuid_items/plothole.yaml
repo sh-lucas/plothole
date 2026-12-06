@@ -1,0 +1,23 @@
+version: 1
+module: .
+invariants: invariants.sql
+seeds:
+  column_values:
+    item.status:
+      - draft
+      - published
+      - archived
+state:
+  numeric_buckets:
+    item.stock:
+      - 0
+      - 10
+search:
+  workers: 4
+  race_states: 0
+policy:
+  fail_on:
+    - reachable
+    - race
+output:
+  format: text

@@ -5,6 +5,7 @@ package zzplothole
 import (
 	"context"
 	"database/sql"
+	"encoding"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -144,6 +145,14 @@ func Assign(dst reflect.Value, src any) error {
 		dst.Set(reflect.Zero(dst.Type()))
 		return nil
 	}
+	if dst.Kind() == reflect.Pointer {
+		p := reflect.New(dst.Type().Elem())
+		if err := Assign(p.Elem(), src); err != nil {
+			return err
+		}
+		dst.Set(p)
+		return nil
+	}
 	if dst.Type() == timeType {
 		s, _ := src.(string)
 		t, err := time.Parse(time.RFC3339, s)
@@ -153,13 +162,29 @@ func Assign(dst reflect.Value, src any) error {
 		dst.Set(reflect.ValueOf(t))
 		return nil
 	}
-	switch dst.Kind() {
-	case reflect.Pointer:
-		p := reflect.New(dst.Type().Elem())
-		if err := Assign(p.Elem(), src); err != nil {
-			return err
+	if dst.CanAddr() {
+		if s, ok := src.(string); ok {
+			if tu, ok := dst.Addr().Interface().(encoding.TextUnmarshaler); ok {
+				if err := tu.UnmarshalText([]byte(s)); err == nil {
+					return nil
+				} else if dst.Kind() != reflect.String {
+					return err
+				}
+			}
 		}
-		dst.Set(p)
+		if ju, ok := dst.Addr().Interface().(json.Unmarshaler); ok {
+			b, err := json.Marshal(src)
+			if err != nil {
+				return err
+			}
+			if err := ju.UnmarshalJSON(b); err == nil {
+				return nil
+			} else if _, isMap := src.(map[string]any); !isMap || dst.Kind() != reflect.Struct {
+				return err
+			}
+		}
+	}
+	switch dst.Kind() {
 	case reflect.Struct:
 		m, ok := src.(map[string]any)
 		if !ok {

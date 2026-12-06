@@ -23,9 +23,10 @@ type plotholePlan struct {
 	StateTables map[string][]string `json:"state_tables"`
 	FocusTables map[string][]string `json:"focus_tables"`
 	PreTables   []string            `json:"pre_tables"`
-	RootTables  map[string][]string `json:"root_tables"`
-	LogTables   []string            `json:"log_tables"`
-	Seeds       []plotholeSeed       `json:"seeds"`
+	RootTables     map[string][]string            `json:"root_tables"`
+	LogTables      []string                       `json:"log_tables"`
+	NumericBuckets map[string]map[string][]float64 `json:"numeric_buckets,omitempty"`
+	Seeds          []plotholeSeed                 `json:"seeds"`
 	Actions     []plotholeAction     `json:"actions"`
 	Depth       int                 `json:"depth"`
 	MaxStates   int                 `json:"max_states"`
@@ -66,22 +67,23 @@ type plotholeNode struct {
 }
 
 type plotholeOut struct {
-	Type   string             `json:"type"`
-	Node   *plotholeNode       `json:"node,omitempty"`
-	From   int                `json:"from,omitempty"`
-	Action int                `json:"action"`
-	Args   string             `json:"args,omitempty"`
-	Viol   []plotholeViolation `json:"viol,omitempty"`
-	Log    []string           `json:"log,omitempty"`
-	Before []string           `json:"before,omitempty"`
-	After  []string           `json:"after,omitempty"`
-	Err    string             `json:"err,omitempty"`
-	Panic  string             `json:"panic,omitempty"`
-	Stats  map[string]any     `json:"stats,omitempty"`
-	B      int                `json:"b,omitempty"`
-	ArgsB  string             `json:"args_b,omitempty"`
-	K      int                `json:"k,omitempty"`
-	Seq    bool               `json:"seq,omitempty"`
+	Type     string             `json:"type"`
+	Node     *plotholeNode       `json:"node,omitempty"`
+	From     int                `json:"from,omitempty"`
+	Action   int                `json:"action"`
+	Args     string             `json:"args,omitempty"`
+	Viol     []plotholeViolation `json:"viol,omitempty"`
+	Log      []string           `json:"log,omitempty"`
+	Before   []string           `json:"before,omitempty"`
+	After    []string           `json:"after,omitempty"`
+	Err      string             `json:"err,omitempty"`
+	InfraErr string             `json:"infra_err,omitempty"`
+	Panic    string             `json:"panic,omitempty"`
+	Stats    map[string]any     `json:"stats,omitempty"`
+	B        int                `json:"b,omitempty"`
+	ArgsB    string             `json:"args_b,omitempty"`
+	K        int                `json:"k,omitempty"`
+	Seq      bool               `json:"seq,omitempty"`
 }
 
 // ---- driver wrapper: statement log + invariant check after every commit ----
@@ -600,6 +602,23 @@ func plotholeLit(v any) string {
 	return "'" + strings.ReplaceAll(fmt.Sprint(v), "'", "''") + "'"
 }
 
+func plotholeFKCheck(db *sql.DB) string {
+	rows, err := db.Query("PRAGMA foreign_key_check")
+	if err != nil {
+		return err.Error()
+	}
+	defer rows.Close()
+	if rows.Next() {
+		var tbl, parent string
+		var rowid, fkid any
+		if err := rows.Scan(&tbl, &rowid, &parent, &fkid); err != nil {
+			return "foreign key violation"
+		}
+		return fmt.Sprintf("table %s row %v references missing %s", tbl, rowid, parent)
+	}
+	return ""
+}
+
 func plotholeTables(db *sql.DB) []string {
 	rows, err := db.Query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
 	if err != nil {
@@ -697,7 +716,13 @@ func plotholeKeyOf(db *sql.DB, plan *plotholePlan, tables map[string][]string, l
 			rows.Scan(ptrs...)
 			var kv []string
 			for i := range cols {
-				kv = append(kv, labels[i]+"="+plotholeShort(vals[i]))
+				var valStr string
+				if tb := plan.NumericBuckets[t]; tb != nil && len(tb[cols[i]]) > 0 {
+					valStr = plotholeBucket(vals[i], tb[cols[i]])
+				} else {
+					valStr = plotholeShort(vals[i])
+				}
+				kv = append(kv, labels[i]+"="+valStr)
 			}
 			count[strings.Join(kv, " ")]++
 		}
@@ -740,7 +765,36 @@ func plotholeShort(v any) string {
 	return fmt.Sprint(v)
 }
 
-// plotholeResolve replaces {"$id":"table","i":n} placeholders by ids present in the state.
+func plotholeBucket(v any, thresholds []float64) string {
+	if v == nil {
+		return "NULL"
+	}
+	var f float64
+	switch x := v.(type) {
+	case int64:
+		f = float64(x)
+	case float64:
+		f = x
+	case int:
+		f = float64(x)
+	default:
+		return plotholeShort(v)
+	}
+	for i, th := range thresholds {
+		if f < th {
+			if i == 0 {
+				return fmt.Sprintf("<%g", th)
+			}
+			return fmt.Sprintf("%g..%g", thresholds[i-1], th)
+		}
+		if f == th {
+			return fmt.Sprintf("=%g", th)
+		}
+	}
+	return fmt.Sprintf(">%g", thresholds[len(thresholds)-1])
+}
+
+// plotholeResolve replaces {"$id":"table","col":"id","i":n} placeholders by values present in the state.
 func plotholeResolve(db *sql.DB, raw json.RawMessage) (json.RawMessage, bool) {
 	var v any
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
@@ -754,25 +808,52 @@ func plotholeResolve(db *sql.DB, raw json.RawMessage) (json.RawMessage, bool) {
 		switch t := x.(type) {
 		case map[string]any:
 			if tab, isID := t["$id"].(string); isID {
-				idx, _ := t["i"].(json.Number).Int64()
-				var ids []int64
-				rows, err := db.Query(fmt.Sprintf("SELECT rowid FROM %q ORDER BY rowid", tab))
+				var idx int64
+				if n, okN := t["i"].(json.Number); okN {
+					idx, _ = n.Int64()
+				}
+				col, _ := t["col"].(string)
+				sel := "rowid"
+				if col != "" && col != "rowid" {
+					sel = fmt.Sprintf("%q", col)
+				}
+				var vals []any
+				rows, err := db.Query(fmt.Sprintf("SELECT %s FROM %q ORDER BY rowid", sel, tab))
+				if err != nil && sel != "rowid" {
+					// Fallback for WITHOUT ROWID tables.
+					rows, err = db.Query(fmt.Sprintf("SELECT %s FROM %q ORDER BY %s", sel, tab, sel))
+				}
 				if err == nil {
 					for rows.Next() {
-						var id int64
-						rows.Scan(&id)
-						ids = append(ids, id)
+						var val any
+						if rows.Scan(&val) == nil {
+							vals = append(vals, val)
+						}
 					}
 					rows.Close()
 				}
 				if idx < 0 {
-					idx = int64(len(ids)) + idx
+					idx = int64(len(vals)) + idx
 				}
-				if idx < 0 || idx >= int64(len(ids)) {
+				if idx < 0 || idx >= int64(len(vals)) {
 					ok = false
 					return json.Number("0")
 				}
-				return json.Number(fmt.Sprint(ids[idx]))
+				switch rv := vals[idx].(type) {
+				case int64:
+					return json.Number(fmt.Sprint(rv))
+				case float64:
+					return json.Number(fmt.Sprint(rv))
+				case string:
+					return rv
+				case []byte:
+					return string(rv)
+				case nil:
+					ok = false
+					return nil
+				default:
+					return fmt.Sprint(rv)
+				}
 			}
 			for k, e := range t {
 				t[k] = walk(e)
@@ -792,12 +873,13 @@ func plotholeResolve(db *sql.DB, raw json.RawMessage) (json.RawMessage, bool) {
 }
 
 type plotholeEnv struct {
-	mu      sync.Mutex
-	workers map[int]*plotholeWorker
-	plan    *plotholePlan
-	dir  string
-	tmpl []byte
-	tabs []string
+	mu          sync.Mutex
+	workers     map[int]*plotholeWorker
+	plan        *plotholePlan
+	dir         string
+	tmpl        []byte
+	tabs        []string
+	hasTriggers bool
 }
 
 func (env *plotholeEnv) open(w int) (*sql.DB, string, *plotholeRec, error) {
@@ -870,7 +952,8 @@ func (env *plotholeEnv) close() {
 	env.workers = nil
 }
 
-// reset empties every table written since the last reset and clears the recorder.
+// reset empties every known table and clears the recorder, preventing state leaks from
+// triggers or ON DELETE CASCADE/SET NULL that bypass statement-level dirty tracking.
 func (env *plotholeEnv) reset(wk *plotholeWorker) error {
 	r := wk.rec
 	r.mu.Lock()
@@ -879,13 +962,9 @@ func (env *plotholeEnv) reset(wk *plotholeWorker) error {
 	r.viol = nil
 	r.pre = map[string]bool{}
 	r.yieldN, r.yieldAt, r.paused, r.resume = 0, 0, nil, nil
-	var tabs []string
-	for t := range r.dirty {
-		tabs = append(tabs, t)
-	}
 	r.dirty = map[string]bool{}
 	r.mu.Unlock()
-	if len(tabs) == 0 {
+	if len(env.tabs) == 0 {
 		return nil
 	}
 	ctx := context.Background()
@@ -897,11 +976,31 @@ func (env *plotholeEnv) reset(wk *plotholeWorker) error {
 	conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF")
 	defer conn.ExecContext(ctx, "PRAGMA foreign_keys=ON")
 	var b strings.Builder
-	for _, t := range tabs {
+	for _, t := range env.tabs {
 		fmt.Fprintf(&b, "DELETE FROM %q;", t)
 	}
-	if _, err := conn.ExecContext(ctx, b.String()); err != nil {
-		return err
+	passes := 1
+	if env.hasTriggers {
+		passes = 4
+	}
+	for pass := 0; pass < passes; pass++ {
+		if _, err := conn.ExecContext(ctx, b.String()); err != nil {
+			return err
+		}
+		if !env.hasTriggers {
+			break
+		}
+		anyLeft := false
+		for _, t := range env.tabs {
+			var n int
+			if conn.QueryRowContext(ctx, fmt.Sprintf("SELECT EXISTS(SELECT 1 FROM %q)", t)).Scan(&n) == nil && n > 0 {
+				anyLeft = true
+				break
+			}
+		}
+		if !anyLeft {
+			break
+		}
 	}
 	conn.ExecContext(ctx, "DELETE FROM sqlite_sequence")
 	r.mu.Lock()
@@ -951,23 +1050,23 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 	res.out = plotholeOut{Type: "run", From: j.node.ID, Action: j.action}
 	wk, err := env.worker(w)
 	if err != nil {
-		res.out.Err = "open: " + err.Error()
+		res.out.InfraErr = "open: " + err.Error()
 		return
 	}
 	if err := env.prepare(wk); err != nil {
-		res.out.Err = "reset: " + err.Error()
+		res.out.InfraErr = "reset: " + err.Error()
 		return
 	}
 	db, rec := wk.db, wk.rec
 	if err := env.restore(db, j.node.dump); err != nil {
-		res.out.Err = "restore: " + err.Error()
+		res.out.InfraErr = "restore: " + err.Error()
 		return
 	}
 	for name := range j.node.bad {
 		rec.pre[name] = true
 	}
 	if err := plotholeSnapshot(db); err != nil {
-		res.out.Err = "snapshot: " + err.Error()
+		res.out.InfraErr = "snapshot: " + err.Error()
 		return
 	}
 	act := plan.Actions[j.action]
@@ -975,7 +1074,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 	for i, a := range act.Args {
 		r, ok := plotholeResolve(db, a)
 		if !ok {
-			res.out.Err = "plothole: id placeholder not available"
+			res.skipped = true
 			return
 		}
 		args[i] = r
@@ -999,7 +1098,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 		}()
 		fn := zzplothole.Entries[act.Entry]
 		if fn == nil {
-			res.out.Err = "plothole: unknown entry"
+			res.out.InfraErr = "plothole: unknown entry"
 			return
 		}
 		if err := fn(ctx, db, args); err != nil {
@@ -1218,6 +1317,10 @@ func TestPlothole(t *testing.T) {
 			t.Fatal(err)
 		}
 		env.tabs = plotholeTables(db)
+		var trigN int
+		if db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'").Scan(&trigN) == nil && trigN > 0 {
+			env.hasTriggers = true
+		}
 		for _, t := range env.tabs {
 			plotholeKnown[strings.ToLower(t)] = true
 		}
@@ -1232,6 +1335,12 @@ func TestPlothole(t *testing.T) {
 		}
 		if err := env.restore(db, s.Stmts); err != nil {
 			enc.Encode(plotholeOut{Type: "seed_error", Err: s.Name + ": " + err.Error()})
+			db.Close()
+			plotholeRecs.Delete(dsn)
+			continue
+		}
+		if fkErr := plotholeFKCheck(db); fkErr != "" {
+			enc.Encode(plotholeOut{Type: "seed_error", Err: s.Name + ": foreign_key_check: " + fkErr})
 			db.Close()
 			plotholeRecs.Delete(dsn)
 			continue
@@ -1262,10 +1371,12 @@ func TestPlothole(t *testing.T) {
 	type actStat struct {
 		Runs, Changed, Panics, Viol int
 		Errs                        map[string]int
+		InfraErrs                   map[string]int
 	}
 	stats := make([]actStat, len(plan.Actions))
 	for i := range stats {
 		stats[i].Errs = map[string]int{}
+		stats[i].InfraErrs = map[string]int{}
 	}
 	violSeen := map[string]int{}
 	violCount := map[string]int{}
@@ -1320,7 +1431,13 @@ func TestPlothole(t *testing.T) {
 			j := jobs[i]
 			st := &stats[j.action]
 			st.Runs++
-			if r.out.Panic != "" {
+			if r.out.InfraErr != "" {
+				msg := r.out.InfraErr
+				if len(msg) > 120 {
+					msg = msg[:120]
+				}
+				st.InfraErrs[msg]++
+			} else if r.out.Panic != "" {
 				st.Panics++
 				msg := r.out.Panic
 				if len(msg) > 120 {
@@ -1361,7 +1478,7 @@ func TestPlothole(t *testing.T) {
 			}
 			if r.changed {
 				st.Changed++
-				if r.out.Err == "" && r.out.Panic == "" && len(r.out.Viol) == 0 && j.node.Reach {
+				if r.out.InfraErr == "" && r.out.Err == "" && r.out.Panic == "" && len(r.out.Viol) == 0 && j.node.Reach {
 					effective[j.node.ID] = append(effective[j.node.ID], plotholeEff{j.action, r.yields})
 				}
 			}
@@ -1592,7 +1709,7 @@ func TestPlothole(t *testing.T) {
 		}
 	}
 	for i, st := range stats {
-		enc.Encode(plotholeOut{Type: "stat", Action: i, Stats: map[string]any{"runs": st.Runs, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "errs": st.Errs}})
+		enc.Encode(plotholeOut{Type: "stat", Action: i, Stats: map[string]any{"runs": st.Runs, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "errs": st.Errs, "infra_errs": st.InfraErrs}})
 	}
 	enc.Encode(plotholeOut{Type: "done", Stats: map[string]any{"states": len(nodes), "viol_count": violCount, "reach_viol_count": reachViol, "reach_expanded": reachExpanded, "race_runs": raceRuns, "race_states": raceStates, "partial": plotholePartial.Load()}})
 }
