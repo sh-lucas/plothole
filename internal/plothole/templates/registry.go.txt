@@ -17,29 +17,29 @@ import (
 	"unsafe"
 )
 
-// Entry runs one entrypoint against db with JSON-encoded arguments.
-type Entry func(ctx context.Context, db *sql.DB, args []json.RawMessage) error
+// Entry runs one entrypoint against db (and/or pg for Postgres) with JSON-encoded arguments.
+type Entry func(ctx context.Context, db *sql.DB, pg any, args []json.RawMessage) error
 
 var Entries = map[string]Entry{}
 
 func Register(key string, fn Entry) { Entries[key] = fn }
 
 // CtxFn adds one value the module reads from the context (ctx.Value(key).(T)).
-type CtxFn func(ctx context.Context, db *sql.DB) context.Context
+type CtxFn func(ctx context.Context, db *sql.DB, pg any) context.Context
 
 var ctxFns = map[string]CtxFn{}
 
 func RegisterCtx(key string, fn CtxFn) { ctxFns[key] = fn }
 
 // Ctx returns ctx with every registered context value.
-func Ctx(ctx context.Context, db *sql.DB) context.Context {
+func Ctx(ctx context.Context, db *sql.DB, pg any) context.Context {
 	keys := make([]string, 0, len(ctxFns))
 	for k := range ctxFns {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		ctx = ctxFns[k](ctx, db)
+		ctx = ctxFns[k](ctx, db, pg)
 	}
 	return ctx
 }

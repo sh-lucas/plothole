@@ -148,7 +148,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return failErr(err)
 		}
-		if err := plothole.InspectSeeds(stdout, &plothole.Analysis{P: p}, cfg.Invariants, cfg.Seeds.ColumnValues); err != nil {
+		if err := plothole.InspectSeedsWithOpts(stdout, &plothole.Analysis{P: p}, cfg.CheckOpts()); err != nil {
 			return failErr(err)
 		}
 		return 0
@@ -174,7 +174,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		printWriters(stdout, a, fs.Arg(0))
 		return 0
 	case "seeds":
-		if err := plothole.InspectSeeds(stdout, a, cfg.Invariants, cfg.Seeds.ColumnValues); err != nil {
+		if err := plothole.InspectSeedsWithOpts(stdout, a, cfg.CheckOpts()); err != nil {
 			return failErr(err)
 		}
 		return 0

@@ -17,7 +17,8 @@ type Column struct {
 	Default  sql.NullString
 	PK       bool
 	PKOrder  int      // 1-based position in PRIMARY KEY (0 if not part of PK)
-	Domain   []string // from CHECK (col IN (...)); string form
+	Domain   []string // from CHECK (col IN (...)), CHECK (col = ANY (ARRAY[...])), or PG ENUM
+	IsEnum   bool     // true for native Postgres ENUM columns
 	FKTable  string
 	FKColumn string
 }
@@ -44,6 +45,48 @@ type Schema struct {
 }
 
 var reCheckIn = regexp.MustCompile(`(?is)CHECK\s*\(\s*"?(\w+)"?\s+IN\s*\(([^()]*)\)\s*\)`)
+var reCheckAnyArray = regexp.MustCompile(`(?is)"?(\w+)"?\s*(?:\)\s*::\s*[a-zA-Z0-9_ "\[\]]+|\s*::\s*[a-zA-Z0-9_ "\[\]]+)?\s*=\s*ANY\s*\(\s*\(*\s*ARRAY\s*\[([^\]]+)\]`)
+
+type checkDomain struct {
+	col  string
+	vals []string
+}
+
+// parseCheckDomains extracts closed column domains from SQL CHECK constraints,
+// supporting both `CHECK (col IN (...))` and Postgres's normalized
+// `CHECK ((col = ANY (ARRAY['a'::text, 'b'::text])))` forms.
+func parseCheckDomains(def string) []checkDomain {
+	var out []checkDomain
+	for _, m := range reCheckIn.FindAllStringSubmatch(def, -1) {
+		var vals []string
+		for _, part := range splitTop(tokenize(m[2])) {
+			if v := classify(part); v.Kind == "const" {
+				vals = append(vals, v.Text)
+			}
+		}
+		if len(vals) > 0 {
+			out = append(out, checkDomain{col: strings.ToLower(m[1]), vals: vals})
+		}
+	}
+	for _, loc := range reCheckAnyArray.FindAllStringSubmatchIndex(def, -1) {
+		prefix := strings.ToUpper(strings.TrimSpace(def[:loc[0]]))
+		if strings.HasSuffix(prefix, "NOT") || strings.HasSuffix(prefix, "NOT (") || strings.HasSuffix(prefix, "NOT(") {
+			continue
+		}
+		colName := def[loc[2]:loc[3]]
+		arrText := def[loc[4]:loc[5]]
+		var vals []string
+		for _, part := range splitTop(tokenize(arrText)) {
+			if v := classify(part); v.Kind == "const" {
+				vals = append(vals, v.Text)
+			}
+		}
+		if len(vals) > 0 {
+			out = append(out, checkDomain{col: strings.ToLower(colName), vals: vals})
+		}
+	}
+	return out
+}
 
 // LoadSchema applies the schema files to an in-memory SQLite and introspects it.
 func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
@@ -95,13 +138,9 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 			t.ByName[c.Name] = c
 		}
 		cr.Close()
-		for _, m := range reCheckIn.FindAllStringSubmatch(d.sql, -1) {
-			if c := t.ByName[strings.ToLower(m[1])]; c != nil {
-				for _, part := range splitTop(tokenize(m[2])) {
-					if v := classify(part); v.Kind == "const" {
-						c.Domain = append(c.Domain, v.Text)
-					}
-				}
+		for _, cd := range parseCheckDomains(d.sql) {
+			if c := t.ByName[cd.col]; c != nil {
+				c.Domain = append(c.Domain, cd.vals...)
 			}
 		}
 		if !t.View {
@@ -219,5 +258,84 @@ func (c *Column) IsUUID() bool {
 	return c.Default.Valid && strings.Contains(strings.ToLower(c.Default.String), "uuid")
 }
 
-// IsState says whether a column has a closed domain (CHECK IN) — the "machine" and flag columns.
+// IsTextLike reports whether a column holds text/string or enum values.
+func (c *Column) IsTextLike() bool {
+	return c.IsEnum || strings.Contains(c.Type, "TEXT") || strings.Contains(c.Type, "CHAR")
+}
+
+// IsState says whether a column has a closed domain (CHECK IN / ENUM) — the "machine" and flag columns.
 func (c *Column) IsState() bool { return len(c.Domain) > 0 }
+
+// TopoOrder returns all non-view tables ordered so parent tables precede child tables
+// according to foreign keys, with alphabetical tie-breaking (and alphabetical fallback on cycles).
+func (s *Schema) TopoOrder() []string {
+	var tables []string
+	present := map[string]bool{}
+	for _, name := range s.Order {
+		if t := s.Tables[name]; t != nil && !t.View {
+			tables = append(tables, name)
+			present[name] = true
+		}
+	}
+	inDeg := map[string]int{}
+	children := map[string][]string{}
+	edgeSeen := map[[2]string]bool{}
+	for _, name := range tables {
+		inDeg[name] = 0
+	}
+	for _, name := range tables {
+		t := s.Tables[name]
+		addParent := func(parent string) {
+			if parent == "" || parent == name || !present[parent] {
+				return
+			}
+			edge := [2]string{parent, name}
+			if edgeSeen[edge] {
+				return
+			}
+			edgeSeen[edge] = true
+			children[parent] = append(children[parent], name)
+			inDeg[name]++
+		}
+		for _, fk := range t.FKs {
+			addParent(fk.RefTable)
+		}
+		for _, c := range t.Columns {
+			addParent(c.FKTable)
+		}
+	}
+	var ready []string
+	for _, name := range tables {
+		if inDeg[name] == 0 {
+			ready = append(ready, name)
+		}
+	}
+	sort.Strings(ready)
+	out := make([]string, 0, len(tables))
+	placed := map[string]bool{}
+	for len(ready) > 0 {
+		cur := ready[0]
+		ready = ready[1:]
+		out = append(out, cur)
+		placed[cur] = true
+		added := false
+		for _, ch := range children[cur] {
+			inDeg[ch]--
+			if inDeg[ch] == 0 {
+				ready = append(ready, ch)
+				added = true
+			}
+		}
+		if added {
+			sort.Strings(ready)
+		}
+	}
+	if len(out) < len(tables) {
+		for _, name := range tables {
+			if !placed[name] {
+				out = append(out, name)
+			}
+		}
+	}
+	return out
+}

@@ -310,7 +310,7 @@ func newInputGen(s *Schema, e *Entry, consts []*types.Const, colValues map[strin
 		for _, name := range s.Order {
 			t := s.Tables[name]
 			for _, c := range t.Columns {
-				if len(c.Domain) > 0 && strings.Contains(c.Type, "TEXT") && ig.colDomain[c.Name] == nil {
+				if len(c.Domain) > 0 && c.IsTextLike() && ig.colDomain[c.Name] == nil {
 					ig.colDomain[c.Name] = c.Domain
 				}
 				for _, d := range c.Domain {
@@ -485,7 +485,7 @@ func whereParamCols(sqlText string) map[string]bool {
 			}
 			continue
 		}
-		if ts[i].is("GROUP") || ts[i].is("ORDER") || ts[i].is("LIMIT") || ts[i].is("RETURNING") {
+		if ts[i].is("GROUP") || ts[i].is("ORDER") || ts[i].is("LIMIT") || ts[i].is("RETURNING") || ts[i].is("FOR") {
 			break
 		}
 		// [alias.]col = param

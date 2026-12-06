@@ -138,18 +138,26 @@ func isNamedT(t types.Type, pkg, name string) bool {
 	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == pkg && n.Obj().Name() == name
 }
 
+const pgxPoolPkg = "github.com/jackc/pgx/v5/pgxpool"
+
 func isSQLDB(t types.Type) bool {
-	p, ok := t.(*types.Pointer)
+	p, ok := types.Unalias(t).(*types.Pointer)
 	return ok && isNamedT(p.Elem(), "database/sql", "DB")
+}
+
+func isPgxPool(t types.Type) bool {
+	p, ok := types.Unalias(t).(*types.Pointer)
+	return ok && isNamedT(p.Elem(), pgxPoolPkg, "Pool")
 }
 
 func isError(t types.Type) bool { return types.Identical(t, types.Universe.Lookup("error").Type()) }
 
 // res is a generated expression.
 type res struct {
-	expr    string
-	db      bool // the value holds the database
-	nonzero bool // something meaningful was built (not a zero value)
+	expr     string
+	db       bool // the value holds the database
+	nonzero  bool // something meaningful was built (not a zero value)
+	override bool // created by an explicit PlotholeNew<Type> hook
 }
 
 var safeImpl = regexp.MustCompile(`(?i)(log|noop|nop|fake|mem|stub|null|discard|dummy|test)`)
@@ -165,17 +173,95 @@ func (g *codeGen) sqlDBType() types.Type {
 	return nil
 }
 
+func (g *codeGen) pgxPoolType() types.Type {
+	for _, pk := range g.a.Prog.AllPackages() {
+		if pk.Pkg.Path() == pgxPoolPkg {
+			if o := pk.Pkg.Scope().Lookup("Pool"); o != nil {
+				return types.NewPointer(o.Type())
+			}
+		}
+	}
+	return nil
+}
+
+func isPgxHandle(t types.Type) bool {
+	t = types.Unalias(t)
+	if isNamedT(t, "github.com/jackc/pgx/v5", "Tx") {
+		return true
+	}
+	if p, ok := t.(*types.Pointer); ok {
+		return isNamedT(p.Elem(), pgxPoolPkg, "Pool") ||
+			isNamedT(p.Elem(), pgxPoolPkg, "Conn") ||
+			isNamedT(p.Elem(), "github.com/jackc/pgx/v5", "Conn")
+	}
+	return false
+}
+
+func (g *codeGen) isDBParamType(t types.Type) bool {
+	t = types.Unalias(t)
+	if isSQLDB(t) || isPgxHandle(t) {
+		return true
+	}
+	if u, ok := t.Underlying().(*types.Interface); ok && u.NumMethods() > 0 {
+		if dbT := g.sqlDBType(); dbT != nil && types.Implements(dbT, u) {
+			return true
+		}
+		if pgT := g.pgxPoolType(); pgT != nil && types.Implements(pgT, u) {
+			return true
+		}
+	}
+	return false
+}
+
+// typeHasDB reports whether t is a database handle, DB interface, or struct (or pointer to struct)
+// that directly or transitively holds a database field.
+func (g *codeGen) typeHasDB(t types.Type, seen map[string]bool) bool {
+	t = types.Unalias(t)
+	if g.isDBParamType(t) {
+		return true
+	}
+	if p, ok := t.(*types.Pointer); ok {
+		return g.typeHasDB(p.Elem(), seen)
+	}
+	if n, ok := t.(*types.Named); ok {
+		key := types.TypeString(n, nil)
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
+		if st, ok := n.Underlying().(*types.Struct); ok {
+			for i := 0; i < st.NumFields(); i++ {
+				if g.typeHasDB(st.Field(i).Type(), seen) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if st, ok := t.(*types.Struct); ok {
+		for i := 0; i < st.NumFields(); i++ {
+			if g.typeHasDB(st.Field(i).Type(), seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // resolve builds a value of type t for service wiring (receivers and their collaborators).
 func (g *codeGen) resolve(t types.Type, depth int) (res, bool) {
 	t = types.Unalias(t)
 	if isSQLDB(t) {
-		return res{"db", true, true}, true
+		return res{expr: "db", db: true, nonzero: true}, true
+	}
+	if isPgxPool(t) {
+		return res{expr: "pg.(*" + g.alias(pgxPoolPkg, "pgxpool") + ".Pool)", db: true, nonzero: true}, true
 	}
 	if isContext(t) {
-		return res{"ctx", false, true}, true
+		return res{expr: "ctx", nonzero: true}, true
 	}
 	if p, ok := t.(*types.Pointer); ok && isNamedT(p.Elem(), "time", "Location") {
-		return res{g.alias("time", "time") + ".Local", false, true}, true
+		return res{expr: g.alias("time", "time") + ".Local", nonzero: true}, true
 	}
 	if depth > 6 || !g.typeOK(t) {
 		return res{}, false
@@ -189,10 +275,13 @@ func (g *codeGen) resolve(t types.Type, depth int) (res, bool) {
 	switch u := t.Underlying().(type) {
 	case *types.Interface:
 		if dbT := g.sqlDBType(); dbT != nil && types.Implements(dbT, u) && u.NumMethods() > 0 {
-			return res{"db", true, true}, true
+			return res{expr: "db", db: true, nonzero: true}, true
+		}
+		if pgT := g.pgxPoolType(); pgT != nil && types.Implements(pgT, u) && u.NumMethods() > 0 {
+			return res{expr: "pg.(*" + g.alias(pgxPoolPkg, "pgxpool") + ".Pool)", db: true, nonzero: true}, true
 		}
 		if u.NumMethods() == 0 {
-			return res{"nil", false, false}, true
+			return res{expr: "nil"}, true
 		}
 		// an implementation that needs no error-returning constructor, safest names first
 		for _, c := range g.implementers(u) {
@@ -206,11 +295,11 @@ func (g *codeGen) resolve(t types.Type, depth int) (res, bool) {
 				return r, true
 			}
 		}
-		return res{"nil", false, false}, true
+		return res{expr: "nil"}, true
 	case *types.Signature:
 		return g.funcStub(u), true
 	case *types.Map:
-		return res{g.typeStr(t) + "{}", false, true}, true
+		return res{expr: g.typeStr(t) + "{}", nonzero: true}, true
 	case *types.Pointer:
 		if n, ok := types.Unalias(u.Elem()).(*types.Named); ok {
 			if _, isStruct := n.Underlying().(*types.Struct); isStruct {
@@ -223,7 +312,7 @@ func (g *codeGen) resolve(t types.Type, depth int) (res, bool) {
 				}
 			}
 		}
-		return res{"nil", false, false}, true
+		return res{expr: "nil"}, true
 	case *types.Struct:
 		if n, ok := t.(*types.Named); ok {
 			if r, ok := g.construct(n, false, depth); ok {
@@ -231,9 +320,9 @@ func (g *codeGen) resolve(t types.Type, depth int) (res, bool) {
 			}
 			return g.literal(n, depth)
 		}
-		return res{g.typeStr(t) + "{}", false, false}, true
+		return res{expr: g.typeStr(t) + "{}"}, true
 	}
-	return res{"*new(" + g.typeStr(t) + ")", false, false}, true
+	return res{expr: "*new(" + g.typeStr(t) + ")"}, true
 }
 
 // implementers lists module types (value or pointer) implementing iface, safest first.
@@ -270,7 +359,7 @@ func (g *codeGen) implementers(iface *types.Interface) []types.Type {
 
 func (g *codeGen) funcStub(sig *types.Signature) res {
 	if sig.Params().Len() == 0 && sig.Results().Len() == 1 && isNamedT(sig.Results().At(0).Type(), "time", "Time") {
-		return res{g.alias("time", "time") + ".Now", false, true}
+		return res{expr: g.alias("time", "time") + ".Now", nonzero: true}
 	}
 	var ps, rs, zs []string
 	for i := 0; i < sig.Params().Len(); i++ {
@@ -295,7 +384,7 @@ func (g *codeGen) funcStub(sig *types.Signature) res {
 	default:
 		out += " (" + strings.Join(rs, ", ") + ") { return " + strings.Join(zs, ", ") + " }"
 	}
-	return res{out, false, true}
+	return res{expr: out, nonzero: true}
 }
 
 // construct calls a constructor of n from its package: results (n|*n) or (n|*n, error).
@@ -335,7 +424,7 @@ func (g *codeGen) construct(n *types.Named, wantPtr bool, depth int) (res, bool)
 		}
 		c := cand{f: f, ptr: ptr, hasErr: sig.Results().Len() == 2, isOverride: f.Name() == overrideName}
 		for i := 0; i < sig.Params().Len(); i++ {
-			if isSQLDB(sig.Params().At(i).Type()) {
+			if g.isDBParamType(sig.Params().At(i).Type()) {
 				c.hasDB = true
 			}
 		}
@@ -354,10 +443,11 @@ func (g *codeGen) construct(n *types.Named, wantPtr bool, depth int) (res, bool)
 		}
 		return cs[i].f.Name() < cs[j].f.Name()
 	})
+	needsDB := g.typeHasDB(n, map[string]bool{})
 	for _, c := range cs {
 		sig := c.f.Type().(*types.Signature)
 		var args []string
-		r := res{nonzero: true}
+		r := res{nonzero: true, override: c.isOverride}
 		ok := true
 		for i := 0; i < sig.Params().Len(); i++ {
 			if sig.Variadic() && i == sig.Params().Len()-1 {
@@ -369,9 +459,16 @@ func (g *codeGen) construct(n *types.Named, wantPtr bool, depth int) (res, bool)
 				break
 			}
 			r.db = r.db || pr.db
+			r.override = r.override || pr.override
 			args = append(args, pr.expr)
 		}
 		if !ok {
+			continue
+		}
+		// Security rule: never call a constructor that does not accept a controlled DB handle
+		// (e.g., store.Open(ctx, dsn)) for a struct that owns DB fields, unless it is an
+		// explicit PlotholeNew<Type> hook. Falling through lets literal() inject the DB field.
+		if !c.isOverride && !r.db && needsDB {
 			continue
 		}
 		call := g.qual(pkg)
@@ -426,6 +523,7 @@ func (g *codeGen) literal(n *types.Named, depth int) (res, bool) {
 			continue
 		}
 		r.db = r.db || fr.db
+		r.override = r.override || fr.override
 		fields = append(fields, f.Name()+": "+fr.expr)
 	}
 	r.nonzero = len(fields) > 0 || st.NumFields() == 0
@@ -586,14 +684,17 @@ func (g *codeGen) entryWrapper(e *Entry) (string, error) {
 	if !ok || rr.expr == "nil" {
 		return "", fmt.Errorf("cannot build receiver %s", e.Recv.Obj().Name())
 	}
+	if !rr.db && !rr.override && g.typeHasDB(e.Recv, map[string]bool{}) {
+		return "", fmt.Errorf("receiver %s wired without database handle (define PlotholeNew%s to override)", e.Recv.Obj().Name(), e.Recv.Obj().Name())
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "\t%s.Register(%q, func(ctx %s.Context, db *%s.DB, args []%s.RawMessage) error {\n",
+	fmt.Fprintf(&b, "\t%s.Register(%q, func(ctx %s.Context, db *%s.DB, pg any, args []%s.RawMessage) error {\n",
 		reg, e.Key, g.alias("context", "context"), g.alias("database/sql", "sql"), g.alias("encoding/json", "json"))
 	var call []string
 	for i := 0; i < sig.Params().Len(); i++ {
 		pt := sig.Params().At(i).Type()
 		if i == 0 && isContext(pt) {
-			call = append(call, reg+".Ctx(ctx, db)")
+			call = append(call, reg+".Ctx(ctx, db, pg)")
 			continue
 		}
 		if !g.typeOK(pt) {

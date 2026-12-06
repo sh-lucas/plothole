@@ -1,0 +1,23 @@
+version: 1
+module: .
+engine: postgres
+postgres:
+  dsn_env: PLOTHOLE_PG_DSN
+  max_workers: 4
+  intra_tx_races: true
+  lock_timeout: 2s
+invariants: invariants.sql
+state:
+  numeric_buckets:
+    account.balance: [0, 1]
+search:
+  workers: 4
+  reach_depth: 6
+  reach_states: 60
+  race_states: 20
+policy:
+  fail_on:
+    - reachable
+    - race
+output:
+  format: text

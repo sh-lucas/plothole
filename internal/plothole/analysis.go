@@ -250,7 +250,29 @@ func (a *Analysis) pos(p token.Pos) string {
 	return fmt.Sprintf("%s:%d", rel, ps.Line)
 }
 
-var sqlExecMethods = map[string]bool{"Exec": true, "ExecContext": true}
+var sqlExecMethods = map[string]bool{
+	"Exec":            true,
+	"ExecContext":     true,
+	"Query":           true,
+	"QueryRow":        true,
+	"QueryContext":    true,
+	"QueryRowContext": true,
+}
+
+func isRawSQLPkg(pkgPath string) bool {
+	return pkgPath == "database/sql" ||
+		pkgPath == "github.com/jackc/pgx/v5" ||
+		pkgPath == "github.com/jackc/pgx/v5/pgxpool"
+}
+
+func isRawSQLInterface(t types.Type) bool {
+	if n, ok := types.Unalias(t).(*types.Named); ok && n.Obj().Pkg() != nil {
+		if isRawSQLPkg(n.Obj().Pkg().Path()) {
+			return true
+		}
+	}
+	return false
+}
 
 // reach walks the module code reachable from e.Fn: static calls, closures created on the way,
 // function values referenced, and interface calls resolved against module types.
@@ -299,7 +321,29 @@ func (a *Analysis) reach(e *Entry) {
 					push(ins.Fn.(*ssa.Function))
 				case ssa.CallInstruction:
 					c := ins.Common()
+					recordRawSQL := func() {
+						for _, arg := range c.Args {
+							if k, ok := arg.(*ssa.Const); ok && k.Value != nil && k.Value.Kind() == constant.String {
+								sqlText := constant.StringVal(k.Value)
+								d, reads := ParseStatement(sqlText)
+								if d != nil && d.Table != "" {
+									key := "raw:" + a.pos(ins.Pos())
+									q := a.rawQ[key]
+									if q == nil {
+										q = &Query{Name: key, Cmd: "raw", SQL: sqlText, PkgPath: fn.Pkg.Pkg.Path(), File: a.pos(ins.Pos()), DML: d, Reads: reads}
+										a.rawQ[key] = q
+									}
+									e.Writes[key] = q
+									e.Sites = append(e.Sites, Site{Query: q, Pos: a.pos(ins.Pos()), Fn: fn.String()})
+								}
+							}
+						}
+					}
 					if c.IsInvoke() {
+						if sqlExecMethods[c.Method.Name()] && isRawSQLInterface(c.Value.Type()) {
+							recordRawSQL()
+							continue
+						}
 						iface, _ := c.Value.Type().Underlying().(*types.Interface)
 						if iface != nil {
 							for _, impl := range a.implementations(iface, c.Method.Name()) {
@@ -322,24 +366,8 @@ func (a *Analysis) reach(e *Entry) {
 						}
 						continue
 					}
-					if callee.Pkg != nil && callee.Pkg.Pkg.Path() == "database/sql" && sqlExecMethods[callee.Name()] {
-						// raw SQL write with a constant statement
-						for _, arg := range c.Args {
-							if k, ok := arg.(*ssa.Const); ok && k.Value != nil && k.Value.Kind() == constant.String {
-								sqlText := constant.StringVal(k.Value)
-								d, reads := ParseStatement(sqlText)
-								if d != nil && d.Table != "" {
-									key := "raw:" + a.pos(ins.Pos())
-									q := a.rawQ[key]
-									if q == nil {
-										q = &Query{Name: key, Cmd: "raw", SQL: sqlText, PkgPath: fn.Pkg.Pkg.Path(), File: a.pos(ins.Pos()), DML: d, Reads: reads}
-										a.rawQ[key] = q
-									}
-									e.Writes[key] = q
-									e.Sites = append(e.Sites, Site{Query: q, Pos: a.pos(ins.Pos()), Fn: fn.String()})
-								}
-							}
-						}
+					if callee.Pkg != nil && isRawSQLPkg(callee.Pkg.Pkg.Path()) && sqlExecMethods[callee.Name()] {
+						recordRawSQL()
 						continue
 					}
 					push(callee)

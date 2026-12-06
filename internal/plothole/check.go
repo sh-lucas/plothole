@@ -3,6 +3,7 @@ package plothole
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -10,18 +11,22 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/tools/go/packages"
 )
 
 type CheckOpts struct {
+	Engine         string
+	Postgres       PostgresCfg
 	InvFile        string
 	Only           string
 	MaxRuns        int
@@ -49,10 +54,20 @@ type CheckOpts struct {
 //go:embed templates/harness_runtime.go.txt
 var runtimeSrc string
 
+//go:embed templates/harness_pg_runtime.go.txt
+var pgRuntimeSrc string
+
 //go:embed templates/registry.go.txt
 var registrySrc string
 
 type plan struct {
+	Engine         string                          `json:"engine,omitempty"`
+	PGTemplateDB   string                          `json:"pg_template_db,omitempty"`
+	PGPrefix       string                          `json:"pg_prefix,omitempty"`
+	TopoTables     []string                        `json:"topo_tables,omitempty"`
+	TablePKs       map[string][]string             `json:"table_pks,omitempty"`
+	IntraTxRaces   bool                            `json:"intra_tx_races,omitempty"`
+	LockTimeout    string                          `json:"lock_timeout,omitempty"`
 	Schema         []string                        `json:"schema"`
 	Invariants     []planInv                       `json:"invariants"`
 	StateTables    map[string][]string             `json:"state_tables"`
@@ -107,7 +122,7 @@ func (a *Analysis) pkgDirs() map[string]string {
 	return out
 }
 
-func (a *Analysis) generate(work string, entries []*Entry) (*harness, error) {
+func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harness, error) {
 	h := &harness{dir: work, overlay: map[string]string{}, unwired: map[string]string{}}
 	dirs := a.pkgDirs()
 	gens := map[*types.Package]*codeGen{}
@@ -148,7 +163,7 @@ func (a *Analysis) generate(work string, entries []*Entry) (*harness, error) {
 			continue
 		}
 		reg := g.alias(g.regPath(), "plothole")
-		fmt.Fprintf(bodies[k.Pkg], "\t%s.RegisterCtx(%q, func(ctx %s.Context, db *%s.DB) %s.Context {\n\t\treturn %s.WithValue(ctx, %s, %s)\n\t})\n",
+		fmt.Fprintf(bodies[k.Pkg], "\t%s.RegisterCtx(%q, func(ctx %s.Context, db *%s.DB, _ any) %s.Context {\n\t\treturn %s.WithValue(ctx, %s, %s)\n\t})\n",
 			reg, types.TypeString(k.Key, nil)+"="+k.Pos, g.alias("context", "context"), g.alias("database/sql", "sql"), g.alias("context", "context"), g.alias("context", "context"), ke, ve)
 		h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("context %s = %s (read at %s)", types.TypeString(k.Key, nil), ve, k.Pos))
 	}
@@ -168,14 +183,26 @@ func (a *Analysis) generate(work string, entries []*Entry) (*harness, error) {
 		case sig.Params().Len() == 2 && isContext(sig.Params().At(0).Type()) && isSQLDB(sig.Params().At(1).Type()):
 			g := genFor(sp.Pkg)
 			reg := g.alias(g.regPath(), "plothole")
-			fmt.Fprintf(bodies[sp.Pkg], "\t%s.RegisterCtx(%q, PlotholeContext)\n", reg, "zz_hook:"+sp.Pkg.Path())
+			ctxPkg := g.alias("context", "context")
+			sqlPkg := g.alias("database/sql", "sql")
+			fmt.Fprintf(bodies[sp.Pkg], "\t%s.RegisterCtx(%q, func(ctx %s.Context, db *%s.DB, _ any) %s.Context {\n\t\treturn PlotholeContext(ctx, db)\n\t})\n",
+				reg, "zz_hook:"+sp.Pkg.Path(), ctxPkg, sqlPkg, ctxPkg)
 			h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("context hook %s.PlotholeContext(ctx, db)", sp.Pkg.Path()))
+		case sig.Params().Len() == 2 && isContext(sig.Params().At(0).Type()) && isPgxPool(sig.Params().At(1).Type()):
+			g := genFor(sp.Pkg)
+			reg := g.alias(g.regPath(), "plothole")
+			ctxPkg := g.alias("context", "context")
+			sqlPkg := g.alias("database/sql", "sql")
+			pgPkg := g.alias(pgxPoolPkg, "pgxpool")
+			fmt.Fprintf(bodies[sp.Pkg], "\t%s.RegisterCtx(%q, func(ctx %s.Context, _ *%s.DB, pg any) %s.Context {\n\t\treturn PlotholeContext(ctx, pg.(*%s.Pool))\n\t})\n",
+				reg, "zz_hook:"+sp.Pkg.Path(), ctxPkg, sqlPkg, ctxPkg, pgPkg)
+			h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("context hook %s.PlotholeContext(ctx, pool)", sp.Pkg.Path()))
 		case sig.Params().Len() == 1 && isContext(sig.Params().At(0).Type()):
 			g := genFor(sp.Pkg)
 			reg := g.alias(g.regPath(), "plothole")
 			ctxPkg := g.alias("context", "context")
 			sqlPkg := g.alias("database/sql", "sql")
-			fmt.Fprintf(bodies[sp.Pkg], "\t%s.RegisterCtx(%q, func(ctx %s.Context, _ *%s.DB) %s.Context {\n\t\treturn PlotholeContext(ctx)\n\t})\n",
+			fmt.Fprintf(bodies[sp.Pkg], "\t%s.RegisterCtx(%q, func(ctx %s.Context, _ *%s.DB, _ any) %s.Context {\n\t\treturn PlotholeContext(ctx)\n\t})\n",
 				reg, "zz_hook:"+sp.Pkg.Path(), ctxPkg, sqlPkg, ctxPkg)
 			h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("context hook %s.PlotholeContext(ctx)", sp.Pkg.Path()))
 		}
@@ -213,15 +240,30 @@ func (a *Analysis) generate(work string, entries []*Entry) (*harness, error) {
 	h.overlay[filepath.Join(regDir, "registry.go")] = regLocal
 	var rb strings.Builder
 	rb.WriteString("// Code generated by plothole. DO NOT EDIT.\n\npackage run\n\nimport (\n")
-	for _, imp := range []string{"context", "database/sql", "database/sql/driver", "encoding/json", "fmt", "io", "log", "log/slog", "os", "path/filepath", "regexp", "sort", "strings", "sync", "sync/atomic", "testing", "time"} {
-		fmt.Fprintf(&rb, "\t%q\n", imp)
+	if engine == "postgres" {
+		for _, imp := range []string{"context", "database/sql", "database/sql/driver", "encoding/json", "fmt", "io", "log", "log/slog", "os", "regexp", "sort", "strconv", "strings", "sync", "sync/atomic", "testing", "time"} {
+			fmt.Fprintf(&rb, "\t%q\n", imp)
+		}
+		fmt.Fprintf(&rb, "\n\t%q\n\t%q\n\t%q\n\n\tzzplothole %q\n",
+			"github.com/jackc/pgx/v5",
+			"github.com/jackc/pgx/v5/pgxpool",
+			"github.com/jackc/pgx/v5/stdlib",
+			a.P.ModulePath+"/zzplothole")
+	} else {
+		for _, imp := range []string{"context", "database/sql", "database/sql/driver", "encoding/json", "fmt", "io", "log", "log/slog", "os", "path/filepath", "regexp", "sort", "strings", "sync", "sync/atomic", "testing", "time"} {
+			fmt.Fprintf(&rb, "\t%q\n", imp)
+		}
+		fmt.Fprintf(&rb, "\n\tzzplothole %q\n\t_ \"modernc.org/sqlite\"\n", a.P.ModulePath+"/zzplothole")
 	}
-	fmt.Fprintf(&rb, "\n\tzzplothole %q\n\t_ \"modernc.org/sqlite\"\n", a.P.ModulePath+"/zzplothole")
 	for _, p := range pkgPaths {
 		fmt.Fprintf(&rb, "\t_ %q\n", p)
 	}
 	fmt.Fprintf(&rb, ")\n\nconst plotholePlanFile = %q\n", filepath.Join(work, "plan.json"))
-	rb.WriteString(runtimeSrc)
+	if engine == "postgres" {
+		rb.WriteString(pgRuntimeSrc)
+	} else {
+		rb.WriteString(runtimeSrc)
+	}
 	runLocal := filepath.Join(work, "run_test.go")
 	if err := os.WriteFile(runLocal, []byte(rb.String()), 0o644); err != nil {
 		return nil, err
@@ -242,6 +284,25 @@ func (a *Analysis) usesModernc() bool {
 	return err == nil && strings.Contains(string(b), "modernc.org/sqlite")
 }
 
+func (a *Analysis) usesPgx() bool {
+	b, err := os.ReadFile(filepath.Join(a.P.Dir, "go.mod"))
+	return err == nil && strings.Contains(string(b), "github.com/jackc/pgx/v5")
+}
+
+// sanitizedChildEnv strips all PG* variables, DATABASE_URL, and optional stripKey from os.Environ
+// so target code inside the harness cannot accidentally connect to an external Postgres instance.
+func sanitizedChildEnv(stripKey string, extra ...string) []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(k, "PG") || k == "DATABASE_URL" || (stripKey != "" && k == stripKey) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, extra...)
+}
+
 // RunCheck checks each invariant against every relevant entrypoint from small legal pre-states
 // and returns the structured Report.
 func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
@@ -250,8 +311,13 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	if stderr == nil {
 		stderr = os.Stderr
 	}
-	if !a.usesModernc() {
-		return nil, fmt.Errorf("POC limitation: the target must use modernc.org/sqlite")
+	engine := ResolveEngine(o.Engine, a.P)
+	if engine == "postgres" {
+		if !a.usesPgx() {
+			return nil, fmt.Errorf("postgres engine requires github.com/jackc/pgx/v5 in target go.mod")
+		}
+	} else if !a.usesModernc() {
+		return nil, fmt.Errorf("sqlite engine requires modernc.org/sqlite in target go.mod")
 	}
 	invs, err := ParseInvariants(o.InvFile)
 	if err != nil {
@@ -277,20 +343,80 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	schema, sdb, err := LoadSchema(files)
-	if err != nil {
-		return nil, err
-	}
-	defer sdb.Close()
+
+	var (
+		schema   *Schema
+		pgEnv    *pgRunEnv
+		adminDSN string
+		dsnEnv   string
+		seeds    []Seed
+		space    *SeedSpace
+	)
 	colValues := map[string][]string{}
 	for k, v := range o.ColumnValues {
 		colValues[strings.ToLower(k)] = v
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	sg := &SeedGen{S: schema, Invs: invs, Now: now.Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: o.MaxSeeds, MaxCand: 2000000, Pref: CodePrefs(a.P), Inserts: a.P.inserts(), ColumnValues: colValues}
-	seeds, space, err := sg.Generate(sdb)
-	if err != nil {
-		return nil, err
+
+	if engine == "postgres" {
+		dsnEnv = o.Postgres.DSNEnv
+		if dsnEnv == "" {
+			dsnEnv = "PLOTHOLE_PG_DSN"
+		}
+		adminDSN = os.Getenv(dsnEnv)
+		if strings.TrimSpace(adminDSN) == "" {
+			return nil, fmt.Errorf("postgres DSN environment variable %s is not set", dsnEnv)
+		}
+		var pgErr error
+		pgEnv, schema, pgErr = NewPGRunEnv(context.Background(), adminDSN, files)
+		if pgErr != nil {
+			return nil, pgErr
+		}
+		defer pgEnv.Cleanup()
+		sdb, closeSeedDB, err := pgEnv.OpenSeedDB(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		sg := &SeedGen{
+			S:            schema,
+			Invs:         invs,
+			Dialect:      "postgres",
+			Now:          now.Format("2006-01-02 15:04:05"),
+			MaxChildren:  2,
+			MaxSeeds:     o.MaxSeeds,
+			MaxCand:      20000,
+			Pref:         CodePrefs(a.P),
+			Inserts:      a.P.inserts(),
+			ColumnValues: colValues,
+		}
+		seeds, space, err = sg.Generate(sdb)
+		closeSeedDB()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var sdb *sql.DB
+		schema, sdb, err = LoadSchema(files)
+		if err != nil {
+			return nil, err
+		}
+		defer sdb.Close()
+		sg := &SeedGen{
+			S:            schema,
+			Invs:         invs,
+			Dialect:      "sqlite",
+			Now:          now.Format("2006-01-02 15:04:05"),
+			MaxChildren:  2,
+			MaxSeeds:     o.MaxSeeds,
+			MaxCand:      2000000,
+			Pref:         CodePrefs(a.P),
+			Inserts:      a.P.inserts(),
+			ColumnValues: colValues,
+		}
+		seeds, space, err = sg.Generate(sdb)
+		if err != nil {
+			return nil, err
+		}
 	}
 	cone := map[string]bool{}
 	stateTables := map[string][]string{}
@@ -404,7 +530,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			}
 		}()
 	}
-	h, err := a.generate(work, relevant)
+	h, err := a.generate(work, relevant, engine)
 	if err != nil {
 		return nil, err
 	}
@@ -429,6 +555,15 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	if workers <= 0 {
 		workers = runtime.NumCPU()
 	}
+	if engine == "postgres" {
+		pgMax := o.Postgres.MaxWorkers
+		if pgMax <= 0 {
+			pgMax = 4
+		}
+		if workers > pgMax {
+			workers = pgMax
+		}
+	}
 	maxRows := map[string]int{}
 	for _, ct := range space.Tables {
 		switch {
@@ -438,8 +573,56 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			maxRows[ct.T.Name] = 4
 		}
 	}
-	pl := plan{MaxRows: maxRows, Schema: files, StateTables: stateTables, FocusTables: focusTables, RootTables: map[string][]string{space.Root: focusTables[space.Root]}, LogTables: o.LogTables, NumericBuckets: numBuckets, Seeds: seeds, Actions: actions, Depth: 1, MaxStates: 1 << 30, ReachDepth: o.Reach, ReachStates: o.ReachMax, RaceStates: o.Race, NoLegal: o.NoLegal,
-		Workers: workers, TimeoutMS: 5000, Out: filepath.Join(work, "results.jsonl"), TmpDir: work, MaxViolEx: 3}
+	pl := plan{
+		Engine:         engine,
+		MaxRows:        maxRows,
+		Schema:         files,
+		StateTables:    stateTables,
+		FocusTables:    focusTables,
+		RootTables:     map[string][]string{space.Root: focusTables[space.Root]},
+		LogTables:      o.LogTables,
+		NumericBuckets: numBuckets,
+		Seeds:          seeds,
+		Actions:        actions,
+		Depth:          1,
+		MaxStates:      1 << 30,
+		ReachDepth:     o.Reach,
+		ReachStates:    o.ReachMax,
+		RaceStates:     o.Race,
+		NoLegal:        o.NoLegal,
+		Workers:        workers,
+		TimeoutMS:      5000,
+		Out:            filepath.Join(work, "results.jsonl"),
+		TmpDir:         work,
+		MaxViolEx:      3,
+	}
+	if engine == "postgres" {
+		pl.PGTemplateDB = pgEnv.TemplateDB
+		pl.PGPrefix = pgEnv.Prefix
+		pl.TopoTables = schema.TopoOrder()
+		pl.TablePKs = map[string][]string{}
+		for _, tname := range pl.TopoTables {
+			if tb := schema.Tables[tname]; tb != nil {
+				for _, pkc := range tb.PKCols() {
+					pl.TablePKs[tname] = append(pl.TablePKs[tname], pkc.Name)
+				}
+			}
+		}
+		intraTx := true
+		if o.Postgres.IntraTxRaces != nil {
+			intraTx = *o.Postgres.IntraTxRaces
+		}
+		pl.IntraTxRaces = intraTx
+		ltStr := o.Postgres.LockTimeout
+		if ltStr == "" {
+			ltStr = "2s"
+		}
+		if d, err := time.ParseDuration(ltStr); err == nil && d > 0 {
+			pl.LockTimeout = fmt.Sprintf("%dms", d.Milliseconds())
+		} else {
+			pl.LockTimeout = "2000ms"
+		}
+	}
 	preSeen := map[string]bool{}
 	for _, inv := range invs {
 		pl.Invariants = append(pl.Invariants, planInv{inv.Name, inv.SQL})
@@ -473,7 +656,8 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		return nil, fmt.Errorf("harness build failed (kept in %s):\n%s", work, out)
 	}
 	tb := time.Now()
-	ctx := context.Background()
+	ctx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
 	if o.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, o.Timeout+5*time.Minute)
@@ -481,6 +665,11 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	}
 	run := exec.CommandContext(ctx, bin, "-test.run", "^TestPlothole$", "-test.v", "-test.timeout", "0")
 	run.Dir = work
+	if engine == "postgres" {
+		run.Env = sanitizedChildEnv(dsnEnv, "PLOTHOLE_PG_ADMIN_DSN="+pgEnv.ResolvedAdminDSN())
+	} else {
+		run.Env = sanitizedChildEnv("")
+	}
 	var runBuf syncBuffer
 	run.Stdout = &runBuf
 	run.Stderr = &runBuf
@@ -571,10 +760,19 @@ func (b *syncBuffer) Bytes() []byte {
 
 // InspectSeeds enumerates the pre-state space for invFile and prints a summary to w.
 func InspectSeeds(w io.Writer, a *Analysis, invFile string, colValues ...map[string][]string) error {
+	var cv map[string][]string
+	if len(colValues) > 0 {
+		cv = colValues[0]
+	}
+	return InspectSeedsWithOpts(w, a, CheckOpts{InvFile: invFile, ColumnValues: cv})
+}
+
+// InspectSeedsWithOpts enumerates the pre-state space using engine/postgres settings from o.
+func InspectSeedsWithOpts(w io.Writer, a *Analysis, o CheckOpts) error {
 	if w == nil {
 		w = os.Stdout
 	}
-	invs, err := ParseInvariants(invFile)
+	invs, err := ParseInvariants(o.InvFile)
 	if err != nil {
 		return err
 	}
@@ -582,20 +780,51 @@ func InspectSeeds(w io.Writer, a *Analysis, invFile string, colValues ...map[str
 	if err != nil {
 		return err
 	}
-	s, db, err := LoadSchema(files)
-	if err != nil {
-		return err
+	engine := ResolveEngine(o.Engine, a.P)
+	colValues := map[string][]string{}
+	for k, v := range o.ColumnValues {
+		colValues[strings.ToLower(k)] = v
 	}
-	defer db.Close()
-	var cv map[string][]string
-	if len(colValues) > 0 {
-		cv = colValues[0]
-	}
-	g := &SeedGen{S: s, Invs: invs, Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 2000000, Inserts: a.P.inserts(), ColumnValues: cv}
 	t0 := time.Now()
-	seeds, sp, err := g.Generate(db)
-	if err != nil {
-		return err
+	var (
+		seeds []Seed
+		sp    *SeedSpace
+	)
+	if engine == "postgres" {
+		dsnEnv := o.Postgres.DSNEnv
+		if dsnEnv == "" {
+			dsnEnv = "PLOTHOLE_PG_DSN"
+		}
+		adminDSN := os.Getenv(dsnEnv)
+		if strings.TrimSpace(adminDSN) == "" {
+			return fmt.Errorf("postgres DSN environment variable %s is not set", dsnEnv)
+		}
+		pgEnv, s, err := NewPGRunEnv(context.Background(), adminDSN, files)
+		if err != nil {
+			return err
+		}
+		defer pgEnv.Cleanup()
+		db, closeDB, err := pgEnv.OpenSeedDB(context.Background())
+		if err != nil {
+			return err
+		}
+		defer closeDB()
+		g := &SeedGen{S: s, Invs: invs, Dialect: "postgres", Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 20000, Inserts: a.P.inserts(), ColumnValues: colValues}
+		seeds, sp, err = g.Generate(db)
+		if err != nil {
+			return err
+		}
+	} else {
+		s, db, err := LoadSchema(files)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		g := &SeedGen{S: s, Invs: invs, Dialect: "sqlite", Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 2000000, Inserts: a.P.inserts(), ColumnValues: colValues}
+		seeds, sp, err = g.Generate(db)
+		if err != nil {
+			return err
+		}
 	}
 	fmt.Fprintf(w, "root %s; catalog %v; completion %v\n", sp.Root, sp.Catalog, sp.Completion)
 	for _, ct := range sp.Tables {

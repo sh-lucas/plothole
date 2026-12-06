@@ -3,12 +3,15 @@ package plothole
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math/rand"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Seed is a pre-state: SQL statements that build it on an empty schema.
@@ -45,6 +48,7 @@ type SeedSpace struct {
 type SeedGen struct {
 	S            *Schema
 	Invs         []*Invariant
+	Dialect      string // "" or "sqlite" for SQLite; "postgres" for PostgreSQL
 	Now          string // SQL timestamp text
 	MaxChildren  int
 	MaxSeeds     int
@@ -53,6 +57,8 @@ type SeedGen struct {
 	Inserts      []*DML                    // INSERT statements of the project: initial values of the root
 	ColumnValues map[string][]string       // "table.col" (lowercase) -> override domain/default values
 }
+
+func (g *SeedGen) isPG() bool { return g.Dialect == "postgres" }
 
 // domainOf returns configured ColumnValues for table.col if present, otherwise the SQL CHECK IN domain.
 func (g *SeedGen) domainOf(table string, c *Column) []string {
@@ -88,7 +94,7 @@ func (g *SeedGen) colPKValue(t *Table, c *Column, id int) string {
 			if idx < 0 {
 				idx = 0
 			}
-			return sqlLit(c, dom[idx])
+			return g.sqlLit(c, dom[idx])
 		}
 	}
 	return pkValue(c, id)
@@ -135,11 +141,25 @@ func (g *SeedGen) rootInit(root *Table) map[string]map[string]bool {
 			v, ok := set[c.Name]
 			switch {
 			case !ok && c.Default.Valid:
-				out[c.Name][sqlLit(c, strings.Trim(c.Default.String, "'\""))] = true
+				dv := classify(tokenize(c.Default.String))
+				switch dv.Kind {
+				case "const":
+					out[c.Name][g.sqlLit(c, dv.Text)] = true
+				case "null":
+					out[c.Name]["NULL"] = true
+				default:
+					// Non-constant default (e.g. gen_random_uuid(), now()): fall back to trimmed literal only for simple values.
+					raw := strings.Trim(c.Default.String, "'\"")
+					if !strings.Contains(raw, "(") && !strings.Contains(raw, "::") {
+						out[c.Name][g.sqlLit(c, raw)] = true
+					} else {
+						any[c.Name] = true
+					}
+				}
 			case !ok, v.Kind == "null":
 				out[c.Name]["NULL"] = true
 			case v.Kind == "const":
-				out[c.Name][sqlLit(c, v.Text)] = true
+				out[c.Name][g.sqlLit(c, v.Text)] = true
 			default:
 				any[c.Name] = true
 			}
@@ -184,11 +204,30 @@ func CodePrefs(p *Project) map[string]map[string]int {
 var reTimeCol = regexp.MustCompile(`(?i)(_em$|_at$|^data|_data$|date|^prazo|horario|^inicio|^fim|_ate$|validade|expira)`)
 
 func sqlLit(c *Column, v string) string {
+	return sqlLitDialect("sqlite", c, v)
+}
+
+func (g *SeedGen) sqlLit(c *Column, v string) string {
+	return sqlLitDialect(g.Dialect, c, v)
+}
+
+func sqlLitDialect(dialect string, c *Column, v string) string {
 	if strings.EqualFold(v, "NULL") {
 		return "NULL"
 	}
-	if _, err := strconv.ParseFloat(v, 64); err == nil && !strings.Contains(c.Type, "TEXT") && !strings.Contains(c.Type, "CHAR") {
-		return v
+	if dialect == "postgres" && c != nil && strings.Contains(c.Type, "BOOL") {
+		if v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "t") {
+			return "TRUE"
+		}
+		if v == "0" || strings.EqualFold(v, "false") || strings.EqualFold(v, "f") {
+			return "FALSE"
+		}
+	}
+	isNumeric := c == nil || (!c.IsTextLike() && !strings.Contains(c.Type, "UUID") && !strings.Contains(c.Type, "BYTEA") && !strings.Contains(c.Type, "JSON") && !strings.HasSuffix(c.Type, "[]"))
+	if isNumeric {
+		if _, err := strconv.ParseFloat(v, 64); err == nil {
+			return v
+		}
 	}
 	return "'" + strings.ReplaceAll(v, "'", "''") + "'"
 }
@@ -202,12 +241,50 @@ func (g *SeedGen) fillValue(table string, c *Column, id int) string {
 				best, bn = d, n
 			}
 		}
-		return sqlLit(c, best)
+		return g.sqlLit(c, best)
 	}
 	if c.IsUUID() {
 		return pkValue(c, id)
 	}
 	t := c.Type
+	if g.isPG() {
+		switch {
+		case strings.HasSuffix(t, "[]"):
+			return "'{}'"
+		case strings.Contains(t, "BOOL"):
+			return "FALSE"
+		case strings.Contains(t, "BYTEA"):
+			return "'\\x'"
+		case strings.Contains(t, "JSON"):
+			return "'{}'"
+		case strings.Contains(t, "TIMESTAMP"):
+			return "'" + strings.ReplaceAll(g.Now, " ", "T") + "Z'"
+		case strings.Contains(t, "INTERVAL"):
+			return "'1 second'"
+		case strings.Contains(t, "POINT"):
+			return "'(0,0)'"
+		case strings.HasPrefix(t, "TIME"):
+			return "'00:00:00'"
+		case t == "DATE":
+			if len(g.Now) >= 10 {
+				return "'" + g.Now[:10] + "'"
+			}
+			return "'2026-01-01'"
+		case strings.Contains(t, "BIT"):
+			return "B'0'"
+		case strings.Contains(t, "XML"):
+			return "'<x/>'"
+		case strings.Contains(t, "INET"), strings.Contains(t, "CIDR"):
+			return "'127.0.0.1'"
+		case strings.Contains(t, "INT"), strings.Contains(t, "REAL"), strings.Contains(t, "NUM"), strings.Contains(t, "DEC"),
+			strings.Contains(t, "FLOA"), strings.Contains(t, "DOUB"), strings.Contains(t, "SERIAL"), strings.Contains(t, "MONEY"):
+			return "0"
+		}
+		if reTimeCol.MatchString(c.Name) {
+			return "'" + strings.ReplaceAll(g.Now, " ", "T") + "Z'"
+		}
+		return fmt.Sprintf("'%s%d'", c.Name, id)
+	}
 	switch {
 	case strings.Contains(t, "INT"), strings.Contains(t, "REAL"), strings.Contains(t, "NUM"), strings.Contains(t, "DEC"),
 		strings.Contains(t, "FLOA"), strings.Contains(t, "DOUB"), strings.Contains(t, "BOOL"):
@@ -307,10 +384,10 @@ func (g *SeedGen) cone() (root string, cts []*coneTable, err error) {
 			cts = append(cts, ct)
 		}
 	}
-	// the root's lifecycle columns (text CHECK/override domains with 3+ values) are always enumerated:
+	// the root's lifecycle columns (text/enum CHECK/override domains with 3+ values) are always enumerated:
 	// rules rarely mention them, but they gate almost every entrypoint
 	for _, c := range g.S.Tables[root].Columns {
-		if len(g.domainOf(root, c)) >= 3 && strings.Contains(c.Type, "TEXT") {
+		if len(g.domainOf(root, c)) >= 3 && c.IsTextLike() {
 			if refCols[root] == nil {
 				refCols[root] = map[string]bool{}
 			}
@@ -341,7 +418,7 @@ func (g *SeedGen) cone() (root string, cts []*coneTable, err error) {
 				vals = []string{g.refPKValue(c.FKTable, c.FKColumn, 1)}
 			} else {
 				for _, d := range dom {
-					vals = append(vals, sqlLit(c, d))
+					vals = append(vals, g.sqlLit(c, d))
 				}
 			}
 			if !c.NotNull {
@@ -522,16 +599,21 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 	for _, ct := range cts {
 		rb.insert(ct.T, 1, 1, nil)
 	}
+	type seedStmt struct {
+		table string
+		sql   string
+	}
 	catRows := max(2, g.MaxChildren)
-	var catalog []string
+	var catalog []seedStmt
 	for i := 0; i < len(rb.order); i++ { // rb.order grows while building
+		tname := rb.order[i]
 		for k := 1; k <= catRows; k++ {
-			catalog = append(catalog, rb.insert(g.S.Tables[rb.order[i]], k, k, nil))
+			catalog = append(catalog, seedStmt{table: tname, sql: rb.insert(g.S.Tables[tname], k, k, nil)})
 		}
 	}
 	prevCatalog := len(rb.order)
 	// aggregate completion: one row in each other table hanging from the root by a NOT NULL FK
-	var completion []string
+	var completion []seedStmt
 	for _, name := range g.S.Order {
 		t := g.S.Tables[name]
 		if t.View || rb.cone[name] || rb.catalog[name] {
@@ -539,18 +621,38 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 		}
 		for _, c := range t.Columns {
 			if c.FKTable == root && c.NotNull {
-				completion = append(completion, rb.insert(t, 1, 1, nil))
+				completion = append(completion, seedStmt{table: name, sql: rb.insert(t, 1, 1, nil)})
 				sp.Completion = append(sp.Completion, name)
 				break
 			}
 		}
 	}
 	for i := prevCatalog; i < len(rb.order); i++ {
+		tname := rb.order[i]
 		for k := 1; k <= catRows; k++ {
-			catalog = append(catalog, rb.insert(g.S.Tables[rb.order[i]], k, k, nil))
+			catalog = append(catalog, seedStmt{table: tname, sql: rb.insert(g.S.Tables[tname], k, k, nil)})
 		}
 	}
 	sp.Catalog = append(sp.Catalog, rb.order...)
+
+	topoRank := map[string]int{}
+	for idx, tname := range g.S.TopoOrder() {
+		topoRank[tname] = idx
+	}
+	orderStmts := func(parts ...[]seedStmt) []string {
+		var all []seedStmt
+		for _, p := range parts {
+			all = append(all, p...)
+		}
+		sort.SliceStable(all, func(i, j int) bool {
+			return topoRank[all[i].table] < topoRank[all[j].table]
+		})
+		out := make([]string, len(all))
+		for i, s := range all {
+			out[i] = s.sql
+		}
+		return out
+	}
 
 	// dimensions: per cone table, the choices of row multisets
 	dims := make([][]choice, len(cts))
@@ -579,9 +681,9 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 		rec(0, nil)
 		dims[i] = cs
 	}
-	rowsFor := func(i, choice int) []string {
+	rowsFor := func(i, choice int) []seedStmt {
 		ct := cts[i]
-		var stmts []string
+		var stmts []seedStmt
 		for r, tu := range dims[i][choice].rows {
 			vals := map[string]string{}
 			for j, c := range ct.Vars {
@@ -590,17 +692,41 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 			if ct.FKCol != nil {
 				vals[ct.FKCol.Name] = rb.refValue(ct.FKCol.FKTable, ct.FKCol.FKColumn, 1, 0)
 			}
-			stmts = append(stmts, rb.insert(ct.T, r+1, r+1, vals))
+			stmts = append(stmts, seedStmt{table: ct.T.Name, sql: rb.insert(ct.T, r+1, r+1, vals)})
 		}
 		return stmts
 	}
-	if _, err := db.Exec("PRAGMA foreign_keys=OFF"); err != nil {
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
 		return nil, nil, err
 	}
-	base := append(append([]string(nil), catalog...), completion...)
-	for _, s := range base {
-		if _, err := db.Exec(s); err != nil {
-			return nil, nil, fmt.Errorf("base row: %s: %w", s, err)
+	defer conn.Close()
+	if g.isPG() {
+		if err := attachPrePG(ctx, conn, g.S); err != nil {
+			return nil, nil, err
+		}
+		if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
+			return nil, nil, err
+		}
+		defer conn.ExecContext(ctx, "ROLLBACK")
+		// In Postgres FKs are enforced, so only insert catalog rows before DFS (completion rows hang from root).
+		for _, s := range orderStmts(catalog) {
+			if _, err := conn.ExecContext(ctx, s); err != nil {
+				return nil, nil, fmt.Errorf("base row: %s: %w", s, err)
+			}
+		}
+	} else {
+		if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+			return nil, nil, err
+		}
+		for _, s := range orderStmts(catalog, completion) {
+			if _, err := conn.ExecContext(ctx, s); err != nil {
+				return nil, nil, fmt.Errorf("base row: %s: %w", s, err)
+			}
+		}
+		if err := attachPre(ctx, conn, g.S, ":memory:"); err != nil {
+			return nil, nil, err
 		}
 	}
 	// invariants become checkable at the first level where all their tables are assigned
@@ -618,26 +744,26 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 		}
 		checkAt[lv] = append(checkAt[lv], inv)
 	}
-	conn, err := db.Conn(context.Background())
-	if err != nil {
-		return nil, nil, err
-	}
-	defer conn.Close()
-	ctx := context.Background()
-	if err := attachPre(ctx, conn, g.S, ":memory:"); err != nil {
-		return nil, nil, err
+	rollbackSavepoint := func(sv string) error {
+		if _, err := conn.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+sv); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, "RELEASE SAVEPOINT "+sv); err != nil {
+			return err
+		}
+		return nil
 	}
 	type legalState struct {
 		idx   []int
-		stmts []string
+		stmts []seedStmt
 	}
 	var legal []legalState
 	idx := make([]int, len(cts))
 	parentRows := map[string]int{}
-	var dfs func(i int, stmts []string) error
-	dfs = func(i int, stmts []string) error {
+	var dfs func(i int, stmts []seedStmt) error
+	dfs = func(i int, stmts []seedStmt) error {
 		if i == len(cts) {
-			legal = append(legal, legalState{idx: append([]int(nil), idx...), stmts: append([]string(nil), stmts...)})
+			legal = append(legal, legalState{idx: append([]int(nil), idx...), stmts: append([]seedStmt(nil), stmts...)})
 			return nil
 		}
 		ct := cts[i]
@@ -659,12 +785,12 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 			}
 			ok := true
 			for _, st := range rows {
-				if _, err := conn.ExecContext(ctx, st); err != nil {
+				if _, err := conn.ExecContext(ctx, st.sql); err != nil {
 					if isConstraintErr(err) {
 						ok = false
 						break
 					}
-					return fmt.Errorf("%s: %w", st, err)
+					return fmt.Errorf("%s: %w", st.sql, err)
 				}
 			}
 			if ok {
@@ -687,7 +813,7 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 					return err
 				}
 			}
-			if _, err := conn.ExecContext(ctx, "ROLLBACK TO "+sv+"; RELEASE "+sv); err != nil {
+			if err := rollbackSavepoint(sv); err != nil {
 				return err
 			}
 		}
@@ -697,7 +823,11 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 	for i := range dims {
 		product *= float64(len(dims[i]))
 	}
-	if product <= 300000 {
+	enumLimit := 300000.0
+	if g.isPG() {
+		enumLimit = 20000.0
+	}
+	if product <= enumLimit {
 		if err := dfs(0, nil); err != nil {
 			return nil, nil, err
 		}
@@ -711,8 +841,8 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 		cur := make([]int, len(cts))
 		// randomized depth-first descent: random choice per table, invariants checked as soon as
 		// they are checkable, a few retries per level before backing off
-		var rdfs func(i int, stmts []string, force func(int) (int, bool)) (bool, error)
-		rdfs = func(i int, stmts []string, force func(int) (int, bool)) (bool, error) {
+		var rdfs func(i int, stmts []seedStmt, force func(int) (int, bool)) (bool, error)
+		rdfs = func(i int, stmts []seedStmt, force func(int) (int, bool)) (bool, error) {
 			if i == len(cts) {
 				fresh := false
 				for _, pr := range featurePairs(features(cts, dims, cur)) {
@@ -723,7 +853,7 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 				}
 				if fresh {
 					stale = 0
-					legal = append(legal, legalState{idx: append([]int(nil), cur...), stmts: append([]string(nil), stmts...)})
+					legal = append(legal, legalState{idx: append([]int(nil), cur...), stmts: append([]seedStmt(nil), stmts...)})
 				} else {
 					stale++
 				}
@@ -758,12 +888,12 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 				}
 				ok := true
 				for _, st := range rows {
-					if _, err := conn.ExecContext(ctx, st); err != nil {
+					if _, err := conn.ExecContext(ctx, st.sql); err != nil {
 						if isConstraintErr(err) {
 							ok = false
 							break
 						}
-						return false, fmt.Errorf("%s: %w", st, err)
+						return false, fmt.Errorf("%s: %w", st.sql, err)
 					}
 				}
 				if ok {
@@ -788,7 +918,7 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 						return false, err
 					}
 				}
-				if _, err := conn.ExecContext(ctx, "ROLLBACK TO "+sv+"; RELEASE "+sv); err != nil {
+				if err := rollbackSavepoint(sv); err != nil {
 					return false, err
 				}
 				if done {
@@ -860,7 +990,7 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 	var seeds []Seed
 	for _, ls := range mixed {
 		if isInitial(ls) {
-			seeds = append(seeds, Seed{Name: fmt.Sprintf("i%d", len(seeds)), Initial: true, Stmts: append(append([]string(nil), base...), ls.stmts...)})
+			seeds = append(seeds, Seed{Name: fmt.Sprintf("i%d", len(seeds)), Initial: true, Stmts: orderStmts(catalog, ls.stmts, completion)})
 			sp.Initial++
 		}
 	}
@@ -876,7 +1006,7 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 			}
 		}
 		if fresh && len(seeds) < g.MaxSeeds {
-			seeds = append(seeds, Seed{Name: fmt.Sprintf("s%d", len(seeds)), Stmts: append(append([]string(nil), base...), ls.stmts...)})
+			seeds = append(seeds, Seed{Name: fmt.Sprintf("s%d", len(seeds)), Stmts: orderStmts(catalog, ls.stmts, completion)})
 		}
 	}
 	sp.Kept = len(seeds)
@@ -940,12 +1070,25 @@ func isConstraintErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23505", "23514", "23502", "23503", "23P01":
+			return true
+		}
+	}
 	s := strings.ToUpper(err.Error())
 	return strings.Contains(s, "UNIQUE CONSTRAINT") ||
 		strings.Contains(s, "PRIMARY KEY") ||
 		strings.Contains(s, "CHECK CONSTRAINT") ||
 		strings.Contains(s, "NOT NULL CONSTRAINT") ||
-		strings.Contains(s, "FOREIGN KEY CONSTRAINT")
+		strings.Contains(s, "FOREIGN KEY CONSTRAINT") ||
+		strings.Contains(s, "DUPLICATE KEY") ||
+		strings.Contains(s, "VIOLATES") ||
+		strings.Contains(s, "SQLSTATE 23505") ||
+		strings.Contains(s, "SQLSTATE 23514") ||
+		strings.Contains(s, "SQLSTATE 23502") ||
+		strings.Contains(s, "SQLSTATE 23503")
 }
 
 // attachPre attaches an empty copy of every table as schema "pre", so transition invariants
@@ -957,6 +1100,22 @@ func attachPre(ctx context.Context, conn *sql.Conn, s *Schema, path string) erro
 	for _, name := range s.Order {
 		if t := s.Tables[name]; t != nil && !t.View {
 			if _, err := conn.ExecContext(ctx, fmt.Sprintf("CREATE TABLE IF NOT EXISTS pre.%q AS SELECT * FROM main.%q WHERE 0", name, name)); err != nil {
+				return fmt.Errorf("pre.%s: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// attachPrePG ensures schema "pre" has an empty copy of every public table in Postgres.
+func attachPrePG(ctx context.Context, conn *sql.Conn, s *Schema) error {
+	if _, err := conn.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS pre"); err != nil {
+		return fmt.Errorf("create pre schema: %w", err)
+	}
+	for _, name := range s.Order {
+		if t := s.Tables[name]; t != nil && !t.View {
+			q := fmt.Sprintf("CREATE TABLE IF NOT EXISTS pre.%s (LIKE public.%s)", pgQuoteIdent(name), pgQuoteIdent(name))
+			if _, err := conn.ExecContext(ctx, q); err != nil {
 				return fmt.Errorf("pre.%s: %w", name, err)
 			}
 		}

@@ -1101,7 +1101,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 			res.out.InfraErr = "plothole: unknown entry"
 			return
 		}
-		if err := fn(ctx, db, args); err != nil {
+		if err := fn(ctx, db, nil, args); err != nil {
 			res.out.Err = err.Error()
 		}
 	}()
@@ -1164,7 +1164,7 @@ func (env *plotholeEnv) call(db *sql.DB, ctx context.Context, act plotholeAction
 	if fn == nil {
 		return args, "plothole: unknown entry", true
 	}
-	if e := fn(ctx, db, argv); e != nil {
+	if e := fn(ctx, db, nil, argv); e != nil {
 		err = e.Error()
 	}
 	return args, err, true

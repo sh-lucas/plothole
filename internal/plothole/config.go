@@ -23,6 +23,8 @@ const CurrentConfigVersion = 1
 type Config struct {
 	Version    int                `yaml:"version"`
 	Module     string             `yaml:"module"`
+	Engine     string             `yaml:"engine"`
+	Postgres   PostgresCfg        `yaml:"postgres"`
 	Invariants string             `yaml:"invariants"`
 	Entries    EntriesCfg         `yaml:"entries"`
 	Seeds      SeedsCfg           `yaml:"seeds"`
@@ -33,9 +35,19 @@ type Config struct {
 	Output     OutputCfg          `yaml:"output"`
 
 	// Derived metadata (not serialized).
-	Path            string        `yaml:"-"`
-	Dir             string        `yaml:"-"`
-	TimeoutDuration time.Duration `yaml:"-"`
+	Path                string        `yaml:"-"`
+	Dir                 string        `yaml:"-"`
+	TimeoutDuration     time.Duration `yaml:"-"`
+	LockTimeoutDuration time.Duration `yaml:"-"`
+}
+
+// PostgresCfg holds Postgres-specific harness settings.
+// Note: plain-text DSNs are intentionally disallowed; only an environment variable name is accepted.
+type PostgresCfg struct {
+	DSNEnv       string `yaml:"dsn_env"`
+	MaxWorkers   int    `yaml:"max_workers"`
+	IntraTxRaces *bool  `yaml:"intra_tx_races"`
+	LockTimeout  string `yaml:"lock_timeout"`
 }
 
 type SeedsCfg struct {
@@ -74,7 +86,28 @@ type OutputCfg struct {
 	ArtifactsDir string `yaml:"artifacts_dir"`
 }
 
-func intPtr(v int) *int { return &v }
+func intPtr(v int) *int    { return &v }
+func boolPtr(v bool) *bool { return &v }
+
+// ResolveEngine resolves "auto" (or empty) against sqlc.yaml sets.
+func ResolveEngine(cfgEngine string, p *Project) string {
+	e := strings.ToLower(strings.TrimSpace(cfgEngine))
+	if e == "postgres" || e == "postgresql" {
+		return "postgres"
+	}
+	if e == "sqlite" {
+		return "sqlite"
+	}
+	if p != nil {
+		for _, s := range p.Sets {
+			se := strings.ToLower(strings.TrimSpace(s.Engine))
+			if se == "postgresql" || se == "postgres" {
+				return "postgres"
+			}
+		}
+	}
+	return "sqlite"
+}
 
 // ResolveConfigPath locates plothole.yaml or plothole.yml in the current directory when path is empty.
 func ResolveConfigPath(path string) (string, error) {
@@ -142,6 +175,44 @@ func (c *Config) applyDefaultsAndValidate() error {
 	if c.Output.ArtifactsDir != "" {
 		c.Output.ArtifactsDir = resolveRel(c.Dir, c.Output.ArtifactsDir)
 	}
+
+	if c.Engine == "" {
+		c.Engine = "auto"
+	}
+	c.Engine = strings.ToLower(strings.TrimSpace(c.Engine))
+	switch c.Engine {
+	case "auto", "sqlite", "postgres":
+	default:
+		return fmt.Errorf("engine: invalid value %q (valid: auto, sqlite, postgres)", c.Engine)
+	}
+
+	if c.Postgres.DSNEnv == "" {
+		c.Postgres.DSNEnv = "PLOTHOLE_PG_DSN"
+	}
+	c.Postgres.DSNEnv = strings.TrimSpace(c.Postgres.DSNEnv)
+	if !reConfigIdent.MatchString(c.Postgres.DSNEnv) {
+		return fmt.Errorf("postgres.dsn_env: invalid env var name %q", c.Postgres.DSNEnv)
+	}
+	if c.Postgres.MaxWorkers < 0 {
+		return fmt.Errorf("postgres.max_workers must be >= 0")
+	}
+	if c.Postgres.MaxWorkers == 0 {
+		c.Postgres.MaxWorkers = 4
+	}
+	if c.Postgres.IntraTxRaces == nil {
+		c.Postgres.IntraTxRaces = boolPtr(true)
+	}
+	if c.Postgres.LockTimeout == "" {
+		c.Postgres.LockTimeout = "2s"
+	}
+	ltDur, err := time.ParseDuration(c.Postgres.LockTimeout)
+	if err != nil {
+		return fmt.Errorf("postgres.lock_timeout: %w", err)
+	}
+	if ltDur <= 0 {
+		return fmt.Errorf("postgres.lock_timeout must be > 0")
+	}
+	c.LockTimeoutDuration = ltDur
 
 	if c.Entries.Include != "" {
 		if _, err := regexp.Compile(c.Entries.Include); err != nil {
@@ -329,6 +400,8 @@ func resolveRel(baseDir, p string) string {
 // CheckOptsFromConfig converts a validated Config into CheckOpts.
 func (c *Config) CheckOpts() CheckOpts {
 	return CheckOpts{
+		Engine:         c.Engine,
+		Postgres:       c.Postgres,
 		InvFile:        c.Invariants,
 		MaxRuns:        *c.Search.MaxRuns,
 		MaxSeeds:       *c.Search.MaxSeeds,

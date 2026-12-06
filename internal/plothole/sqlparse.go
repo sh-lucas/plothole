@@ -145,16 +145,80 @@ func (d *DML) Columns() []string {
 	return out
 }
 
-func classify(ts []tok) ValExpr {
-	// strip CAST(x AS T) and matching outer parens
-	for len(ts) >= 3 && ts[0].k == "o" && ts[0].v == "(" && matchParen(ts, 0) == len(ts)-1 {
-		ts = ts[1 : len(ts)-1]
-	}
-	if len(ts) >= 4 && ts[0].is("cast") && ts[1].k == "o" && ts[1].v == "(" {
-		for j := 2; j < len(ts); j++ {
-			if ts[j].is("as") {
-				return classify(ts[2:j])
+// stripPGCast strips trailing Postgres ::type casts (e.g. 'open'::text, $1::uuid, ('a')::character varying(50)[]).
+func stripPGCast(ts []tok) []tok {
+	// Find the first top-level "::" and verify that everything after it is a type specification.
+	depth := 0
+	castIdx := -1
+	for i := 0; i < len(ts); i++ {
+		if ts[i].k == "o" {
+			switch ts[i].v {
+			case "(":
+				depth++
+			case ")":
+				depth--
+			case "::":
+				if depth == 0 && i > 0 {
+					castIdx = i
+				}
 			}
+		}
+		if castIdx >= 0 {
+			break
+		}
+	}
+	if castIdx < 0 {
+		return ts
+	}
+	// Verify every token from castIdx onward is valid in a Postgres type chain (idents, ::, [, ], parens).
+	d := 0
+	for i := castIdx + 1; i < len(ts); i++ {
+		t := ts[i]
+		if d > 0 {
+			if t.k == "o" && t.v == "(" {
+				d++
+			} else if t.k == "o" && t.v == ")" {
+				d--
+			}
+			continue
+		}
+		if t.k == "i" {
+			continue
+		}
+		if t.k == "o" && (t.v == "::" || t.v == "[" || t.v == "]" || t.v == ".") {
+			continue
+		}
+		if t.k == "o" && t.v == "(" {
+			d++
+			continue
+		}
+		// Found an operator like '+', '-', etc. after the cast: this is a compound expression, not a single cast value.
+		return ts
+	}
+	if d != 0 {
+		return ts
+	}
+	return ts[:castIdx]
+}
+
+func classify(ts []tok) ValExpr {
+	// strip Postgres ::type casts, CAST(x AS T), and matching outer parens
+	for {
+		n := len(ts)
+		ts = stripPGCast(ts)
+		for len(ts) >= 3 && ts[0].k == "o" && ts[0].v == "(" && matchParen(ts, 0) == len(ts)-1 {
+			ts = ts[1 : len(ts)-1]
+		}
+		if len(ts) >= 4 && ts[0].is("cast") && ts[1].k == "o" && ts[1].v == "(" && matchParen(ts, 1) == len(ts)-1 {
+			for j := 2; j < len(ts); j++ {
+				if ts[j].is("as") {
+					ts = ts[2:j]
+					break
+				}
+			}
+		}
+		if len(ts) == n {
+			break
 		}
 	}
 	if len(ts) == 1 {
@@ -301,6 +365,16 @@ func parseAtoms(ts []tok) []Atom {
 		} else {
 			col = strings.ToLower(ts[i].v)
 		}
+		// Skip optional ::type cast on LHS (e.g. status::text = 'open').
+		for j < len(ts) && ts[j].k == "o" && ts[j].v == "::" {
+			j++
+			for j < len(ts) && (ts[j].k == "i" || (ts[j].k == "o" && (ts[j].v == "[" || ts[j].v == "]" || ts[j].v == "."))) {
+				j++
+			}
+			if j < len(ts) && ts[j].k == "o" && ts[j].v == "(" {
+				j = matchParen(ts, j) + 1
+			}
+		}
 		if j >= len(ts) {
 			break
 		}
@@ -345,6 +419,16 @@ func parseAtoms(ts []tok) []Atom {
 			} else if j+2 < len(ts) && ts[j+1].v == "." {
 				end = j + 3
 			}
+			// Include trailing ::type cast on RHS (e.g. $1::uuid, 'open'::account_status).
+			for end < len(ts) && ts[end].k == "o" && ts[end].v == "::" {
+				end++
+				for end < len(ts) && (ts[end].k == "i" || (ts[end].k == "o" && (ts[end].v == "[" || ts[end].v == "]" || ts[end].v == "."))) {
+					end++
+				}
+				if end < len(ts) && ts[end].k == "o" && ts[end].v == "(" {
+					end = matchParen(ts, end) + 1
+				}
+			}
 			vals = []ValExpr{classify(ts[j:end])}
 			i = end - 1
 		}
@@ -359,23 +443,44 @@ func init() {
 	for _, k := range strings.Fields(`select from where and or not in is null update set insert into values delete
 		on conflict do nothing returning as join left right inner outer cross case when then else end exists
 		group by order having limit offset distinct union all with cast coalesce count sum max min
-		ifnull nullif like glob between asc desc true false current_timestamp datetime date strftime`) {
+		ifnull nullif like glob between asc desc true false current_timestamp datetime date strftime
+		nowait ilike lateral recursive`) {
 		sqlKeywords[k] = true
 	}
 }
 
 func isSQLKeyword(s string) bool { return sqlKeywords[strings.ToLower(s)] }
 
-// tablesRead lists identifiers that follow FROM or JOIN.
+// parseTableRef reads `[ONLY] [schema.]table` starting at ts[i] and returns (lowercase table, next index).
+func parseTableRef(ts []tok, i int) (string, int) {
+	if i < len(ts) && ts[i].is("only") {
+		i++
+	}
+	if i >= len(ts) || ts[i].k != "i" {
+		return "", i
+	}
+	if i+2 < len(ts) && ts[i+1].v == "." && ts[i+2].k == "i" {
+		return strings.ToLower(ts[i+2].v), i + 3
+	}
+	return strings.ToLower(ts[i].v), i + 1
+}
+
+// tablesRead lists identifiers that follow FROM or JOIN (stripping optional schema qualifier like public.).
 func tablesRead(ts []tok) []string {
 	seen := map[string]bool{}
 	var out []string
 	for i := 0; i+1 < len(ts); i++ {
-		if (ts[i].is("from") || ts[i].is("join")) && ts[i+1].k == "i" && !isSQLKeyword(ts[i+1].v) {
-			n := strings.ToLower(ts[i+1].v)
-			if !seen[n] {
-				seen[n] = true
-				out = append(out, n)
+		if ts[i].is("from") || ts[i].is("join") {
+			j := i + 1
+			if j < len(ts) && ts[j].is("only") {
+				j++
+			}
+			if j < len(ts) && ts[j].k == "i" && !isSQLKeyword(ts[j].v) {
+				n, _ := parseTableRef(ts, j)
+				if n != "" && !seen[n] {
+					seen[n] = true
+					out = append(out, n)
+				}
 			}
 		}
 	}
@@ -388,10 +493,49 @@ func ParseStatement(sql string) (*DML, []string) {
 	reads := tablesRead(ts)
 	start := untilTop(ts, 0, "insert", "update", "delete", "replace")
 	if start >= len(ts) {
+		// Handle data-modifying CTEs like: WITH upd AS (UPDATE t SET ... RETURNING *) SELECT ...
+		if len(ts) > 0 && ts[0].is("with") {
+			for i := 1; i < len(ts); i++ {
+				if ts[i].k == "o" && ts[i].v == "(" {
+					end := matchParen(ts, i)
+					if end > i+1 {
+						inner := ts[i+1 : end]
+						if d := parseDMLTokens(inner); d != nil {
+							var r2 []string
+							for _, t := range reads {
+								if t != d.Table {
+									r2 = append(r2, t)
+								}
+							}
+							return d, r2
+						}
+					}
+					i = end
+				}
+			}
+		}
 		return nil, reads
 	}
+	d := parseDMLTokens(ts[start:])
+	if d == nil {
+		return nil, reads
+	}
+	// the target is written, not (only) read
+	var r2 []string
+	for _, t := range reads {
+		if t != d.Table {
+			r2 = append(r2, t)
+		}
+	}
+	return d, r2
+}
+
+func parseDMLTokens(ts []tok) *DML {
+	if len(ts) == 0 {
+		return nil
+	}
 	d := &DML{}
-	i := start
+	i := 0
 	switch {
 	case ts[i].is("insert") || ts[i].is("replace"):
 		d.Kind = "INSERT"
@@ -400,10 +544,12 @@ func ParseStatement(sql string) (*DML, []string) {
 		}
 		i++
 		if i >= len(ts) {
-			return nil, reads
+			return nil
 		}
-		d.Table = strings.ToLower(ts[i].v)
-		i++
+		d.Table, i = parseTableRef(ts, i)
+		if d.Table == "" {
+			return nil
+		}
 		if i < len(ts) && ts[i].is("as") {
 			i += 2
 		}
@@ -451,9 +597,12 @@ func ParseStatement(sql string) (*DML, []string) {
 			i += 2
 		}
 		if i >= len(ts) {
-			return nil, reads
+			return nil
 		}
-		d.Table = strings.ToLower(ts[i].v)
+		d.Table, i = parseTableRef(ts, i)
+		if d.Table == "" {
+			return nil
+		}
 		set := untilTop(ts, i, "set")
 		end := untilTop(ts, set+1, "where", "from", "returning", ";")
 		if set < len(ts) {
@@ -470,22 +619,20 @@ func ParseStatement(sql string) (*DML, []string) {
 		}
 		i++
 		if i >= len(ts) {
-			return nil, reads
+			return nil
 		}
-		d.Table = strings.ToLower(ts[i].v)
+		d.Table, i = parseTableRef(ts, i)
+		if d.Table == "" {
+			return nil
+		}
 		if w := untilTop(ts, i, "where"); w < len(ts) {
 			we := untilTop(ts, w+1, "returning", ";")
 			d.WhereAtoms = parseAtoms(ts[w+1 : we])
 		}
+	default:
+		return nil
 	}
-	// the target is written, not (only) read
-	var r2 []string
-	for _, t := range reads {
-		if t != d.Table {
-			r2 = append(r2, t)
-		}
-	}
-	return d, r2
+	return d
 }
 
 // SQLRefs is what an invariant query talks about.
@@ -504,10 +651,13 @@ func Refs(sql string) *SQLRefs {
 	for i := 0; i+1 < len(ts); i++ {
 		if (ts[i].is("from") || ts[i].is("join")) && ts[i+1].k == "i" && !isSQLKeyword(ts[i+1].v) {
 			t := strings.ToLower(ts[i+1].v)
-			if t == "pre" && i+3 < len(ts) && ts[i+2].v == "." && ts[i+3].k == "i" {
-				// pre.<table>: the same table before the request; skip the schema prefix
+			if i+3 < len(ts) && ts[i+2].v == "." && ts[i+3].k == "i" {
+				// schema.<table> (e.g. pre.account or public.account)
+				schemaName := t
 				t = strings.ToLower(ts[i+3].v)
-				r.Pre = append(r.Pre, t)
+				if schemaName == "pre" {
+					r.Pre = append(r.Pre, t)
+				}
 				i += 2
 			}
 			if !seen[t] {

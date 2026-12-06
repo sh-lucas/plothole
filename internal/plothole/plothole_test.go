@@ -892,3 +892,259 @@ func TestPhase2ReviewFixes(t *testing.T) {
 		t.Fatalf("expected 5 warnings for config typos, got %d: %v", len(ws), ws)
 	}
 }
+
+func TestConfigPostgresAndEngineResolution(t *testing.T) {
+	dir := t.TempDir()
+
+	// Reject plain-text dsn key via KnownFields(true)
+	badDSN := filepath.Join(dir, "bad_dsn.yaml")
+	if err := os.WriteFile(badDSN, []byte("version: 1\nengine: postgres\npostgres:\n  dsn: postgres://user:pass@localhost/db\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(badDSN); err == nil || !strings.Contains(err.Error(), "dsn") {
+		t.Fatalf("expected plain-text postgres.dsn to be rejected, got %v", err)
+	}
+
+	// Reject invalid engine value
+	badEng := filepath.Join(dir, "bad_eng.yaml")
+	if err := os.WriteFile(badEng, []byte("version: 1\nengine: mysql\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(badEng); err == nil || !strings.Contains(err.Error(), "engine") {
+		t.Fatalf("expected invalid engine error, got %v", err)
+	}
+
+	// Valid defaults + explicit postgres overrides
+	okPG := filepath.Join(dir, "ok_pg.yaml")
+	if err := os.WriteFile(okPG, []byte("version: 1\nengine: postgres\npostgres:\n  dsn_env: MY_PG_DSN\n  max_workers: 3\n  intra_tx_races: false\n  lock_timeout: 1500ms\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(okPG)
+	if err != nil {
+		t.Fatalf("LoadConfig(ok_pg): %v", err)
+	}
+	if cfg.Engine != "postgres" || cfg.Postgres.DSNEnv != "MY_PG_DSN" || cfg.Postgres.MaxWorkers != 3 ||
+		cfg.Postgres.IntraTxRaces == nil || *cfg.Postgres.IntraTxRaces != false || cfg.Postgres.LockTimeout != "1500ms" {
+		t.Fatalf("unexpected postgres config: %+v", cfg.Postgres)
+	}
+
+	// Defaults when omitted
+	defCfgPath := filepath.Join(dir, "def.yaml")
+	if err := os.WriteFile(defCfgPath, []byte("version: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defCfg, err := LoadConfig(defCfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig(def): %v", err)
+	}
+	if defCfg.Engine != "auto" || defCfg.Postgres.DSNEnv != "PLOTHOLE_PG_DSN" || defCfg.Postgres.MaxWorkers != 4 ||
+		defCfg.Postgres.IntraTxRaces == nil || *defCfg.Postgres.IntraTxRaces != true || defCfg.Postgres.LockTimeout != "2s" {
+		t.Fatalf("unexpected defaults: engine=%q pg=%+v", defCfg.Engine, defCfg.Postgres)
+	}
+
+	// ResolveEngine auto detection against sqlc.yaml sets
+	pgProj := &Project{Sets: []*SQLCSet{{Engine: "postgresql"}}}
+	sqProj := &Project{Sets: []*SQLCSet{{Engine: "sqlite"}}}
+	if got := ResolveEngine("auto", pgProj); got != "postgres" {
+		t.Fatalf("ResolveEngine(auto, postgresql) = %q, want postgres", got)
+	}
+	if got := ResolveEngine("auto", sqProj); got != "sqlite" {
+		t.Fatalf("ResolveEngine(auto, sqlite) = %q, want sqlite", got)
+	}
+	if got := ResolveEngine("sqlite", pgProj); got != "sqlite" {
+		t.Fatalf("ResolveEngine(sqlite, postgresql) = %q, want sqlite", got)
+	}
+}
+
+func TestSchemaTopoOrder(t *testing.T) {
+	s := &Schema{
+		Order: []string{"z_leaf", "a_root", "b_mid", "c_self", "v_view"},
+		Tables: map[string]*Table{
+			"a_root": {Name: "a_root"},
+			"b_mid":  {Name: "b_mid", FKs: []*FK{{RefTable: "a_root"}}},
+			"z_leaf": {Name: "z_leaf", FKs: []*FK{{RefTable: "b_mid"}, {RefTable: "c_self"}}},
+			"c_self": {Name: "c_self", FKs: []*FK{{RefTable: "c_self"}}},
+			"v_view": {Name: "v_view", View: true},
+		},
+	}
+	got := s.TopoOrder()
+	want := []string{"a_root", "b_mid", "c_self", "z_leaf"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("TopoOrder() = %v, want %v", got, want)
+	}
+}
+
+func TestParseCheckDomainsPostgresNormalization(t *testing.T) {
+	cases := []struct {
+		def     string
+		wantCol string
+		wantVal []string
+	}{
+		{
+			def:     `CHECK ((status = ANY (ARRAY['open'::text, 'frozen'::text, 'closed'::text])))`,
+			wantCol: "status",
+			wantVal: []string{"open", "frozen", "closed"},
+		},
+		{
+			def:     `CHECK (((role)::text = ANY ((ARRAY['admin'::character varying, 'member'::character varying])::text[])))`,
+			wantCol: "role",
+			wantVal: []string{"admin", "member"},
+		},
+		{
+			def:     `CHECK ((tier = ANY (ARRAY[1, 2, 3])))`,
+			wantCol: "tier",
+			wantVal: []string{"1", "2", "3"},
+		},
+		{
+			def:     `CHECK (kind IN ('a', 'b'))`,
+			wantCol: "kind",
+			wantVal: []string{"a", "b"},
+		},
+	}
+	for _, tc := range cases {
+		got := parseCheckDomains(tc.def)
+		if len(got) != 1 || got[0].col != tc.wantCol || !reflect.DeepEqual(got[0].vals, tc.wantVal) {
+			t.Errorf("parseCheckDomains(%q) = %+v, want col=%q vals=%v", tc.def, got, tc.wantCol, tc.wantVal)
+		}
+	}
+}
+
+func TestSQLParsePostgresFeatures(t *testing.T) {
+	// Qualified table + cast + RETURNING
+	d, _ := ParseStatement(`UPDATE public.account SET status = 'closed'::account_status WHERE id = $1::uuid RETURNING id`)
+	if d == nil || d.Kind != "UPDATE" || d.Table != "account" {
+		t.Fatalf("UPDATE public.account: %+v", d)
+	}
+	if len(d.Set) != 1 || d.Set[0].Col != "status" || d.Set[0].Val != (ValExpr{Kind: "const", Text: "closed"}) {
+		t.Fatalf("UPDATE Set = %+v", d.Set)
+	}
+	if len(d.WhereAtoms) != 1 || d.WhereAtoms[0].Col != "id" || d.WhereAtoms[0].Vals[0] != (ValExpr{Kind: "param", Text: "$1"}) {
+		t.Fatalf("UPDATE WhereAtoms = %+v", d.WhereAtoms)
+	}
+
+	// WITH ... UPDATE
+	d2, reads2 := ParseStatement(`WITH target AS (SELECT id FROM public.account WHERE id = $1 FOR UPDATE) UPDATE public.account SET balance = balance - $2 WHERE id IN (SELECT id FROM target)`)
+	if d2 == nil || d2.Kind != "UPDATE" || d2.Table != "account" {
+		t.Fatalf("WITH ... UPDATE: %+v (reads=%v)", d2, reads2)
+	}
+
+	// Data-modifying CTE: WITH u AS (INSERT INTO public.entry ...) SELECT * FROM u
+	d3, _ := ParseStatement(`WITH ins AS (INSERT INTO public.entry (account_id, amount) VALUES ($1, $2) RETURNING id) SELECT id FROM ins`)
+	if d3 == nil || d3.Kind != "INSERT" || d3.Table != "entry" {
+		t.Fatalf("WITH (INSERT) SELECT: %+v", d3)
+	}
+
+	// Refs with public.<table>, pre.<table>, and FOR UPDATE (must not treat FOR as alias)
+	r := Refs(`SELECT a.id FROM public.account a JOIN pre.account o ON o.id = a.id WHERE o.status = 'closed' FOR UPDATE OF a`)
+	if !reflect.DeepEqual(r.Tables, []string{"account"}) || !reflect.DeepEqual(r.Pre, []string{"account"}) {
+		t.Fatalf("Refs = %+v", r)
+	}
+	if _, badAlias := r.Alias["for"]; badAlias {
+		t.Fatalf("FOR wrongly captured as table alias: %+v", r.Alias)
+	}
+}
+
+func TestCodegenRejectsDBLessConstructor(t *testing.T) {
+	dir := t.TempDir()
+	// Create a small synthetic Go + sqlc module with:
+	// 1. store.Store having unexported db *sql.DB and dangerous Open(ctx, dsn) (*Store, error) (no DB param).
+	//    When wired inside package store, construct() must REJECT Open() and fall back to literal &Store{db: db}!
+	// 2. app.Service holding an unexported *store.Store from another package (cannot inject unexported field),
+	//    with dangerous NewFromDSN(ctx, dsn) (*Service, error). entryWrapper must REJECT wiring it (unwired)
+	//    and NEVER generate store.Open(...) or NewFromDSN(...)!
+	write := func(rel, content string) {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module secwire\n\ngo 1.27\n")
+	write("sqlc.yaml", "version: '2'\nsql:\n  - engine: sqlite\n    queries: queries.sql\n    schema: schema.sql\n    gen:\n      go:\n        package: db\n        out: internal/db\n")
+	write("schema.sql", "CREATE TABLE item (id INTEGER PRIMARY KEY);\n")
+	write("queries.sql", "-- name: Touch :exec\nINSERT INTO item (id) VALUES (?);\n")
+	write("internal/db/db.go", `package db
+import ("context"; "database/sql")
+type Queries struct { db *sql.DB }
+func New(d *sql.DB) *Queries { return &Queries{db: d} }
+func (q *Queries) Touch(ctx context.Context, id int64) error { _, err := q.db.ExecContext(ctx, "INSERT INTO item (id) VALUES (?)", id); return err }
+`)
+	write("store/store.go", `package store
+import ("context"; "database/sql"; "secwire/internal/db")
+type Store struct { db *sql.DB }
+func Open(ctx context.Context, dsn string) (*Store, error) { panic("must never be called") }
+func (s *Store) Do(ctx context.Context, id int64) error { return db.New(s.db).Touch(ctx, id) }
+`)
+	write("app/app.go", `package app
+import ("context"; "secwire/store")
+type Service struct { st *store.Store }
+func NewFromDSN(ctx context.Context, dsn string) (*Service, error) { panic("must never be called") }
+func (s *Service) Run(ctx context.Context, id int64) error { return s.st.Do(ctx, id) }
+`)
+
+	p, err := LoadProject(dir)
+	if err != nil {
+		t.Fatalf("LoadProject: %v", err)
+	}
+	a, err := Analyze(p)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	work := t.TempDir()
+	h, err := a.generate(work, a.Entries, "sqlite")
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+
+	// store.Store.Do MUST be wired via literal &Store{db: db}, NEVER calling Open(...)
+	var storeWired bool
+	for _, e := range h.entries {
+		if e.Key == "store.Store.Do" {
+			storeWired = true
+		}
+		if e.Key == "app.Service.Run" {
+			t.Fatalf("app.Service.Run must NOT be wired without DB handle")
+		}
+	}
+	if !storeWired {
+		t.Fatalf("expected store.Store.Do to be wired via literal fallback; unwired=%v", h.unwired)
+	}
+	if reason, ok := h.unwired["app.Service.Run"]; !ok || !strings.Contains(reason, "without database handle") {
+		t.Fatalf("expected app.Service.Run unwired due to missing DB handle, got %q (ok=%v)", reason, ok)
+	}
+	genStoreFile := h.overlay[filepath.Join(dir, "store", "zz_plothole_gen.go")]
+	srcBytes, err := os.ReadFile(genStoreFile)
+	if err != nil {
+		t.Fatalf("read generated store wrapper: %v", err)
+	}
+	src := string(srcBytes)
+	if strings.Contains(src, "Open(") {
+		t.Fatalf("generated code dangerously called Open():\n%s", src)
+	}
+	if !strings.Contains(src, "&Store{db: db}") {
+		t.Fatalf("expected literal fallback &Store{db: db}, got:\n%s", src)
+	}
+}
+
+func TestSanitizedChildEnv(t *testing.T) {
+	t.Setenv("PGHOST", "prod.example.com")
+	t.Setenv("PGPASSWORD", "secret")
+	t.Setenv("DATABASE_URL", "postgres://prod")
+	t.Setenv("MY_CUSTOM_DSN", "postgres://custom")
+	env := sanitizedChildEnv("MY_CUSTOM_DSN", "PLOTHOLE_PG_ADMIN_DSN=postgres://admin")
+	var hasAdmin bool
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(k, "PG") || k == "DATABASE_URL" || k == "MY_CUSTOM_DSN" {
+			t.Fatalf("leaked forbidden env var %q in child env", k)
+		}
+		if kv == "PLOTHOLE_PG_ADMIN_DSN=postgres://admin" {
+			hasAdmin = true
+		}
+	}
+	if !hasAdmin {
+		t.Fatalf("missing PLOTHOLE_PG_ADMIN_DSN in sanitized child env")
+	}
+}

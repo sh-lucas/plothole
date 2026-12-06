@@ -174,3 +174,63 @@ func TestUUIDItems(t *testing.T) {
 		t.Log(rep)
 	}
 }
+
+// TestPGBank runs check on testdata/pg_bank against a real PostgreSQL instance (PLOTHOLE_PG_DSN).
+// It verifies Postgres schema introspection (UUID, ENUM, BOOLEAN, BIGSERIAL), deterministic UUIDs,
+// sequential reachable bug (Refund), transition bug via pre.account (Reopen), intra-tx race bug
+// (WithdrawUnsafe ‖ WithdrawUnsafe), and lock-serialized WithdrawSafe via pg_blocking_pids.
+func TestPGBank(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a harness")
+	}
+	if os.Getenv("PLOTHOLE_PG_DSN") == "" {
+		t.Skip("PLOTHOLE_PG_DSN not set")
+	}
+	bin := buildPlothole(t)
+	pgCfg := filepath.Join("..", "..", "testdata", "pg_bank", "plothole.yaml")
+	rep, errOut, code := runPlothole(bin, "check", "-c", pgCfg)
+	if code != 1 {
+		t.Fatalf("check exit = %d, want 1 (violations + race expected)\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
+	}
+	for _, want := range []string{
+		"VIOLATED (reachable)  balance_matches_ledger",
+		"  by bank.Service.Refund",
+		"VIOLATED (reachable)  closed_is_final",
+		"  by bank.Service.Reopen",
+		"RACE  balance_matches_ledger — A=bank.Service.WithdrawUnsafe ‖ B=bank.Service.WithdrawUnsafe",
+		"HOLDS (in scope)  balance_not_negative",
+	} {
+		if !strings.Contains(rep, want) {
+			t.Errorf("report lacks %q", want)
+		}
+	}
+	for _, bad := range []string{
+		"RACE  balance_matches_ledger — A=bank.Service.WithdrawSafe ‖ B=bank.Service.WithdrawSafe",
+		"by bank.Service.WithdrawUnsafe —",
+		"by bank.Service.WithdrawSafe —",
+		"by bank.Service.Deposit —",
+		"RACE  closed_is_final",
+		"seed errors:",
+		"HARNESS ERROR",
+	} {
+		if strings.Contains(rep, bad) {
+			t.Errorf("report has %q", bad)
+		}
+	}
+	if t.Failed() {
+		t.Log(rep)
+	}
+
+	// Checking only a holding invariant must exit 0 and emit valid JSON.
+	jsonOut, errOut, code := runPlothole(bin, "check", "-c", pgCfg, "-only", "balance_not_negative", "-format", "json")
+	if code != 0 {
+		t.Fatalf("holding check exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, jsonOut, errOut)
+	}
+	var parsed plothole.Report
+	if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil {
+		t.Fatalf("invalid JSON stdout: %v\n%s", err, jsonOut)
+	}
+	if parsed.Failed || len(parsed.Violations) != 0 || len(parsed.Races) != 0 || len(parsed.Holds) != 1 || parsed.Holds[0].Invariant != "balance_not_negative" {
+		t.Fatalf("unexpected JSON report for holding invariant: %+v", parsed)
+	}
+}
