@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"go/constant"
 	"go/types"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -13,15 +14,19 @@ import (
 // inputGen proposes argument values from types: ids that exist in the pre-states, the
 // constants of named types, the domain values the entry mentions, both booleans.
 type inputGen struct {
-	schema     *Schema
-	entry      *Entry
-	root       string
-	explicit   map[string][][]any
-	domainVals map[string]bool // every CHECK IN / configured domain value of the schema
-	strs       []string        // per entry: domain values mentioned by the entry's code
-	now        string
-	consts     []*types.Const      // module string constants reachable from the entry
-	colDomain  map[string][]string // snake_case column name -> CHECK IN / configured values (text columns)
+	schema       *Schema
+	entry        *Entry
+	root         string
+	explicit     map[string][][]any
+	domainVals   map[string]bool // CHECK IN / configured domain values of touched tables
+	strs         []string        // per entry: domain values mentioned by the entry's code
+	now          string
+	clockEnabled bool
+	consts       []*types.Const      // module string constants reachable from the entry
+	colDomain    map[string][]string // snake_case column name -> CHECK IN / configured values (text columns)
+	genNamed     []*types.Named
+	sqlDBT       types.Type
+	pgxPoolT     types.Type
 }
 
 func snake(s string) string {
@@ -43,6 +48,9 @@ func snake(s string) string {
 func (ig *inputGen) alts(t types.Type, depth int) []any {
 	t = types.Unalias(t)
 	if isNamedT(t, "time", "Time") {
+		if ig.clockEnabled {
+			return []any{map[string]any{"$now": true}}
+		}
 		return []any{ig.now}
 	}
 	if depth > 5 {
@@ -195,12 +203,18 @@ func (ig *inputGen) actions(e *Entry, limit int) [][]json.RawMessage {
 			return out
 		}
 	}
+	if e.HTTP != nil {
+		return ig.httpActions(e, limit)
+	}
 	sig := e.Method.Type().(*types.Signature)
 	var params [][]any
 	for i := 0; i < sig.Params().Len(); i++ {
 		p := sig.Params().At(i)
 		pt := p.Type()
 		if i == 0 && isContext(pt) {
+			continue
+		}
+		if e.Recv == nil && isPkgFuncDBParam(pt, ig.genNamed, ig.sqlDBT, ig.pgxPoolT) {
 			continue
 		}
 		params = append(params, ig.altsFor(p.Name(), pt, 0))
@@ -284,6 +298,18 @@ func newInputGen(s *Schema, e *Entry, consts []*types.Const, colValues map[strin
 			ig.consts = append(ig.consts, c)
 		}
 	}
+	touched := map[string]bool{}
+	if e != nil {
+		for _, t := range e.WriteTableList() {
+			touched[t] = true
+		}
+		for _, t := range e.ReadTableList() {
+			touched[t] = true
+		}
+	}
+	scopeTable := func(tname string) bool {
+		return len(touched) == 0 || touched[tname]
+	}
 	if len(colValues) > 0 {
 		keys := make([]string, 0, len(colValues))
 		for k := range colValues {
@@ -291,8 +317,8 @@ func newInputGen(s *Schema, e *Entry, consts []*types.Const, colValues map[strin
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			_, col, ok := strings.Cut(strings.ToLower(k), ".")
-			if !ok {
+			tbl, col, ok := strings.Cut(strings.ToLower(k), ".")
+			if !ok || !scopeTable(tbl) {
 				continue
 			}
 			vs := colValues[k]
@@ -308,6 +334,9 @@ func newInputGen(s *Schema, e *Entry, consts []*types.Const, colValues map[strin
 	}
 	if s != nil {
 		for _, name := range s.Order {
+			if !scopeTable(name) {
+				continue
+			}
 			t := s.Tables[name]
 			for _, c := range t.Columns {
 				if len(c.Domain) > 0 && c.IsTextLike() && ig.colDomain[c.Name] == nil {
@@ -707,4 +736,211 @@ func isPlainInt(t types.Type) bool {
 	}
 	b, ok := t.Underlying().(*types.Basic)
 	return ok && b.Info()&types.IsInteger != 0
+}
+
+func jsonFieldName(st *types.Struct, i int) (string, bool) {
+	f := st.Field(i)
+	if !f.Exported() {
+		return "", false
+	}
+	if jv, ok := reflect.StructTag(st.Tag(i)).Lookup("json"); ok {
+		name, _, _ := strings.Cut(jv, ",")
+		if name == "-" {
+			return "", false
+		}
+		if name != "" {
+			return name, true
+		}
+	}
+	return f.Name(), true
+}
+
+// inferHTTPPathParam resolves a path parameter like {id} or {local_subject} to live column
+// values ($id placeholders) from tables touched by the HTTP handler.
+func (ig *inputGen) inferHTTPPathParam(param string) []any {
+	sn := snake(param)
+	if ig.schema != nil && ig.entry != nil {
+		// For generic ID params ({id}, {order_id}, {uuid}), use ID-table scoring first so
+		// /orders/{id} resolves to orders.id rather than an alphabetically earlier audit table.
+		if isIDName(param) {
+			if tab, col, ok := ig.inferIDTable(param, types.Typ[types.String]); ok {
+				return []any{
+					map[string]any{"$id": tab, "col": col, "i": 0},
+					map[string]any{"$id": tab, "col": col, "i": 1},
+				}
+			}
+			if tab, col, ok := ig.inferIDTable(param, types.Typ[types.Int64]); ok {
+				return []any{
+					map[string]any{"$id": tab, "col": col, "i": 0},
+					map[string]any{"$id": tab, "col": col, "i": 1},
+				}
+			}
+		}
+		// Direct column name match in tables read or written by this handler (e.g. local_subject).
+		seen := map[string]bool{}
+		var tables []string
+		for _, t := range append(ig.entry.WriteTableList(), ig.entry.ReadTableList()...) {
+			if !seen[t] {
+				seen[t] = true
+				tables = append(tables, t)
+			}
+		}
+		sort.Strings(tables)
+		for _, tname := range tables {
+			tb := ig.schema.Tables[tname]
+			if tb == nil || tb.View {
+				continue
+			}
+			if c := tb.ByName[sn]; c != nil {
+				return []any{
+					map[string]any{"$id": tb.Name, "col": c.Name, "i": 0},
+					map[string]any{"$id": tb.Name, "col": c.Name, "i": 1},
+				}
+			}
+		}
+	}
+	return ig.altsFor(param, types.Typ[types.String], 0)
+}
+
+func (ig *inputGen) jsonBodyAlts(t types.Type, depth int) []any {
+	if t == nil {
+		return []any{nil}
+	}
+	st, ok := types.Unalias(t).Underlying().(*types.Struct)
+	if !ok {
+		return ig.alts(t, depth)
+	}
+	def := map[string]any{}
+	type fa struct {
+		key  string
+		vals []any
+	}
+	var fieldAlts []fa
+	for i := 0; i < st.NumFields(); i++ {
+		key, keep := jsonFieldName(st, i)
+		if !keep {
+			continue
+		}
+		f := st.Field(i)
+		ft := types.Unalias(f.Type())
+		var a []any
+		// For pointer-to-scalar in JSON PATCH/PUT bodies (e.g. Email *string), prefer non-nil first so
+		// the default body actually supplies a value instead of sending all-nil (400 invalid_request).
+		if p, isPtr := ft.(*types.Pointer); isPtr {
+			inner := ig.altsFor(f.Name(), p.Elem(), depth+1)
+			a = append([]any{inner[0]}, nil)
+			if len(inner) > 1 {
+				a = append(a, inner[1:]...)
+			}
+		} else {
+			a = ig.altsFor(f.Name(), ft, depth+1)
+		}
+		if len(a) == 0 {
+			continue
+		}
+		def[key] = a[0]
+		if len(a) > 1 {
+			fieldAlts = append(fieldAlts, fa{key: key, vals: a[1:]})
+		}
+	}
+	out := []any{def}
+	for _, x := range fieldAlts {
+		for _, v := range x.vals {
+			m := map[string]any{}
+			for k, val := range def {
+				m[k] = val
+			}
+			m[x.key] = v
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// httpActions returns 3-element JSON tuples [pathMap, queryMap, bodyObj] for a net/http handler.
+func (ig *inputGen) httpActions(e *Entry, limit int) [][]json.RawMessage {
+	meta := e.HTTP
+	// Build pathMap alternatives.
+	pathMaps := []any{map[string]any{}}
+	if len(meta.PathParams) > 0 {
+		def := map[string]any{}
+		type pa struct {
+			name string
+			vals []any
+		}
+		var alts []pa
+		for _, p := range meta.PathParams {
+			vs := ig.inferHTTPPathParam(p)
+			def[p] = vs[0]
+			if len(vs) > 1 {
+				alts = append(alts, pa{name: p, vals: vs[1:]})
+			}
+		}
+		pathMaps = []any{def}
+		for _, a := range alts {
+			for _, v := range a.vals {
+				m := map[string]any{}
+				for k, val := range def {
+					m[k] = val
+				}
+				m[a.name] = v
+				pathMaps = append(pathMaps, m)
+			}
+		}
+	}
+	// Build queryMap alternatives.
+	queryMaps := []any{map[string]any{}}
+	if len(meta.QueryParams) > 0 {
+		def := map[string]any{}
+		for _, q := range meta.QueryParams {
+			vs := ig.altsFor(q, types.Typ[types.String], 0)
+			if len(vs) > 0 {
+				def[q] = vs[0]
+			}
+		}
+		queryMaps = []any{def, map[string]any{}}
+	}
+	// Build body alternatives.
+	bodies := []any{nil}
+	if meta.BodyType != nil {
+		bodies = ig.jsonBodyAlts(meta.BodyType, 1)
+	}
+	params := [][]any{pathMaps, queryMaps, bodies}
+	total := len(pathMaps) * len(queryMaps) * len(bodies)
+	var combos [][]any
+	if total <= limit {
+		combos = [][]any{{}}
+		for _, p := range params {
+			var next [][]any
+			for _, c := range combos {
+				for _, v := range p {
+					next = append(next, append(append([]any(nil), c...), v))
+				}
+			}
+			combos = next
+		}
+	} else {
+		def := []any{pathMaps[0], queryMaps[0], bodies[0]}
+		combos = [][]any{def}
+		for i, p := range params {
+			for _, v := range p[1:] {
+				c := append([]any(nil), def...)
+				c[i] = v
+				combos = append(combos, c)
+			}
+		}
+		if len(combos) > limit {
+			combos = combos[:limit]
+		}
+	}
+	var out [][]json.RawMessage
+	for _, c := range combos {
+		var args []json.RawMessage
+		for _, v := range c {
+			b, _ := json.Marshal(v)
+			args = append(args, b)
+		}
+		out = append(out, args)
+	}
+	return out
 }

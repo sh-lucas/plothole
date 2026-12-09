@@ -1358,3 +1358,520 @@ func TestCodegenWiresClockToContext(t *testing.T) {
 		t.Fatalf("expected generated wrapper to wire Service.Now to zzplothole.Now(ctx)")
 	}
 }
+
+func TestAnalyzeEmitInterfaceQuerier(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module example.com/ifaceapp\n\ngo 1.27\n",
+		"sqlc.yaml": `version: "2"
+sql:
+  - engine: sqlite
+    queries: db/queries.sql
+    schema: db/schema.sql
+    gen:
+      go:
+        package: db
+        out: internal/db
+        emit_interface: true
+`,
+		"db/schema.sql": `CREATE TABLE item (
+  id INTEGER PRIMARY KEY,
+  status TEXT NOT NULL CHECK (status IN ('open', 'closed'))
+);
+`,
+		"db/queries.sql": `-- name: UpdateItemStatus :exec
+UPDATE item SET status = ? WHERE id = ?;
+`,
+		"internal/db/db.go": `package db
+
+import "context"
+import "database/sql"
+
+type DBTX interface {
+	ExecContext(context.Context, string, ...interface{}) (sql.Result, error)
+}
+
+type Querier interface {
+	UpdateItemStatus(ctx context.Context, status string, id int64) error
+}
+
+type Queries struct{ db DBTX }
+
+func New(db DBTX) *Queries { return &Queries{db: db} }
+
+func (q *Queries) UpdateItemStatus(ctx context.Context, status string, id int64) error {
+	_, err := q.db.ExecContext(ctx, "UPDATE item SET status = ? WHERE id = ?", status, id)
+	return err
+}
+
+var _ Querier = (*Queries)(nil)
+`,
+		"svc/svc.go": `package svc
+
+import (
+	"context"
+	"example.com/ifaceapp/internal/db"
+)
+
+type Service struct {
+	q db.Querier
+}
+
+func NewService(q db.Querier) *Service { return &Service{q: q} }
+
+func (s *Service) Close(ctx context.Context, id int64) error {
+	return s.q.UpdateItemStatus(ctx, "closed", id)
+}
+`,
+	}
+	for rel, content := range files {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := LoadProject(dir)
+	if err != nil {
+		t.Fatalf("LoadProject: %v", err)
+	}
+	a, err := Analyze(p)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	var found *Entry
+	for _, e := range a.Entries {
+		if e.Key == "svc.Service.Close" {
+			found = e
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected svc.Service.Close to be discovered through db.Querier interface; entries=%v", entryKeys(a.Entries))
+	}
+	if !found.WritesTable("item") {
+		t.Fatalf("expected svc.Service.Close to write table item, writes=%v", found.Writes)
+	}
+	h, err := a.generate(t.TempDir(), []*Entry{found}, "sqlite")
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	if len(h.entries) != 1 || len(h.unwired) != 0 {
+		t.Fatalf("expected svc.Service.Close wired cleanly via db.Querier; wired=%d unwired=%v", len(h.entries), h.unwired)
+	}
+}
+
+func TestAnalyzePackageLevelFunctions(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module example.com/pkgfn\n\ngo 1.27\n",
+		"sqlc.yaml": `version: "2"
+sql:
+  - engine: sqlite
+    queries: db/queries.sql
+    schema: db/schema.sql
+    gen:
+      go:
+        package: db
+        out: internal/db
+`,
+		"db/schema.sql": `CREATE TABLE policy (
+  id INTEGER PRIMARY KEY,
+  status TEXT NOT NULL CHECK (status IN ('active', 'expired'))
+);
+`,
+		"db/queries.sql": `-- name: MarkExpired :exec
+UPDATE policy SET status = 'expired' WHERE id = ?;
+`,
+		"internal/db/db.go": `package db
+
+import "context"
+import "database/sql"
+
+type Queries struct{ db *sql.DB }
+
+func New(db *sql.DB) *Queries { return &Queries{db: db} }
+
+func (q *Queries) MarkExpired(ctx context.Context, id int64) error {
+	_, err := q.db.ExecContext(ctx, "UPDATE policy SET status = 'expired' WHERE id = ?", id)
+	return err
+}
+`,
+		"jobs/expire.go": `package jobs
+
+import (
+	"context"
+	"database/sql"
+	"time"
+	"example.com/pkgfn/internal/db"
+)
+
+func Expire(ctx context.Context, conn *sql.DB, now time.Time) (int, error) {
+	if err := db.New(conn).MarkExpired(ctx, 1); err != nil {
+		return 0, err
+	}
+	return 1, nil
+}
+`,
+	}
+	for rel, content := range files {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := LoadProject(dir)
+	if err != nil {
+		t.Fatalf("LoadProject: %v", err)
+	}
+	a, err := Analyze(p)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	var found *Entry
+	for _, e := range a.Entries {
+		if e.Key == "jobs.Expire" {
+			found = e
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected package-level function jobs.Expire to be discovered; entries=%v", entryKeys(a.Entries))
+	}
+	if !found.WritesTable("policy") {
+		t.Fatalf("expected jobs.Expire to write policy")
+	}
+	h, err := a.generate(t.TempDir(), []*Entry{found}, "sqlite")
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	if len(h.entries) != 1 || len(h.unwired) != 0 {
+		t.Fatalf("expected jobs.Expire wired cleanly; wired=%d unwired=%v", len(h.entries), h.unwired)
+	}
+	// Verify generated wrapper passes db handle and clock/args directly.
+	var genSrc string
+	for _, lp := range h.overlay {
+		if strings.HasSuffix(lp, "jobs.go") {
+			b, _ := os.ReadFile(lp)
+			genSrc = string(b)
+		}
+	}
+	if !strings.Contains(genSrc, "Expire(") {
+		t.Fatalf("expected wrapper calling Expire(...), got:\n%s", genSrc)
+	}
+}
+
+func TestSeedGenFormatCheckAndUniqueFill(t *testing.T) {
+	// Models cn-raven's CHECK constraints on cpf, email, and phone in both cone and catalog roles.
+	schemaSQL := `
+CREATE TABLE users (
+  id TEXT PRIMARY KEY,
+  cpf TEXT NOT NULL UNIQUE CHECK (length(cpf) = 11 AND cpf GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'),
+  email TEXT NOT NULL UNIQUE CHECK (email LIKE '%@%.%'),
+  phone TEXT NOT NULL DEFAULT '' CHECK (phone = '' OR phone GLOB '+[1-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*'),
+  active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
+);
+CREATE TABLE service_profiles (
+  user_id TEXT NOT NULL REFERENCES users(id),
+  client_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+  PRIMARY KEY (user_id, client_id)
+);
+`
+	s, db, err := LoadSchema([]string{schemaSQL})
+	if err != nil {
+		t.Fatalf("LoadSchema: %v", err)
+	}
+	defer db.Close()
+
+	// Case 1: users is a catalog table (referenced by cone table service_profiles) with 2+ unique rows.
+	invsCatalog := []*Invariant{{
+		Name: "no_revoked",
+		SQL:  "SELECT user_id FROM service_profiles WHERE status = 'revoked'",
+		Refs: Refs("SELECT user_id FROM service_profiles WHERE status = 'revoked'"),
+	}}
+	sg := &SeedGen{S: s, Invs: invsCatalog, Now: "2026-01-01 00:00:00", MaxChildren: 2, MaxSeeds: 100, MaxCand: 10000}
+	seeds, _, err := sg.Generate(db)
+	if err != nil {
+		t.Fatalf("Generate (users as catalog): %v", err)
+	}
+	if len(seeds) == 0 {
+		t.Fatalf("expected >0 seeds when users has regex/format CHECK constraints")
+	}
+
+	// Case 2: users is itself in the cone.
+	s2, db2, err := LoadSchema([]string{schemaSQL})
+	if err != nil {
+		t.Fatalf("LoadSchema 2: %v", err)
+	}
+	defer db2.Close()
+	invsCone := []*Invariant{{
+		Name: "inactive_profile",
+		SQL:  "SELECT u.id FROM users u JOIN service_profiles p ON p.user_id = u.id WHERE u.active = 0 AND p.status = 'active'",
+		Refs: Refs("SELECT u.id FROM users u JOIN service_profiles p ON p.user_id = u.id WHERE u.active = 0 AND p.status = 'active'"),
+	}}
+	sg2 := &SeedGen{S: s2, Invs: invsCone, Now: "2026-01-01 00:00:00", MaxChildren: 2, MaxSeeds: 100, MaxCand: 10000}
+	seeds2, _, err := sg2.Generate(db2)
+	if err != nil {
+		t.Fatalf("Generate (users in cone): %v", err)
+	}
+	if len(seeds2) == 0 {
+		t.Fatalf("expected >0 legal seeds when users is in cone with format CHECK constraints")
+	}
+}
+
+func TestInputGenColDomainScopedToEntry(t *testing.T) {
+	s, db, err := LoadSchema([]string{`
+		CREATE TABLE instalador (
+			id INTEGER PRIMARY KEY,
+			etapa TEXT NOT NULL CHECK (etapa IN ('sem_cidades', 'ativo'))
+		);
+		CREATE TABLE ciclo (
+			id INTEGER PRIMARY KEY,
+			aba TEXT NOT NULL CHECK (aba IN ('conferencia', 'pagamento'))
+		);
+	`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Entry only touches ciclo, NOT instalador.
+	entry := &Entry{
+		Key:       "ciclos.Service.Check",
+		Writes:    map[string]*Query{"q1": {DML: &DML{Kind: "UPDATE", Table: "ciclo"}}},
+		Reads:     map[string]*Query{"q2": {Reads: []string{"ciclo"}}},
+		StrConsts: map[string]bool{"conferencia": true, "pagamento": true},
+	}
+	ig := newInputGen(s, entry, nil, nil, nil, "ciclo")
+	// Even for a generic string parameter (not matching column name 'etapa'), unrelated domain values must not leak.
+	for _, v := range ig.strs {
+		if v == "sem_cidades" || v == "ativo" {
+			t.Fatalf("unrelated table domain value %q leaked into ig.strs: %v", v, ig.strs)
+		}
+	}
+	// And for a column name only present on an unrelated table (etapa), colDomain must not leak it.
+	if dom := ig.colDomain["etapa"]; len(dom) > 0 {
+		t.Fatalf("unrelated table column 'etapa' leaked into colDomain: %v", dom)
+	}
+}
+
+func TestHarnessCommonSQLAndOverlap(t *testing.T) {
+	if !hasImplicitSideEffects([]string{"CREATE TABLE a (id INT); CREATE TRIGGER tr AFTER DELETE ON a BEGIN SELECT 1; END;"}) {
+		t.Fatalf("expected CREATE TRIGGER to disable race pruning")
+	}
+	if !hasImplicitSideEffects([]string{"CREATE TABLE b (id INT REFERENCES a(id) ON DELETE CASCADE);"}) {
+		t.Fatalf("expected ON DELETE CASCADE to disable race pruning")
+	}
+	if hasImplicitSideEffects([]string{"CREATE TABLE a (id INT PRIMARY KEY); CREATE TABLE b (id INT REFERENCES a(id));"}) {
+		t.Fatalf("expected plain FK without cascade/trigger to allow race pruning")
+	}
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module commontest\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	commonFile := `package commontest
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"log/slog"
+	"os"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const plotholePlanFile = ""
+
+type plotholeDumpData = []string
+type plotholeEnv struct {
+	clockBase time.Time
+	clockStep time.Duration
+}
+
+func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) { return &plotholeEnv{}, func() {} }
+func (env *plotholeEnv) defaultWorkers() int                                  { return 1 }
+func (env *plotholeEnv) maxYields() int                                       { return 1 }
+func (env *plotholeEnv) loadSeed(*testing.T, plotholeSeed) (plotholeSeedLoad, string) {
+	return plotholeSeedLoad{}, ""
+}
+func (env *plotholeEnv) run(int, plotholeJob, bool) plotholeJobResult            { return plotholeJobResult{} }
+func (env *plotholeEnv) runIdem(int, plotholeIdemJob) (plotholeOut, bool, bool)  { return plotholeOut{}, false, false }
+func (env *plotholeEnv) runPair(int, *plotholeNode, int, int, int) (plotholeOut, bool) {
+	return plotholeOut{}, false
+}
+` + commonRuntimeSrc
+
+	if err := os.WriteFile(filepath.Join(dir, "common.go"), []byte(commonFile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testSrc := `package commontest
+
+import "testing"
+
+func TestCommonRuntimeHelpers(t *testing.T) {
+	// 1. Overlap checks
+	a := plotholeAction{WriteTables: []string{"orders"}, ReadTables: []string{"orders"}}
+	b := plotholeAction{WriteTables: []string{"catalog"}, ReadTables: []string{"catalog"}}
+	c := plotholeAction{WriteTables: []string{"payment"}, ReadTables: []string{"orders"}}
+	if plotholeActionsOverlap(a, b) {
+		t.Fatalf("expected disjoint actions (orders vs catalog) not to overlap")
+	}
+	if !plotholeActionsOverlap(a, c) {
+		t.Fatalf("expected write/read overlap on orders")
+	}
+	if !plotholeActionsOverlap(a, a) {
+		t.Fatalf("expected self-overlap on orders")
+	}
+
+	// 2. Auto-updated columns
+	if !plotholeIsAutoUpdatedCol("editado_em") || !plotholeIsAutoUpdatedCol("updated_at") {
+		t.Fatalf("expected editado_em and updated_at to be recognized as auto-updated")
+	}
+
+	// 3. SQL statement classifier soundness (block comments, multi-stmt, DDL/PRAGMA/CALL, PG impure calls)
+	cases := []struct {
+		name     string
+		sql      string
+		isPG     bool
+		wantKind string
+		wantMayW bool
+	}{
+		{"plain_select_sqlite", "SELECT id FROM account WHERE id = ?", false, "read", false},
+		{"plain_select_pg", "-- name: GetAccount :one\nSELECT COALESCE(SUM(amount), 0), COUNT(*) FROM ledger WHERE account_id = $1;", true, "read", false},
+		{"select_with_lower_any_pg", "SELECT id FROM users WHERE lower(email) = lower($1) AND id = ANY($2::uuid[]) FOR UPDATE", true, "read", false},
+		{"select_pure_cte_pg", "WITH x AS (SELECT id FROM account WHERE status = 'open') SELECT COUNT(*) FROM x", true, "read", false},
+		{"block_comment_update_sqlite", "/* leading comment */ UPDATE account SET balance = 0 WHERE id = 1", false, "write", true},
+		{"nested_block_comment_update_pg", "/* outer /* inner */ still */ UPDATE account SET balance = 0", true, "write", true},
+		{"multi_stmt_write_sqlite", "SELECT 1; UPDATE account SET balance = 0", false, "write", true},
+		{"multi_stmt_write_pg", "SELECT 1; DELETE FROM account", true, "write", true},
+		{"semicolon_in_string_lit_pg", "SELECT 'a; UPDATE x SET y=1' FROM account WHERE id = $1", true, "read", false},
+		{"pragma_sqlite", "PRAGMA foreign_keys = OFF", false, "other", true},
+		{"ddl_create_pg", "CREATE TEMP TABLE t (id int)", true, "write", true},
+		{"call_proc_pg", "CALL debit_account($1, $2)", true, "write", true},
+		{"do_block_pg", "DO $$ BEGIN PERFORM 1; END $$;", true, "write", true},
+		{"set_session_pg", "SET LOCAL lock_timeout = '1s'", true, "other", true},
+		{"pg_writing_func", "SELECT my_mutating_func($1)", true, "read", true},
+		{"pg_nextval", "SELECT nextval('account_id_seq')", true, "read", true},
+		{"pg_schema_qualified_func", "SELECT public.count(id) FROM account", true, "read", true},
+		{"pg_catalog_pure_func", "SELECT pg_catalog.lower(email) FROM users", true, "read", false},
+		{"with_insert_pg", "WITH ins AS (INSERT INTO ledger (amount) VALUES ($1) RETURNING id) SELECT id FROM ins", true, "write", true},
+		{"begin_tx", "BEGIN ISOLATION LEVEL SERIALIZABLE", true, "begin", false},
+		{"commit_tx", "COMMIT", true, "commit", false},
+		{"rollback_tx", "ROLLBACK", true, "rollback", false},
+		{"savepoint_tx", "ROLLBACK TO SAVEPOINT sp1", true, "savepoint", false},
+	}
+	for _, tc := range cases {
+		kind, _, mayW := plotholeStmtKind(tc.sql, tc.isPG)
+		if kind != tc.wantKind || mayW != tc.wantMayW {
+			t.Errorf("%s: plotholeStmtKind(%q, pg=%v) = (%q, mayWrite=%v), want (%q, mayWrite=%v)",
+				tc.name, tc.sql, tc.isPG, kind, mayW, tc.wantKind, tc.wantMayW)
+		}
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "common_test.go"), []byte(testSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("go", "test", "-v", "-run", "^TestCommonRuntimeHelpers$", ".")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("common runtime template test failed: %v\n%s", err, out)
+	}
+}
+
+func TestSQLParseCTEUpdateSkipLocked(t *testing.T) {
+	q := `
+WITH next_job AS (
+	SELECT id FROM job WHERE status = 'queued' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
+)
+UPDATE job SET status = 'running', attempts = attempts + 1
+FROM next_job
+WHERE job.id = next_job.id
+RETURNING job.id;`
+	d, reads := ParseStatement(q)
+	if d == nil || d.Kind != "UPDATE" || d.Table != "job" {
+		t.Fatalf("expected UPDATE on job, got d=%+v reads=%v", d, reads)
+	}
+	cols := d.Columns()
+	if len(cols) != 2 || cols[0] != "status" || cols[1] != "attempts" {
+		t.Fatalf("unexpected updated columns: %v", cols)
+	}
+
+	// SELECT ... FOR UPDATE OF u, p must be parsed as a read, not an UPDATE on table "of".
+	selForUpd := `SELECT u.id FROM service_profiles p JOIN users u ON u.id = p.user_id WHERE p.client_id = $1 FOR UPDATE OF u, p;`
+	d2, reads2 := ParseStatement(selForUpd)
+	if d2 != nil {
+		t.Fatalf("expected nil DML for SELECT ... FOR UPDATE OF, got %+v", d2)
+	}
+	if len(reads2) != 2 {
+		t.Fatalf("expected 2 read tables, got %v", reads2)
+	}
+}
+
+func entryKeys(es []*Entry) []string {
+	out := make([]string, len(es))
+	for i, e := range es {
+		out[i] = e.Key
+	}
+	return out
+}
+
+func TestAnalyzeAndCodegenHTTPHandlers(t *testing.T) {
+	p, err := LoadProject(filepath.Join("..", "..", "testdata", "http_api"))
+	if err != nil {
+		t.Fatalf("LoadProject: %v", err)
+	}
+	a, err := Analyze(p)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	byKey := map[string]*Entry{}
+	for _, e := range a.Entries {
+		byKey[e.Key] = e
+	}
+	for _, want := range []string{
+		"api.Server.createProfile",
+		"api.Server.updateContacts",
+		"api.Server.verifyEmail",
+		"api.Server.revokeProfile",
+		"api.Server.touchProfile",
+	} {
+		e := byKey[want]
+		if e == nil {
+			t.Fatalf("missing HTTP handler entry %q; got %v", want, entryKeys(a.Entries))
+		}
+		if e.HTTP == nil {
+			t.Fatalf("expected HTTP metadata on %q", want)
+		}
+	}
+	upd := byKey["api.Server.updateContacts"]
+	if upd.HTTP.Method != "PUT" || !strings.Contains(upd.HTTP.Pattern, "{local_subject}") {
+		t.Fatalf("unexpected HTTP route for updateContacts: %+v", upd.HTTP)
+	}
+	if len(upd.HTTP.PathParams) != 1 || upd.HTTP.PathParams[0] != "local_subject" {
+		t.Fatalf("unexpected PathParams for updateContacts: %v", upd.HTTP.PathParams)
+	}
+	if upd.HTTP.BodyType == nil {
+		t.Fatalf("expected anonymous JSON body struct to be inferred for updateContacts through decode()")
+	}
+	h, err := a.generate(t.TempDir(), a.Entries, "sqlite")
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	if len(h.entries) != 5 || len(h.unwired) != 0 {
+		t.Fatalf("expected all 5 HTTP handlers wired cleanly; wired=%d unwired=%v", len(h.entries), h.unwired)
+	}
+}

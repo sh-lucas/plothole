@@ -52,6 +52,9 @@ type CheckOpts struct {
 	Stderr         io.Writer            // verbose progress destination (default: os.Stderr)
 }
 
+//go:embed templates/harness_common.go.txt
+var commonRuntimeSrc string
+
 //go:embed templates/harness_runtime.go.txt
 var runtimeSrc string
 
@@ -64,13 +67,14 @@ var registrySrc string
 const AdvanceClockEntry = "plothole.AdvanceClock"
 
 type plan struct {
-	Engine         string                          `json:"engine,omitempty"`
-	PGTemplateDB   string                          `json:"pg_template_db,omitempty"`
-	PGPrefix       string                          `json:"pg_prefix,omitempty"`
-	TopoTables     []string                        `json:"topo_tables,omitempty"`
-	TablePKs       map[string][]string             `json:"table_pks,omitempty"`
-	IntraTxRaces   bool                            `json:"intra_tx_races,omitempty"`
-	LockTimeout    string                          `json:"lock_timeout,omitempty"`
+	Engine           string                          `json:"engine,omitempty"`
+	PGTemplateDB     string                          `json:"pg_template_db,omitempty"`
+	PGPrefix         string                          `json:"pg_prefix,omitempty"`
+	TopoTables       []string                        `json:"topo_tables,omitempty"`
+	TablePKs         map[string][]string             `json:"table_pks,omitempty"`
+	IntraTxRaces     bool                            `json:"intra_tx_races,omitempty"`
+	DisableRacePrune bool                            `json:"disable_race_prune,omitempty"`
+	LockTimeout      string                          `json:"lock_timeout,omitempty"`
 	Schema         []string                        `json:"schema"`
 	Invariants     []planInv                       `json:"invariants"`
 	StateTables    map[string][]string             `json:"state_tables"`
@@ -107,9 +111,11 @@ type planInv struct {
 }
 
 type planAction struct {
-	Entry      string            `json:"entry"`
-	Args       []json.RawMessage `json:"args"`
-	Idempotent bool              `json:"idempotent,omitempty"`
+	Entry       string            `json:"entry"`
+	Args        []json.RawMessage `json:"args"`
+	Idempotent  bool              `json:"idempotent,omitempty"`
+	WriteTables []string          `json:"write_tables,omitempty"`
+	ReadTables  []string          `json:"read_tables,omitempty"`
 }
 
 // harness is everything generated for one check.
@@ -216,6 +222,46 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 			h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("context hook %s.PlotholeContext(ctx)", sp.Pkg.Path()))
 		}
 	}
+	for _, sp := range a.ModPkgs {
+		if sp.Pkg.Name() == "main" || dirs[sp.Pkg.Path()] == "" {
+			continue
+		}
+		fn, ok := sp.Pkg.Scope().Lookup("PlotholeRequest").(*types.Func)
+		if !ok {
+			continue
+		}
+		sig, ok := fn.Type().(*types.Signature)
+		if !ok || sig.TypeParams() != nil || sig.Results().Len() != 1 || !isHTTPRequest(sig.Results().At(0).Type()) {
+			continue
+		}
+		var call, note string
+		var needDB, needPG bool
+		switch {
+		case sig.Params().Len() == 2 && isHTTPRequest(sig.Params().At(0).Type()) && isSQLDB(sig.Params().At(1).Type()):
+			needDB, call, note = true, "PlotholeRequest(r, db)", "PlotholeRequest(r, db)"
+		case sig.Params().Len() == 2 && isHTTPRequest(sig.Params().At(0).Type()) && isPgxPool(sig.Params().At(1).Type()):
+			needPG, note = true, "PlotholeRequest(r, pool)"
+		case sig.Params().Len() == 1 && isHTTPRequest(sig.Params().At(0).Type()):
+			call, note = "PlotholeRequest(r)", "PlotholeRequest(r)"
+		default:
+			continue
+		}
+		g := genFor(sp.Pkg)
+		reg := g.alias(g.regPath(), "plothole")
+		httpPkg := g.alias("net/http", "http")
+		sqlPkg := g.alias("database/sql", "sql")
+		dbParam, pgParam := "_", "_"
+		if needDB {
+			dbParam = "db"
+		} else if needPG {
+			pgPkg := g.alias(pgxPoolPkg, "pgxpool")
+			pgParam = "pg"
+			call = fmt.Sprintf("PlotholeRequest(r, pg.(*%s.Pool))", pgPkg)
+		}
+		fmt.Fprintf(bodies[sp.Pkg], "\t%s.RegisterReq(%q, func(r *%s.Request, %s *%s.DB, %s any) *%s.Request {\n\t\treturn %s\n\t})\n",
+			reg, "zz_req:"+sp.Pkg.Path(), httpPkg, dbParam, sqlPkg, pgParam, httpPkg, call)
+		h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("request hook %s.%s", sp.Pkg.Path(), note))
+	}
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		return nil, err
 	}
@@ -268,6 +314,7 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 		fmt.Fprintf(&rb, "\t_ %q\n", p)
 	}
 	fmt.Fprintf(&rb, ")\n\nconst plotholePlanFile = %q\n", filepath.Join(work, "plan.json"))
+	rb.WriteString(commonRuntimeSrc)
 	if engine == "postgres" {
 		rb.WriteString(pgRuntimeSrc)
 	} else {
@@ -593,11 +640,30 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 
 	// actions
 	var actions []planAction
+	var sqlDBT, pgxPoolT types.Type
+	if len(h.entries) > 0 {
+		cg := newCodeGen(a, h.entries[0].Pkg)
+		sqlDBT = cg.sqlDBType()
+		pgxPoolT = cg.pgxPoolType()
+	}
+	clockEnabled := clockStepDur > 0 && clockMaxSteps > 0
 	for _, e := range h.entries {
 		idem := isIdempotent(e.Key)
+		wTabs := e.WriteTableList()
+		rTabs := e.ReadTableList()
 		ig := newInputGen(schema, e, a.consts, colValues, o.ExplicitInputs, space.Root)
+		ig.clockEnabled = clockEnabled
+		ig.genNamed = a.genNamed
+		ig.sqlDBT = sqlDBT
+		ig.pgxPoolT = pgxPoolT
 		for _, args := range ig.actions(e, o.ArgVariants) {
-			actions = append(actions, planAction{Entry: e.Key, Args: args, Idempotent: idem})
+			actions = append(actions, planAction{
+				Entry:       e.Key,
+				Args:        args,
+				Idempotent:  idem,
+				WriteTables: wTabs,
+				ReadTables:  rTabs,
+			})
 		}
 	}
 	if len(seeds)*len(actions) > o.MaxRuns && len(actions) > 0 {
@@ -642,8 +708,9 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		}
 	}
 	pl := plan{
-		Engine:         engine,
-		MaxRows:        maxRows,
+		Engine:           engine,
+		DisableRacePrune: hasImplicitSideEffects(files),
+		MaxRows:          maxRows,
 		Schema:         files,
 		StateTables:    stateTables,
 		FocusTables:    focusTables,
@@ -934,6 +1001,22 @@ func InspectSeedsWithOpts(w io.Writer, a *Analysis, o CheckOpts) error {
 		}
 	}
 	return nil
+}
+
+var (
+	reSchemaTrigger = regexp.MustCompile(`(?i)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:CONSTRAINT\s+)?TRIGGER\b`)
+	reSchemaCascade = regexp.MustCompile(`(?i)\bON\s+(?:DELETE|UPDATE)\s+(?:CASCADE|SET\s+(?:NULL|DEFAULT))\b`)
+)
+
+// hasImplicitSideEffects reports whether the schema defines triggers or cascading FK actions
+// that can modify tables not listed in an entrypoint's static WriteTables/ReadTables.
+func hasImplicitSideEffects(schemaFiles []string) bool {
+	for _, sql := range schemaFiles {
+		if reSchemaTrigger.MatchString(sql) || reSchemaCascade.MatchString(sql) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Project) inserts() []*DML {

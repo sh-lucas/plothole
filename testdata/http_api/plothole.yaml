@@ -1,0 +1,23 @@
+version: 1
+module: .
+engine: sqlite
+invariants: invariants.sql
+state:
+  numeric_buckets:
+    profile.contact_version: [0, 1, 2]
+checks:
+  idempotency:
+    - ^api\.Server\.revokeProfile$
+    - ^api\.Server\.touchProfile$
+search:
+  workers: 4
+  reach_depth: 5
+  reach_states: 60
+  race_states: 0
+  no_legal: true
+policy:
+  fail_on:
+    - reachable
+    - idempotency
+output:
+  format: text

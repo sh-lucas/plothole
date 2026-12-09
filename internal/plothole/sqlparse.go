@@ -491,8 +491,30 @@ func tablesRead(ts []tok) []string {
 func ParseStatement(sql string) (*DML, []string) {
 	ts := tokenize(sql)
 	reads := tablesRead(ts)
-	start := untilTop(ts, 0, "insert", "update", "delete", "replace")
-	if start >= len(ts) {
+	if len(ts) == 0 || ts[0].is("select") {
+		return nil, reads
+	}
+	start := -1
+	depth := 0
+	for i := 0; i < len(ts); i++ {
+		if ts[i].k == "o" {
+			switch ts[i].v {
+			case "(":
+				depth++
+			case ")":
+				depth--
+			}
+			continue
+		}
+		if depth == 0 && (ts[i].is("insert") || ts[i].is("update") || ts[i].is("delete") || ts[i].is("replace")) {
+			if ts[i].is("update") && i > 0 && ts[i-1].is("for") {
+				continue
+			}
+			start = i
+			break
+		}
+	}
+	if start < 0 {
 		// Handle data-modifying CTEs like: WITH upd AS (UPDATE t SET ... RETURNING *) SELECT ...
 		if len(ts) > 0 && ts[0].is("with") {
 			for i := 1; i < len(ts); i++ {

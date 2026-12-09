@@ -220,6 +220,13 @@ func (g *codeGen) typeHasDB(t types.Type, seen map[string]bool) bool {
 	if g.isDBParamType(t) {
 		return true
 	}
+	if u, ok := t.Underlying().(*types.Interface); ok && u.NumMethods() > 0 {
+		for _, gn := range g.a.genNamed {
+			if types.Implements(gn, u) || types.Implements(types.NewPointer(gn), u) {
+				return true
+			}
+		}
+	}
 	if p, ok := t.(*types.Pointer); ok {
 		return g.typeHasDB(p.Elem(), seen)
 	}
@@ -325,26 +332,34 @@ func (g *codeGen) resolve(t types.Type, depth int) (res, bool) {
 	return res{expr: "*new(" + g.typeStr(t) + ")"}, true
 }
 
-// implementers lists module types (value or pointer) implementing iface, safest first.
+// implementers lists module and sqlc-generated types (value or pointer) implementing iface, safest first.
 func (g *codeGen) implementers(iface *types.Interface) []types.Type {
 	type cand struct {
 		t    types.Type
 		safe bool
+		gen  bool
 		name string
 	}
 	var cs []cand
-	for _, n := range g.a.modNamed {
-		if n.TypeParams() != nil || !g.objOK(n.Obj()) {
-			continue
-		}
-		for _, t := range []types.Type{n, types.NewPointer(n)} {
-			if types.Implements(t, iface) {
-				cs = append(cs, cand{t, safeImpl.MatchString(n.Obj().Name()), n.Obj().Pkg().Path() + "." + n.Obj().Name()})
-				break
+	add := func(list []*types.Named, isGen bool) {
+		for _, n := range list {
+			if n.TypeParams() != nil || !g.objOK(n.Obj()) {
+				continue
+			}
+			for _, t := range []types.Type{n, types.NewPointer(n)} {
+				if types.Implements(t, iface) {
+					cs = append(cs, cand{t, safeImpl.MatchString(n.Obj().Name()), isGen, n.Obj().Pkg().Path() + "." + n.Obj().Name()})
+					break
+				}
 			}
 		}
 	}
+	add(g.a.genNamed, true)
+	add(g.a.modNamed, false)
 	sort.SliceStable(cs, func(i, j int) bool {
+		if cs[i].gen != cs[j].gen {
+			return !cs[i].gen // prefer module implementations over sqlc-generated types
+		}
 		if cs[i].safe != cs[j].safe {
 			return cs[i].safe
 		}
@@ -678,25 +693,44 @@ func (g *codeGen) keyExpr(k ctxKey) (string, bool) {
 	return g.typeStr(k.Key) + "(" + k.Const.ExactString() + ")", true
 }
 
-// entryWrapper is the registration of one entrypoint.
+// entryWrapper is the registration of one entrypoint (method on a receiver, package-level function,
+// or net/http HandlerFunc).
 func (g *codeGen) entryWrapper(e *Entry) (string, error) {
+	if e.HTTP != nil {
+		return g.httpEntryWrapper(e)
+	}
 	sig := e.Method.Type().(*types.Signature)
 	reg := g.alias(g.regPath(), "plothole")
-	rr, ok := g.resolve(types.NewPointer(e.Recv), 0)
-	if !ok || rr.expr == "nil" {
-		return "", fmt.Errorf("cannot build receiver %s", e.Recv.Obj().Name())
-	}
-	if !rr.db && !rr.override && g.typeHasDB(e.Recv, map[string]bool{}) {
-		return "", fmt.Errorf("receiver %s wired without database handle (define PlotholeNew%s to override)", e.Recv.Obj().Name(), e.Recv.Obj().Name())
+	var rr res
+	if e.Recv != nil {
+		var ok bool
+		rr, ok = g.resolve(types.NewPointer(e.Recv), 0)
+		if !ok || rr.expr == "nil" {
+			return "", fmt.Errorf("cannot build receiver %s", e.Recv.Obj().Name())
+		}
+		if !rr.db && !rr.override && g.typeHasDB(e.Recv, map[string]bool{}) {
+			return "", fmt.Errorf("receiver %s wired without database handle (define PlotholeNew%s to override)", e.Recv.Obj().Name(), e.Recv.Obj().Name())
+		}
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "\t%s.Register(%q, func(ctx %s.Context, db *%s.DB, pg any, args []%s.RawMessage) error {\n",
 		reg, e.Key, g.alias("context", "context"), g.alias("database/sql", "sql"), g.alias("encoding/json", "json"))
 	var call []string
+	argIdx := 0
+	usedDB := false
 	for i := 0; i < sig.Params().Len(); i++ {
 		pt := sig.Params().At(i).Type()
 		if i == 0 && isContext(pt) {
 			call = append(call, reg+".Ctx(ctx, db, pg)")
+			continue
+		}
+		if e.Recv == nil && g.isInjectedPkgFuncParam(pt) {
+			pr, ok := g.resolve(pt, 0)
+			if !ok || !pr.db {
+				return "", fmt.Errorf("param %d (%s) cannot be wired with database handle", i, pt)
+			}
+			usedDB = true
+			call = append(call, pr.expr)
 			continue
 		}
 		if !g.typeOK(pt) {
@@ -710,11 +744,20 @@ func (g *codeGen) entryWrapper(e *Entry) (string, error) {
 		} else {
 			fmt.Fprintf(&b, "\t\tvar %s %s\n", v, ts)
 		}
-		fmt.Fprintf(&b, "\t\tif err := %s.Decode(args, %d, &a%d); err != nil {\n\t\t\treturn err\n\t\t}\n", reg, i-1, i)
+		fmt.Fprintf(&b, "\t\tif err := %s.Decode(args, %d, &a%d); err != nil {\n\t\t\treturn err\n\t\t}\n", reg, argIdx, i)
+		argIdx++
 		call = append(call, v)
 	}
-	fmt.Fprintf(&b, "\t\trecv := %s\n", rr.expr)
-	inv := fmt.Sprintf("recv.%s(%s)", e.Method.Name(), strings.Join(call, ", "))
+	if e.Recv == nil && !usedDB {
+		return "", fmt.Errorf("package function %s does not accept a database handle", e.Method.Name())
+	}
+	var inv string
+	if e.Recv != nil {
+		fmt.Fprintf(&b, "\t\trecv := %s\n", rr.expr)
+		inv = fmt.Sprintf("recv.%s(%s)", e.Method.Name(), strings.Join(call, ", "))
+	} else {
+		inv = fmt.Sprintf("%s(%s)", e.Method.Name(), strings.Join(call, ", "))
+	}
 	if sig.Results().Len() == 0 {
 		fmt.Fprintf(&b, "\t\t%s\n\t\treturn nil\n", inv)
 	} else {
@@ -722,6 +765,83 @@ func (g *codeGen) entryWrapper(e *Entry) (string, error) {
 	}
 	b.WriteString("\t})\n")
 	return b.String(), nil
+}
+
+func (g *codeGen) httpEntryWrapper(e *Entry) (string, error) {
+	if e.Recv == nil {
+		return "", fmt.Errorf("package-level HTTP handler %s has no receiver to wire a controlled database handle", e.Method.Name())
+	}
+	reg := g.alias(g.regPath(), "plothole")
+	rr, ok := g.resolve(types.NewPointer(e.Recv), 0)
+	if !ok || rr.expr == "nil" {
+		return "", fmt.Errorf("cannot build receiver %s", e.Recv.Obj().Name())
+	}
+	if !rr.db && !rr.override && g.typeHasDB(e.Recv, map[string]bool{}) {
+		return "", fmt.Errorf("receiver %s wired without database handle (define PlotholeNew%s to override)", e.Recv.Obj().Name(), e.Recv.Obj().Name())
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\t%s.Register(%q, func(ctx %s.Context, db *%s.DB, pg any, args []%s.RawMessage) error {\n",
+		reg, e.Key, g.alias("context", "context"), g.alias("database/sql", "sql"), g.alias("encoding/json", "json"))
+	fmt.Fprintf(&b, "\t\treq, err := %s.HTTPRequest(ctx, db, pg, %q, %q, args)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n",
+		reg, e.HTTP.Method, e.HTTP.Pattern)
+	fmt.Fprintf(&b, "\t\trec := %s.NewRecorder()\n", g.alias("net/http/httptest", "httptest"))
+	fmt.Fprintf(&b, "\t\trecv := %s\n\t\trecv.%s(rec, req)\n", rr.expr, e.Method.Name())
+	fmt.Fprintf(&b, "\t\treturn %s.HTTPResult(rec)\n\t})\n", reg)
+	return b.String(), nil
+}
+
+// isInjectedPkgFuncParam reports whether a package-level function parameter should be wired
+// automatically from the harness DB handle rather than decoded from JSON arguments.
+func (g *codeGen) isInjectedPkgFuncParam(t types.Type) bool {
+	return isPkgFuncDBParam(t, g.a.genNamed, g.sqlDBType(), g.pgxPoolType())
+}
+
+var dbInterfaceMethods = map[string]bool{
+	"Exec": true, "ExecContext": true,
+	"Query": true, "QueryContext": true,
+	"QueryRow": true, "QueryRowContext": true,
+	"Begin": true, "BeginTx": true,
+}
+
+func interfaceLooksLikeDB(u *types.Interface) bool {
+	for i := 0; i < u.NumMethods(); i++ {
+		if dbInterfaceMethods[u.Method(i).Name()] {
+			return true
+		}
+	}
+	return false
+}
+
+func isPkgFuncDBParam(t types.Type, genNamed []*types.Named, sqlDBT, pgxPoolT types.Type) bool {
+	t = types.Unalias(t)
+	if isSQLDB(t) || isPgxHandle(t) {
+		return true
+	}
+	if u, ok := t.Underlying().(*types.Interface); ok && u.NumMethods() > 0 {
+		if interfaceLooksLikeDB(u) {
+			if sqlDBT != nil && types.Implements(sqlDBT, u) {
+				return true
+			}
+			if pgxPoolT != nil && types.Implements(pgxPoolT, u) {
+				return true
+			}
+		}
+		for _, gn := range genNamed {
+			if types.Implements(gn, u) || types.Implements(types.NewPointer(gn), u) {
+				return true
+			}
+		}
+	}
+	if p, ok := t.(*types.Pointer); ok {
+		if n, ok := types.Unalias(p.Elem()).(*types.Named); ok {
+			for _, gn := range genNamed {
+				if types.Identical(n, gn) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (g *codeGen) file(body string) string {

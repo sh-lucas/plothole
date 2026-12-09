@@ -1,0 +1,1168 @@
+
+// ---- plothole shared harness engine (injected by go test -overlay; never committed) ----
+
+type plotholeInv struct {
+	Name string `json:"name"`
+	SQL  string `json:"sql"`
+}
+
+type plotholeAction struct {
+	Entry       string            `json:"entry"`
+	Args        []json.RawMessage `json:"args"`
+	Idempotent  bool              `json:"idempotent,omitempty"`
+	WriteTables []string          `json:"write_tables,omitempty"`
+	ReadTables  []string          `json:"read_tables,omitempty"`
+}
+
+func plotholeActionsOverlap(a, b plotholeAction) bool {
+	if len(a.WriteTables) == 0 || len(b.WriteTables) == 0 {
+		return true
+	}
+	for _, wa := range a.WriteTables {
+		for _, wb := range b.WriteTables {
+			if wa == wb {
+				return true
+			}
+		}
+		for _, rb := range b.ReadTables {
+			if wa == rb {
+				return true
+			}
+		}
+	}
+	for _, wb := range b.WriteTables {
+		for _, ra := range a.ReadTables {
+			if wb == ra {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type plotholeSeed struct {
+	Name    string   `json:"name"`
+	Stmts   []string `json:"stmts"`
+	Initial bool     `json:"initial"`
+}
+
+type plotholePlan struct {
+	Engine           string                          `json:"engine,omitempty"`
+	PGTemplateDB     string                          `json:"pg_template_db,omitempty"`
+	PGPrefix         string                          `json:"pg_prefix,omitempty"`
+	TopoTables       []string                        `json:"topo_tables,omitempty"`
+	TablePKs         map[string][]string             `json:"table_pks,omitempty"`
+	IntraTxRaces     bool                            `json:"intra_tx_races,omitempty"`
+	DisableRacePrune bool                            `json:"disable_race_prune,omitempty"`
+	LockTimeout      string                          `json:"lock_timeout,omitempty"`
+	Schema         []string                       `json:"schema"`
+	Invariants     []plotholeInv                  `json:"invariants"`
+	StateTables    map[string][]string            `json:"state_tables"`
+	FocusTables    map[string][]string            `json:"focus_tables"`
+	PreTables      []string                       `json:"pre_tables"`
+	RootTables     map[string][]string            `json:"root_tables"`
+	LogTables      []string                       `json:"log_tables"`
+	NumericBuckets map[string]map[string][]float64 `json:"numeric_buckets,omitempty"`
+	Seeds          []plotholeSeed                 `json:"seeds"`
+	Actions        []plotholeAction               `json:"actions"`
+	Depth          int                            `json:"depth"`
+	MaxStates      int                            `json:"max_states"`
+	ReachDepth     int                            `json:"reach_depth"`
+	ReachStates    int                            `json:"reach_states"`
+	RaceStates     int                            `json:"race_states"`
+	NoLegal        bool                           `json:"no_legal"`
+	ClockBase      string                         `json:"clock_base,omitempty"`
+	ClockStepMS    int64                          `json:"clock_step_ms,omitempty"`
+	ClockStepLabel string                         `json:"clock_step_label,omitempty"`
+	ClockMaxSteps  int                            `json:"clock_max_steps,omitempty"`
+	ClockActionIdx int                            `json:"clock_action_idx"`
+	DeadlineMS     int64                          `json:"deadline_ms"`
+	MaxRows        map[string]int                 `json:"max_rows"`
+	Workers        int                            `json:"workers"`
+	TimeoutMS      int                            `json:"timeout_ms"`
+	Out            string                         `json:"out"`
+	TmpDir         string                         `json:"tmpdir"`
+	MaxViolEx      int                            `json:"max_viol_examples"`
+}
+
+type plotholeViolation struct {
+	Inv  string   `json:"inv"`
+	Rows []string `json:"rows"`
+	At   int      `json:"at"`
+}
+
+type plotholeNode struct {
+	ID        int    `json:"id"`
+	Parent    int    `json:"parent"`
+	Action    int    `json:"action"`
+	Args      string `json:"args"`
+	Depth     int    `json:"depth"`
+	Key       string `json:"key"`
+	Seed      string `json:"seed,omitempty"`
+	Reach     bool   `json:"reach,omitempty"`
+	ClockStep int    `json:"clock_step,omitempty"`
+	dbKey     string
+	pretty    []string
+	focus     string
+	root      string
+	novel     bool
+	prio      int
+	dump      plotholeDumpData
+	bad       map[string]bool
+}
+
+type plotholeOut struct {
+	Type     string              `json:"type"`
+	Node     *plotholeNode       `json:"node,omitempty"`
+	From     int                 `json:"from,omitempty"`
+	Action   int                 `json:"action"`
+	Args     string              `json:"args,omitempty"`
+	Viol     []plotholeViolation `json:"viol,omitempty"`
+	Log      []string            `json:"log,omitempty"`
+	Before   []string            `json:"before,omitempty"`
+	After    []string            `json:"after,omitempty"`
+	Err      string              `json:"err,omitempty"`
+	InfraErr string              `json:"infra_err,omitempty"`
+	Panic    string              `json:"panic,omitempty"`
+	Stats    map[string]any      `json:"stats,omitempty"`
+	B        int                 `json:"b,omitempty"`
+	ArgsB    string              `json:"args_b,omitempty"`
+	K        int                 `json:"k,omitempty"`
+	Seq      bool                `json:"seq,omitempty"`
+	Changed  bool                `json:"changed,omitempty"`
+}
+
+type plotholeJob struct {
+	node   *plotholeNode
+	action int
+}
+
+type plotholeJobResult struct {
+	out          plotholeOut
+	resolvedArgs []json.RawMessage
+	newDump      plotholeDumpData
+	newKey       string
+	newDBKey     string
+	pretty       []string
+	bad          map[string]bool
+	changed      bool
+	skipped      bool
+	yields       int
+	focus        string
+	root         string
+	tooBig       bool
+}
+
+type plotholeIdemJob struct {
+	fromNode     *plotholeNode
+	afterNode    *plotholeNode
+	action       int
+	firstArgs    string
+	resolvedArgs []json.RawMessage
+	dump         plotholeDumpData
+	pretty       []string
+	bad          map[string]bool
+	clockStep    int
+}
+
+type plotholeSeedLoad struct {
+	dbKey  string
+	pretty []string
+	focus  string
+	root   string
+	dump   plotholeDumpData
+	bad    map[string]bool
+}
+
+var (
+	plotholePhaseEnd atomic.Int64
+	plotholeKnown    = map[string]bool{}
+	plotholePartial  atomic.Bool
+)
+
+// plotholeLate reports that the time budget is spent: remaining runs are skipped, the report
+// is written with what was done.
+func plotholeLate(p *plotholePlan) bool {
+	now := time.Now().UnixMilli()
+	if p.DeadlineMS > 0 && now > p.DeadlineMS {
+		plotholePartial.Store(true)
+		return true
+	}
+	if end := plotholePhaseEnd.Load(); end > 0 && now > end {
+		plotholePartial.Store(true)
+		return true
+	}
+	return false
+}
+
+// plotholePhase gives the next phase a share of the remaining budget.
+func plotholePhase(p *plotholePlan, share float64) {
+	if p.DeadlineMS == 0 {
+		return
+	}
+	now := time.Now().UnixMilli()
+	plotholePhaseEnd.Store(now + int64(float64(p.DeadlineMS-now)*share))
+}
+
+func plotholeIsAutoUpdatedCol(col string) bool {
+	switch strings.ToLower(col) {
+	case "updated_at", "updated_em", "modified_at", "atualizado_em", "editado_em", "last_updated_at":
+		return true
+	}
+	return false
+}
+
+var plotholeCommonWriteRe = regexp.MustCompile(`(?is)\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+(?:OR\s+\w+|ONLY))?|DELETE\s+FROM|MERGE\s+INTO|TRUNCATE(?:\s+TABLE)?)\b`)
+
+var plotholePGPureTokens = map[string]bool{
+	// SQL keywords/syntax that may immediately precede '('
+	"SELECT": true, "FROM": true, "WHERE": true, "AND": true, "OR": true, "NOT": true,
+	"IN": true, "EXISTS": true, "ANY": true, "SOME": true, "ALL": true, "AS": true,
+	"ON": true, "USING": true, "VALUES": true, "CASE": true, "WHEN": true, "THEN": true,
+	"ELSE": true, "OVER": true, "FILTER": true, "WITHIN": true, "DISTINCT": true,
+	"TABLE": true, "LATERAL": true, "CAST": true, "EXTRACT": true, "OVERLAY": true,
+	"POSITION": true, "SUBSTRING": true, "TRIM": true, "TREAT": true, "ROW": true,
+	"ARRAY": true, "GROUPING": true, "SETS": true, "ROLLUP": true, "CUBE": true,
+	"ORDER": true, "BY": true, "HAVING": true, "JOIN": true, "LEFT": true, "RIGHT": true,
+	"INNER": true, "OUTER": true, "FULL": true, "CROSS": true, "UNION": true,
+	"INTERSECT": true, "EXCEPT": true, "NULLIF": true, "COALESCE": true, "GREATEST": true,
+	"LEAST": true, "PARTITION": true, "WINDOW": true,
+	// Pure aggregate & window functions
+	"COUNT": true, "SUM": true, "AVG": true, "MIN": true, "MAX": true,
+	"BOOL_AND": true, "BOOL_OR": true, "EVERY": true,
+	"ARRAY_AGG": true, "STRING_AGG": true, "JSON_AGG": true, "JSONB_AGG": true,
+	"JSON_OBJECT_AGG": true, "JSONB_OBJECT_AGG": true,
+	"ROW_NUMBER": true, "RANK": true, "DENSE_RANK": true, "LAG": true, "LEAD": true,
+	"FIRST_VALUE": true, "LAST_VALUE": true, "NTH_VALUE": true,
+	// Pure string functions
+	"LOWER": true, "UPPER": true, "INITCAP": true, "BTRIM": true, "LTRIM": true, "RTRIM": true,
+	"LENGTH": true, "CHAR_LENGTH": true, "CHARACTER_LENGTH": true, "OCTET_LENGTH": true, "BIT_LENGTH": true,
+	"CONCAT": true, "CONCAT_WS": true, "FORMAT": true, "REPLACE": true, "TRANSLATE": true,
+	"SPLIT_PART": true, "REGEXP_REPLACE": true, "REGEXP_MATCH": true, "REGEXP_MATCHES": true,
+	"SUBSTR": true, "LPAD": true, "RPAD": true, "REPEAT": true, "REVERSE": true,
+	"MD5": true, "ENCODE": true, "DECODE": true, "QUOTE_IDENT": true, "QUOTE_LITERAL": true,
+	"TO_CHAR": true, "TO_NUMBER": true, "TO_DATE": true, "ASCII": true, "CHR": true, "STARTS_WITH": true,
+	// Pure math functions
+	"ABS": true, "CEIL": true, "CEILING": true, "FLOOR": true, "ROUND": true, "TRUNC": true,
+	"MOD": true, "POWER": true, "SQRT": true, "SIGN": true, "DIV": true, "LN": true, "LOG": true, "EXP": true,
+	// Pure date/time functions
+	"NOW": true, "CURRENT_TIMESTAMP": true, "CURRENT_DATE": true, "CURRENT_TIME": true,
+	"CLOCK_TIMESTAMP": true, "STATEMENT_TIMESTAMP": true, "TRANSACTION_TIMESTAMP": true,
+	"DATE_TRUNC": true, "DATE_PART": true, "AGE": true, "MAKE_DATE": true, "MAKE_TIME": true,
+	"MAKE_TIMESTAMP": true, "MAKE_TIMESTAMPTZ": true, "MAKE_INTERVAL": true, "TO_TIMESTAMP": true,
+	"JUSTIFY_DAYS": true, "JUSTIFY_HOURS": true, "JUSTIFY_INTERVAL": true,
+	// Pure array/json/type modifiers
+	"UNNEST": true, "ARRAY_LENGTH": true, "CARDINALITY": true, "ARRAY_POSITION": true,
+	"ARRAY_CAT": true, "ARRAY_APPEND": true, "ARRAY_PREPEND": true, "ARRAY_REMOVE": true,
+	"ARRAY_TO_STRING": true, "STRING_TO_ARRAY": true,
+	"JSONB_EXTRACT_PATH": true, "JSONB_EXTRACT_PATH_TEXT": true, "JSON_EXTRACT_PATH": true, "JSON_EXTRACT_PATH_TEXT": true,
+	"JSONB_ARRAY_LENGTH": true, "JSON_ARRAY_LENGTH": true, "JSONB_EACH": true, "JSONB_EACH_TEXT": true,
+	"JSONB_ARRAY_ELEMENTS": true, "JSONB_ARRAY_ELEMENTS_TEXT": true, "JSONB_OBJECT_KEYS": true, "JSONB_TYPEOF": true,
+	"JSONB_BUILD_OBJECT": true, "JSONB_BUILD_ARRAY": true, "JSON_BUILD_OBJECT": true, "JSON_BUILD_ARRAY": true,
+	"TO_JSON": true, "TO_JSONB": true, "GENERATE_SERIES": true,
+	"VARCHAR": true, "NUMERIC": true, "DECIMAL": true, "CHAR": true, "CHARACTER": true,
+	"BIT": true, "TIMESTAMP": true, "TIMESTAMPTZ": true, "TIME": true, "INTERVAL": true,
+}
+
+func plotholeIsIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func plotholeIsIdentChar(c byte) bool {
+	return plotholeIsIdentStart(c) || (c >= '0' && c <= '9') || c == '$'
+}
+
+func plotholeIsSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
+}
+
+// plotholeSkipLeadingComments skips whitespace, -- line comments, and /* ... */ block comments.
+// Returns the remaining SQL and ok=false if an unclosed block comment is encountered.
+func plotholeSkipLeadingComments(s string, nestedBlock bool) (string, bool) {
+	i := 0
+	for i < len(s) {
+		for i < len(s) && plotholeIsSpace(s[i]) {
+			i++
+		}
+		if i+1 < len(s) && s[i] == '-' && s[i+1] == '-' {
+			nl := strings.IndexByte(s[i+2:], '\n')
+			if nl < 0 {
+				return "", true
+			}
+			i += 2 + nl + 1
+			continue
+		}
+		if i+1 < len(s) && s[i] == '/' && s[i+1] == '*' {
+			depth := 1
+			i += 2
+			for i < len(s) && depth > 0 {
+				if nestedBlock && i+1 < len(s) && s[i] == '/' && s[i+1] == '*' {
+					depth++
+					i += 2
+				} else if i+1 < len(s) && s[i] == '*' && s[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			if depth > 0 {
+				return "", false
+			}
+			continue
+		}
+		break
+	}
+	return s[i:], true
+}
+
+func plotholeDollarTag(s string, i int) (string, bool) {
+	if i >= len(s) || s[i] != '$' {
+		return "", false
+	}
+	j := i + 1
+	if j < len(s) && s[j] == '$' {
+		return "$$", true
+	}
+	if j < len(s) && plotholeIsIdentStart(s[j]) {
+		j++
+		for j < len(s) && (plotholeIsIdentStart(s[j]) || (s[j] >= '0' && s[j] <= '9')) {
+			j++
+		}
+		if j < len(s) && s[j] == '$' {
+			return s[i : j+1], true
+		}
+	}
+	return "", false
+}
+
+// plotholeScanSQL checks whether s contains multiple statements (any ';' followed by more SQL)
+// and, when isPG is true, whether it invokes any non-allowlisted SQL function (which could write).
+func plotholeScanSQL(s string, isPG bool) (multiStmt bool, impureCall bool) {
+	prevTok := ""
+	prevPrevTok := ""
+	sawDot := false
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if plotholeIsSpace(c) {
+			i++
+			continue
+		}
+		if i+1 < len(s) && c == '-' && s[i+1] == '-' {
+			nl := strings.IndexByte(s[i+2:], '\n')
+			if nl < 0 {
+				break
+			}
+			i += 2 + nl + 1
+			continue
+		}
+		if i+1 < len(s) && c == '/' && s[i+1] == '*' {
+			depth := 1
+			i += 2
+			for i < len(s) && depth > 0 {
+				if isPG && i+1 < len(s) && s[i] == '/' && s[i+1] == '*' {
+					depth++
+					i += 2
+				} else if i+1 < len(s) && s[i] == '*' && s[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			if depth > 0 {
+				return true, true
+			}
+			continue
+		}
+		if c == '\'' {
+			i++
+			for i < len(s) {
+				if s[i] == '\'' {
+					if i+1 < len(s) && s[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			prevPrevTok, prevTok, sawDot = prevTok, "'", false
+			continue
+		}
+		if c == '"' {
+			i++
+			for i < len(s) {
+				if s[i] == '"' {
+					if i+1 < len(s) && s[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			prevPrevTok, prevTok, sawDot = prevTok, `"`, false
+			continue
+		}
+		if isPG && c == '$' {
+			if tag, ok := plotholeDollarTag(s, i); ok {
+				end := strings.Index(s[i+len(tag):], tag)
+				if end < 0 {
+					return true, true
+				}
+				i += len(tag) + end + len(tag)
+				prevPrevTok, prevTok, sawDot = prevTok, "$$", false
+				continue
+			}
+		}
+		if c == ';' {
+			rest, ok := plotholeSkipLeadingComments(s[i+1:], isPG)
+			if !ok || rest != "" {
+				multiStmt = true
+			}
+			i++
+			prevPrevTok, prevTok, sawDot = prevTok, ";", false
+			continue
+		}
+		if c == '.' {
+			sawDot = true
+			i++
+			continue
+		}
+		if c == '(' {
+			if isPG && prevTok != "" && plotholeIsIdentStart(prevTok[0]) {
+				up := strings.ToUpper(prevTok)
+				if sawDot {
+					if strings.ToUpper(prevPrevTok) != "PG_CATALOG" || !plotholePGPureTokens[up] {
+						impureCall = true
+					}
+				} else if !plotholePGPureTokens[up] {
+					impureCall = true
+				}
+			}
+			prevPrevTok, prevTok, sawDot = prevTok, "(", false
+			i++
+			continue
+		}
+		if plotholeIsIdentStart(c) {
+			j := i + 1
+			for j < len(s) && plotholeIsIdentChar(s[j]) {
+				j++
+			}
+			tok := s[i:j]
+			if !sawDot {
+				prevPrevTok = ""
+			} else {
+				prevPrevTok = prevTok
+			}
+			prevTok = tok
+			// Keep sawDot true until '(' or next non-dot token is processed.
+			jws := j
+			for jws < len(s) && plotholeIsSpace(s[jws]) {
+				jws++
+			}
+			if jws >= len(s) || s[jws] != '(' {
+				sawDot = false
+			}
+			i = j
+			continue
+		}
+		prevPrevTok, prevTok, sawDot = prevTok, string(c), false
+		i++
+	}
+	return multiStmt, impureCall
+}
+
+func plotholeFirstWord(s string) (word, rest string) {
+	i := 0
+	for i < len(s) && plotholeIsIdentChar(s[i]) {
+		i++
+	}
+	return strings.ToUpper(s[:i]), strings.TrimSpace(s[i:])
+}
+
+// plotholeStmtKind classifies a SQL string into (kind, label, mayWrite).
+// mayWrite is conservatively true unless the string is a single pure read or tx-control statement,
+// guaranteeing clean-worker reuse can never skip a reset after a write, DDL, PRAGMA, multi-stmt,
+// or Postgres function call with side effects.
+func plotholeStmtKind(q string, isPG bool) (kind, label string, mayWrite bool) {
+	trimmed := strings.TrimSpace(q)
+	if strings.HasPrefix(trimmed, "-- name:") {
+		line := trimmed
+		if i := strings.IndexByte(trimmed, '\n'); i >= 0 {
+			line = trimmed[:i]
+		}
+		if f := strings.Fields(line); len(f) >= 3 {
+			label = f[2]
+		}
+	}
+	s, ok := plotholeSkipLeadingComments(trimmed, isPG)
+	if label == "" {
+		label = strings.Join(strings.Fields(s), " ")
+		if label == "" {
+			label = strings.Join(strings.Fields(trimmed), " ")
+		}
+		if len(label) > 70 {
+			label = label[:70] + "…"
+		}
+	}
+	if !ok {
+		return "write", label, true
+	}
+	if s == "" {
+		return "read", label, false
+	}
+	multi, impure := plotholeScanSQL(s, isPG)
+	if multi {
+		return "write", label, true
+	}
+	w1, rest := plotholeFirstWord(s)
+	w2, _ := plotholeFirstWord(rest)
+	switch w1 {
+	case "BEGIN":
+		return "begin", label, false
+	case "START":
+		if w2 == "TRANSACTION" {
+			return "begin", label, false
+		}
+		return "other", label, true
+	case "COMMIT", "END":
+		return "commit", label, false
+	case "SAVEPOINT", "RELEASE":
+		return "savepoint", label, false
+	case "ROLLBACK":
+		if strings.Contains(strings.ToUpper(rest), "TO ") || strings.Contains(strings.ToUpper(rest), "TO\t") || strings.Contains(strings.ToUpper(rest), "TO\n") {
+			return "savepoint", label, false
+		}
+		return "rollback", label, false
+	case "ABORT":
+		return "rollback", label, false
+	case "INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE", "TRUNCATE":
+		return "write", label, true
+	case "CALL", "DO", "COPY", "EXECUTE", "CREATE", "DROP", "ALTER":
+		return "write", label, true
+	case "WITH":
+		if plotholeCommonWriteRe.MatchString(s) {
+			return "write", label, true
+		}
+		return "read", label, impure
+	case "SELECT", "VALUES":
+		return "read", label, impure
+	default:
+		return "other", label, true
+	}
+}
+
+func TestPlothole(t *testing.T) {
+	planPath := plotholePlanFile
+	raw, err := os.ReadFile(planPath)
+	if err != nil {
+		t.Skip("no plothole plan")
+	}
+	var plan plotholePlan
+	if err := json.Unmarshal(raw, &plan); err != nil {
+		t.Fatal(err)
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	log.SetOutput(io.Discard)
+
+	env, cleanup := plotholeInitEnv(t, &plan)
+	defer cleanup()
+	if plan.ClockStepMS > 0 {
+		env.clockStep = time.Duration(plan.ClockStepMS) * time.Millisecond
+		if plan.ClockBase != "" {
+			if parsed, err := time.Parse(time.RFC3339, plan.ClockBase); err == nil {
+				env.clockBase = parsed
+			}
+		}
+		if env.clockBase.IsZero() {
+			env.clockBase = time.Now().UTC().Truncate(time.Second)
+		}
+	}
+
+	out, err := os.Create(plan.Out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	enc := json.NewEncoder(out)
+	workers := plan.Workers
+	if workers <= 0 {
+		workers = env.defaultWorkers()
+	}
+
+	seen := map[string]*plotholeNode{}
+	expanded := map[string]bool{}
+	var nodes []*plotholeNode
+	var initial, legal []*plotholeNode
+	stateKey := func(dbKey string, step int) string {
+		if plan.ClockStepMS > 0 {
+			return fmt.Sprintf("%s|clock=%d", dbKey, step)
+		}
+		return dbKey
+	}
+	nodeKey := map[*plotholeNode]string{}
+
+	for _, s := range plan.Seeds {
+		sl, seedErr := env.loadSeed(t, s)
+		if seedErr != "" {
+			enc.Encode(plotholeOut{Type: "seed_error", Err: seedErr})
+			continue
+		}
+		key := stateKey(sl.dbKey, 0)
+		if seen[key] != nil {
+			continue
+		}
+		n := &plotholeNode{
+			ID:     len(nodes),
+			Parent: -1,
+			Action: -1,
+			Key:    strings.Join(sl.pretty, " "),
+			Seed:   s.Name,
+			Reach:  s.Initial,
+			dbKey:  sl.dbKey,
+			pretty: sl.pretty,
+			focus:  sl.focus,
+			novel:  true,
+			root:   sl.root,
+			dump:   sl.dump,
+			bad:    sl.bad,
+		}
+		seen[key] = n
+		nodeKey[n] = key
+		nodes = append(nodes, n)
+		if s.Initial {
+			initial = append(initial, n)
+		} else {
+			legal = append(legal, n)
+		}
+		enc.Encode(plotholeOut{Type: "node", Node: n})
+	}
+
+	type actStat struct {
+		Runs, Changed, Panics, Viol int
+		Errs                        map[string]int
+		InfraErrs                   map[string]int
+	}
+	stats := make([]actStat, len(plan.Actions))
+	for i := range stats {
+		stats[i].Errs = map[string]int{}
+		stats[i].InfraErrs = map[string]int{}
+	}
+	violSeen := map[string]int{}
+	violCount := map[string]int{}
+	reachViol := map[string]int{}
+	maxEx := plan.MaxViolEx
+	if maxEx <= 0 {
+		maxEx = 3
+	}
+	type plotholeEff struct{ action, yields int }
+	effective := map[int][]plotholeEff{}
+	seenFocus := map[string]bool{}
+	seenRoot := map[string]bool{}
+	entryChanged := map[string]bool{}
+	var idemJobs []plotholeIdemJob
+	idemCandSeen := map[string]bool{}
+	idemCandPerEntry := map[string]int{}
+	for _, n := range initial {
+		seenFocus[n.focus] = true
+	}
+
+	// expand runs every action from every frontier node; with grow, new states become nodes.
+	// Jobs are dispatched in per-node contiguous chunks so workers reuse clean DB state across
+	// read-only rejections while keeping all workers saturated.
+	expand := func(frontier []*plotholeNode, depth int, grow bool) []*plotholeNode {
+		type jobSpan struct{ start, end int }
+		var jobs []plotholeJob
+		var spans []jobSpan
+		for _, n := range frontier {
+			expanded[nodeKey[n]] = true
+			start := len(jobs)
+			for a := range plan.Actions {
+				if (plan.ClockActionIdx >= 0 && a == plan.ClockActionIdx) || plan.Actions[a].Entry == "plothole.AdvanceClock" {
+					continue
+				}
+				jobs = append(jobs, plotholeJob{node: n, action: a})
+			}
+			nJobs := len(jobs) - start
+			if nJobs > 0 {
+				chunk := 24
+				if perW := (len(frontier)*nJobs + workers*2 - 1) / (workers * 2); perW > 0 && perW < chunk {
+					chunk = perW
+				}
+				if chunk < 4 {
+					chunk = 4
+				}
+				for s := start; s < len(jobs); s += chunk {
+					e := s + chunk
+					if e > len(jobs) {
+						e = len(jobs)
+					}
+					spans = append(spans, jobSpan{s, e})
+				}
+			}
+		}
+		results := make([]plotholeJobResult, len(jobs))
+		var wg sync.WaitGroup
+		next := make(chan jobSpan)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for sp := range next {
+					for i := sp.start; i < sp.end; i++ {
+						if plotholeLate(&plan) {
+							results[i].skipped = true
+							continue
+						}
+						results[i] = env.run(w+1, jobs[i], grow)
+					}
+				}
+			}(w)
+		}
+		for _, sp := range spans {
+			next <- sp
+		}
+		close(next)
+		wg.Wait()
+		var newFrontier []*plotholeNode
+		for i, r := range results {
+			if r.skipped {
+				continue
+			}
+			j := jobs[i]
+			st := &stats[j.action]
+			st.Runs++
+			if r.out.InfraErr != "" {
+				msg := r.out.InfraErr
+				if len(msg) > 120 {
+					msg = msg[:120]
+				}
+				st.InfraErrs[msg]++
+			} else if r.out.Panic != "" {
+				st.Panics++
+				msg := r.out.Panic
+				if len(msg) > 120 {
+					msg = msg[:120]
+				}
+				st.Errs["panic: "+msg]++
+			} else if r.out.Err != "" {
+				msg := r.out.Err
+				if len(msg) > 120 {
+					msg = msg[:120]
+				}
+				st.Errs[msg]++
+			}
+			if len(r.out.Viol) > 0 {
+				st.Viol++
+				emit := false
+				for _, v := range r.out.Viol {
+					k := fmt.Sprintf("%s|%d", v.Inv, j.action)
+					violCount[k]++
+					if j.node.Reach {
+						reachViol[k]++
+					}
+					ek := k
+					if j.node.Reach {
+						ek = "r|" + k
+					}
+					if violSeen[ek] < maxEx {
+						violSeen[ek]++
+						emit = true
+					}
+				}
+				if emit {
+					o := r.out
+					o.Type = "viol"
+					enc.Encode(o)
+				}
+			}
+			if r.changed {
+				st.Changed++
+				if r.out.InfraErr == "" && r.out.Err == "" && r.out.Panic == "" && len(r.out.Viol) == 0 && j.node.Reach {
+					effective[j.node.ID] = append(effective[j.node.ID], plotholeEff{j.action, r.yields})
+				}
+			}
+			var afterNode *plotholeNode
+			if grow && r.changed && r.newKey != "" && !r.tooBig {
+				if ex := seen[r.newKey]; ex != nil && !ex.Reach && !expanded[r.newKey] {
+					ex.Parent, ex.Action, ex.Args, ex.Depth, ex.Reach, ex.ClockStep = j.node.ID, j.action, r.out.Args, j.node.Depth+1, true, j.node.ClockStep
+					ex.novel = !seenFocus[ex.focus]
+					seenFocus[ex.focus] = true
+					ex.prio = 1
+					afterNode = ex
+					newFrontier = append(newFrontier, ex)
+					enc.Encode(plotholeOut{Type: "node", Node: ex})
+				} else if ex == nil && len(nodes) < plan.MaxStates {
+					n := &plotholeNode{
+						ID: len(nodes), Parent: j.node.ID, Action: j.action, Args: r.out.Args,
+						Depth: j.node.Depth + 1, Key: strings.Join(r.pretty, " "), Reach: j.node.Reach, ClockStep: j.node.ClockStep,
+						dbKey: r.newDBKey, pretty: r.pretty, focus: r.focus, root: r.root, novel: !seenFocus[r.focus], dump: r.newDump, bad: r.bad,
+					}
+					seenFocus[r.focus] = true
+					n.prio = 2
+					if n.novel {
+						n.prio = 1
+					}
+					tr := plan.Actions[j.action].Entry + "|" + j.node.root
+					if !seenRoot[r.root] || !entryChanged[tr] {
+						n.prio = 0
+					}
+					seenRoot[r.root] = true
+					entryChanged[tr] = true
+					seen[r.newKey] = n
+					nodeKey[n] = r.newKey
+					afterNode = n
+					nodes = append(nodes, n)
+					newFrontier = append(newFrontier, n)
+					enc.Encode(plotholeOut{Type: "node", Node: n})
+				}
+			}
+			if grow && j.node.Reach && plan.Actions[j.action].Idempotent &&
+				r.changed && r.out.InfraErr == "" && r.out.Err == "" && r.out.Panic == "" && len(r.out.Viol) == 0 && len(r.newDump) > 0 {
+				entry := plan.Actions[j.action].Entry
+				ck := fmt.Sprintf("%s|%s|%s", entry, r.newKey, r.out.Args)
+				if !idemCandSeen[ck] && idemCandPerEntry[entry] < 16 {
+					idemCandSeen[ck] = true
+					idemCandPerEntry[entry]++
+					idemJobs = append(idemJobs, plotholeIdemJob{
+						fromNode:     j.node,
+						afterNode:    afterNode,
+						action:       j.action,
+						firstArgs:    r.out.Args,
+						resolvedArgs: r.resolvedArgs,
+						dump:         r.newDump,
+						pretty:       r.pretty,
+						bad:          r.bad,
+						clockStep:    j.node.ClockStep,
+					})
+				}
+			}
+		}
+		if grow && plan.ClockActionIdx >= 0 && plan.ClockStepMS > 0 && plan.ClockMaxSteps > 0 {
+			stepLabel := plan.ClockStepLabel
+			if stepLabel == "" {
+				stepLabel = env.clockStep.String()
+			}
+			for _, n := range frontier {
+				if n.ClockStep >= plan.ClockMaxSteps || len(nodes) >= plan.MaxStates {
+					continue
+				}
+				nextStep := n.ClockStep + 1
+				nextKey := stateKey(n.dbKey, nextStep)
+				if seen[nextKey] != nil {
+					continue
+				}
+				badCopy := map[string]bool{}
+				for k, v := range n.bad {
+					badCopy[k] = v
+				}
+				cn := &plotholeNode{
+					ID:        len(nodes),
+					Parent:    n.ID,
+					Action:    plan.ClockActionIdx,
+					Args:      "+" + stepLabel,
+					Depth:     n.Depth + 1,
+					Key:       n.Key,
+					Reach:     n.Reach,
+					ClockStep: nextStep,
+					dbKey:     n.dbKey,
+					pretty:    n.pretty,
+					focus:     n.focus,
+					root:      n.root,
+					novel:     false,
+					prio:      1,
+					dump:      n.dump,
+					bad:       badCopy,
+				}
+				seen[nextKey] = cn
+				nodeKey[cn] = nextKey
+				nodes = append(nodes, cn)
+				newFrontier = append(newFrontier, cn)
+				enc.Encode(plotholeOut{Type: "node", Node: cn})
+			}
+		}
+		return newFrontier
+	}
+
+	// phase 1: reachability search from initial states.
+	reachCap := plan.ReachStates
+	if reachCap <= 0 {
+		reachCap = 1000
+	}
+	reachExpanded := 0
+	var queues [3][]*plotholeNode
+	if plan.ReachDepth > 0 {
+		queues[0] = append(queues[0], initial...)
+		for _, n := range initial {
+			seenRoot[n.root] = true
+		}
+	}
+	plotholePhase(&plan, 0.4)
+	for reachExpanded < reachCap && !plotholeLate(&plan) {
+		q := 0
+		for q < 3 && len(queues[q]) == 0 {
+			q++
+		}
+		if q == 3 {
+			break
+		}
+		n := min(len(queues[q]), 48, reachCap-reachExpanded)
+		batch := queues[q][:n]
+		queues[q] = queues[q][n:]
+		reachExpanded += len(batch)
+		fmt.Fprintf(os.Stderr, "plothole: reach: expanding %d states of priority %d (%d/%d expanded, %d known, queued %d/%d/%d)\n", len(batch), q, reachExpanded, reachCap, len(nodes), len(queues[0]), len(queues[1]), len(queues[2]))
+		for _, nn := range expand(batch, 0, true) {
+			if nn.Depth >= plan.ReachDepth {
+				continue
+			}
+			queues[nn.prio] = append(queues[nn.prio], nn)
+		}
+	}
+
+	// phase 1b: opt-in idempotency checks (re-run with exact resolved arguments on post-state).
+	if len(idemJobs) > 0 {
+		plotholePhase(&plan, 0.5)
+		fmt.Fprintf(os.Stderr, "plothole: idempotency: %d checks\n", len(idemJobs))
+		idemOuts := make([]plotholeOut, len(idemJobs))
+		idemChanged := make([]bool, len(idemJobs))
+		idemOK := make([]bool, len(idemJobs))
+		var wg sync.WaitGroup
+		next := make(chan int)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for i := range next {
+					if plotholeLate(&plan) {
+						continue
+					}
+					idemOuts[i], idemChanged[i], idemOK[i] = env.runIdem(w+1, idemJobs[i])
+				}
+			}(w)
+		}
+		for i := range idemJobs {
+			next <- i
+		}
+		close(next)
+		wg.Wait()
+		idemEmitted := map[string]int{}
+		idemDedup := map[string]bool{}
+		for i, outRec := range idemOuts {
+			if outRec.InfraErr != "" {
+				msg := outRec.InfraErr
+				if len(msg) > 120 {
+					msg = msg[:120]
+				}
+				stats[idemJobs[i].action].InfraErrs[msg]++
+				continue
+			}
+			if !idemOK[i] || (!idemChanged[i] && len(outRec.Viol) == 0) {
+				continue
+			}
+			job := idemJobs[i]
+			entry := plan.Actions[job.action].Entry
+			dk := entry + "|" + job.firstArgs + "|" + strings.Join(outRec.Before, " ")
+			if idemDedup[dk] || idemEmitted[entry] >= maxEx {
+				continue
+			}
+			idemDedup[dk] = true
+			idemEmitted[entry]++
+			if job.afterNode != nil {
+				outRec.From = job.afterNode.ID
+			} else {
+				syn := &plotholeNode{
+					ID:        len(nodes),
+					Parent:    job.fromNode.ID,
+					Action:    job.action,
+					Args:      job.firstArgs,
+					Depth:     job.fromNode.Depth + 1,
+					Key:       strings.Join(job.pretty, " "),
+					Reach:     job.fromNode.Reach,
+					ClockStep: job.clockStep,
+				}
+				nodes = append(nodes, syn)
+				enc.Encode(plotholeOut{Type: "node", Node: syn})
+				outRec.From = syn.ID
+			}
+			enc.Encode(outRec)
+		}
+	}
+
+	// phase 2: one step from every legal pre-state not already expanded.
+	var rest []*plotholeNode
+	if plan.ReachDepth == 0 {
+		rest = append(rest, initial...)
+	}
+	for _, n := range legal {
+		if !plan.NoLegal && !expanded[nodeKey[n]] {
+			rest = append(rest, n)
+		}
+	}
+	plotholePhase(&plan, 0.6)
+	if len(rest) > 0 {
+		fmt.Fprintf(os.Stderr, "plothole: one step from %d legal pre-states not reached (%d runs)\n", len(rest), len(rest)*len(plan.Actions))
+		expand(rest, 0, false)
+	}
+
+	// phase 3: interleavings.
+	plotholePhase(&plan, 1)
+	raceRuns, raceStates := 0, 0
+	if plan.RaceStates > 0 {
+		type job struct{ node *plotholeNode; a, b, k int }
+		var jobs []job
+		var cands []*plotholeNode
+		for _, n := range nodes {
+			if len(effective[n.ID]) > 0 && len(n.bad) == 0 {
+				cands = append(cands, n)
+			}
+		}
+		pausable := func(n *plotholeNode) []string {
+			var out []string
+			for _, e := range effective[n.ID] {
+				if e.yields >= 2 {
+					out = append(out, plan.Actions[e.action].Entry)
+				}
+			}
+			return out
+		}
+		used := map[string]int{}
+		picked := map[int]bool{}
+		var chosen []*plotholeNode
+		for len(chosen) < plan.RaceStates {
+			var best *plotholeNode
+			bestGain := 0
+			for _, n := range cands {
+				if picked[n.ID] {
+					continue
+				}
+				gain := 0
+				seenE := map[string]bool{}
+				for _, e := range pausable(n) {
+					if !seenE[e] && used[e] < 3 {
+						gain++
+					}
+					seenE[e] = true
+				}
+				if gain > bestGain {
+					best, bestGain = n, gain
+				}
+			}
+			if best == nil {
+				break
+			}
+			picked[best.ID] = true
+			chosen = append(chosen, best)
+			seenE := map[string]bool{}
+			for _, e := range pausable(best) {
+				if !seenE[e] {
+					used[e]++
+				}
+				seenE[e] = true
+			}
+		}
+		maxY := env.maxYields()
+		for _, n := range chosen {
+			effs := effective[n.ID]
+			raceStates++
+			perEntry := map[string]int{}
+			var capped []plotholeEff
+			for _, ef := range effs {
+				en := plan.Actions[ef.action].Entry
+				if perEntry[en] >= 2 {
+					continue
+				}
+				perEntry[en]++
+				capped = append(capped, ef)
+			}
+			for _, ea := range capped {
+				m := ea.yields
+				if m > maxY {
+					m = maxY
+				}
+				for _, eb := range capped {
+					if !plan.DisableRacePrune && !plotholeActionsOverlap(plan.Actions[ea.action], plan.Actions[eb.action]) {
+						continue
+					}
+					for k := 2; k <= m; k++ {
+						jobs = append(jobs, job{n, ea.action, eb.action, k})
+					}
+				}
+			}
+		}
+		fmt.Fprintf(os.Stderr, "plothole: interleavings: %d runs from %d states\n", len(jobs), raceStates)
+		results := make([]plotholeOut, len(jobs))
+		oks := make([]bool, len(jobs))
+		var wg sync.WaitGroup
+		next := make(chan int)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for i := range next {
+					if plotholeLate(&plan) {
+						continue
+					}
+					results[i], oks[i] = env.runPair(w+1, jobs[i].node, jobs[i].a, jobs[i].b, jobs[i].k)
+					if oks[i] && len(results[i].Viol) > 0 {
+						ab, okAB := env.runPair(w+1, jobs[i].node, jobs[i].a, jobs[i].b, 0)
+						ba, okBA := env.runPair(w+1, jobs[i].node, jobs[i].b, jobs[i].a, 0)
+						if !okAB || !okBA {
+							oks[i] = false
+							continue
+						}
+						seqBad := map[string]bool{}
+						for _, v := range append(ab.Viol, ba.Viol...) {
+							seqBad[v.Inv] = true
+						}
+						var keep []plotholeViolation
+						for _, v := range results[i].Viol {
+							if !seqBad[v.Inv] {
+								keep = append(keep, v)
+							}
+						}
+						results[i].Seq = len(keep) == 0
+						if len(keep) > 0 {
+							results[i].Viol = keep
+						}
+					}
+				}
+			}(w)
+		}
+		for i := range jobs {
+			next <- i
+		}
+		close(next)
+		wg.Wait()
+		raceSeen := map[string]int{}
+		for i, r := range results {
+			if !oks[i] {
+				continue
+			}
+			raceRuns++
+			if len(r.Viol) == 0 || r.Seq {
+				continue
+			}
+			emit := false
+			for _, v := range r.Viol {
+				k := fmt.Sprintf("%s|%d|%d", v.Inv, r.Action, r.B)
+				raceSeen[k]++
+				if raceSeen[k] <= 2 {
+					emit = true
+				}
+			}
+			if emit {
+				enc.Encode(r)
+			}
+		}
+	}
+
+	for i, st := range stats {
+		enc.Encode(plotholeOut{Type: "stat", Action: i, Stats: map[string]any{"runs": st.Runs, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "errs": st.Errs, "infra_errs": st.InfraErrs}})
+	}
+	enc.Encode(plotholeOut{Type: "done", Stats: map[string]any{"states": len(nodes), "viol_count": violCount, "reach_viol_count": reachViol, "reach_expanded": reachExpanded, "race_runs": raceRuns, "race_states": raceStates, "partial": plotholePartial.Load()}})
+}

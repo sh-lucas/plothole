@@ -3,13 +3,16 @@
 package zzplothole
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"sort"
 	"strings"
@@ -42,6 +45,121 @@ func Ctx(ctx context.Context, db *sql.DB, pg any) context.Context {
 		ctx = ctxFns[k](ctx, db, pg)
 	}
 	return ctx
+}
+
+// ReqFn customizes an *http.Request before invoking a net/http HandlerFunc (e.g. BasicAuth/Bearer/headers).
+type ReqFn func(r *http.Request, db *sql.DB, pg any) *http.Request
+
+var reqFns = map[string]ReqFn{}
+
+func RegisterReq(key string, fn ReqFn) { reqFns[key] = fn }
+
+func ApplyReq(r *http.Request, db *sql.DB, pg any) *http.Request {
+	keys := make([]string, 0, len(reqFns))
+	for k := range reqFns {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if nr := reqFns[k](r, db, pg); nr != nil {
+			r = nr
+		}
+	}
+	return r
+}
+
+// HTTPRequest builds an *http.Request from [pathMap, queryMap, bodyObj] JSON arguments,
+// populates Go 1.22+ PathValue entries, attaches Ctx, and runs registered PlotholeRequest hooks.
+func HTTPRequest(ctx context.Context, db *sql.DB, pg any, method, pattern string, args []json.RawMessage) (*http.Request, error) {
+	if method == "" {
+		method = http.MethodPost
+	}
+	if pattern == "" {
+		pattern = "/"
+	}
+	pathVals := map[string]any{}
+	if len(args) > 0 && len(args[0]) > 0 && string(args[0]) != "null" {
+		dec := json.NewDecoder(bytes.NewReader(args[0]))
+		dec.UseNumber()
+		if err := dec.Decode(&pathVals); err != nil {
+			return nil, InputError{err}
+		}
+	}
+	queryVals := map[string]any{}
+	if len(args) > 1 && len(args[1]) > 0 && string(args[1]) != "null" {
+		dec := json.NewDecoder(bytes.NewReader(args[1]))
+		dec.UseNumber()
+		if err := dec.Decode(&queryVals); err != nil {
+			return nil, InputError{err}
+		}
+	}
+	target := strings.ReplaceAll(pattern, "/{$}", "/")
+	for k, v := range pathVals {
+		sv := fmt.Sprint(v)
+		esc := url.PathEscape(sv)
+		target = strings.ReplaceAll(target, "{"+k+"}", esc)
+		target = strings.ReplaceAll(target, "{"+k+"...}", esc)
+	}
+	if len(queryVals) > 0 {
+		q := url.Values{}
+		keys := make([]string, 0, len(queryVals))
+		for k := range queryVals {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if queryVals[k] == nil {
+				continue
+			}
+			sv := fmt.Sprint(queryVals[k])
+			if sv != "" {
+				q.Set(k, sv)
+			}
+		}
+		if enc := q.Encode(); enc != "" {
+			if strings.Contains(target, "?") {
+				target += "&" + enc
+			} else {
+				target += "?" + enc
+			}
+		}
+	}
+	var bodyReader io.Reader
+	hasBody := false
+	if len(args) > 2 {
+		trimmed := bytes.TrimSpace(args[2])
+		if len(trimmed) > 0 && string(trimmed) != "null" {
+			bodyReader = bytes.NewReader(trimmed)
+			hasBody = true
+		}
+	}
+	req := httptest.NewRequest(method, target, bodyReader)
+	if hasBody {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range pathVals {
+		req.SetPathValue(k, fmt.Sprint(v))
+	}
+	req = req.WithContext(Ctx(ctx, db, pg))
+	req = ApplyReq(req, db, pg)
+	return req, nil
+}
+
+// HTTPResult converts a recorded HTTP response >= 400 into an error.
+func HTTPResult(rec *httptest.ResponseRecorder) error {
+	if rec == nil || rec.Code < 400 {
+		return nil
+	}
+	body := strings.TrimSpace(rec.Body.String())
+	var m map[string]any
+	if json.Unmarshal([]byte(body), &m) == nil {
+		b, _ := json.Marshal(m)
+		body = string(b)
+	}
+	if len(body) > 160 {
+		body = body[:160]
+	}
+	return fmt.Errorf("HTTP %d: %s", rec.Code, body)
 }
 
 type clockKey struct{}

@@ -25,6 +25,7 @@ type Analysis struct {
 	QueryFns map[*ssa.Function]*Query
 	Entries  []*Entry
 	modNamed []*types.Named
+	genNamed []*types.Named
 	rawQ     map[string]*Query
 	consts   []*types.Const // module package-level untyped/basic string constants
 }
@@ -42,6 +43,7 @@ type Entry struct {
 	Recv      *types.Named
 	Method    *types.Func
 	Pkg       *types.Package
+	HTTP      *HTTPMeta
 	Writes    map[string]*Query
 	Reads     map[string]*Query
 	Sites     []Site
@@ -104,6 +106,7 @@ func Analyze(p *Project) (*Analysis, error) {
 					continue
 				}
 				ms := prog.MethodSets.MethodSet(types.NewPointer(named))
+				matchedQuery := false
 				for i := 0; i < ms.Len(); i++ {
 					fn := prog.MethodValue(ms.At(i))
 					if fn == nil {
@@ -111,6 +114,12 @@ func Analyze(p *Project) (*Analysis, error) {
 					}
 					if q := p.Queries[path+"."+fn.Name()]; q != nil {
 						a.QueryFns[fn] = q
+						matchedQuery = true
+					}
+				}
+				if matchedQuery {
+					if _, isIface := named.Underlying().(*types.Interface); !isIface {
+						a.genNamed = append(a.genNamed, named)
 					}
 				}
 			}
@@ -173,7 +182,31 @@ func (a *Analysis) findEntries() {
 	for _, sp := range a.ModPkgs {
 		names := sp.Pkg.Scope().Names()
 		for _, name := range names {
-			tn, ok := sp.Pkg.Scope().Lookup(name).(*types.TypeName)
+			obj := sp.Pkg.Scope().Lookup(name)
+			if f, ok := obj.(*types.Func); ok {
+				if !f.Exported() || f.Pkg() != sp.Pkg || strings.HasPrefix(f.Name(), "Plothole") {
+					continue
+				}
+				sig, ok := f.Type().(*types.Signature)
+				if !ok || sig.Recv() != nil || sig.TypeParams() != nil {
+					continue
+				}
+				if sig.Params().Len() == 0 || !isContext(sig.Params().At(0).Type()) {
+					continue
+				}
+				fn := a.Prog.FuncValue(f)
+				if fn == nil || fn.Blocks == nil {
+					continue
+				}
+				e := &Entry{Fn: fn, Recv: nil, Method: f, Pkg: sp.Pkg,
+					Key: fmt.Sprintf("%s.%s", sp.Pkg.Name(), f.Name())}
+				a.reach(e)
+				if len(e.Writes) > 0 {
+					a.Entries = append(a.Entries, e)
+				}
+				continue
+			}
+			tn, ok := obj.(*types.TypeName)
 			if !ok || tn.IsAlias() {
 				continue
 			}
@@ -208,33 +241,38 @@ func (a *Analysis) findEntries() {
 			}
 		}
 	}
+	a.findHTTPEntries()
 	sort.Slice(a.Entries, func(i, j int) bool { return a.Entries[i].Key < a.Entries[j].Key })
 }
 
-// implementations returns module methods named `name` on types implementing iface.
+// implementations returns module and sqlc-generated methods named `name` on types implementing iface.
 func (a *Analysis) implementations(iface *types.Interface, name string) []*ssa.Function {
 	var out []*ssa.Function
-	for _, n := range a.modNamed {
-		for _, t := range []types.Type{n, types.NewPointer(n)} {
-			if types.Implements(t, iface) {
-				ms := a.Prog.MethodSets.MethodSet(t)
-				if sel := ms.Lookup(n.Obj().Pkg(), name); sel != nil {
-					if fn := a.Prog.MethodValue(sel); fn != nil {
-						out = append(out, fn)
-					}
-				} else {
-					for i := 0; i < ms.Len(); i++ {
-						if ms.At(i).Obj().Name() == name {
-							if fn := a.Prog.MethodValue(ms.At(i)); fn != nil {
-								out = append(out, fn)
+	scan := func(list []*types.Named) {
+		for _, n := range list {
+			for _, t := range []types.Type{n, types.NewPointer(n)} {
+				if types.Implements(t, iface) {
+					ms := a.Prog.MethodSets.MethodSet(t)
+					if sel := ms.Lookup(n.Obj().Pkg(), name); sel != nil {
+						if fn := a.Prog.MethodValue(sel); fn != nil {
+							out = append(out, fn)
+						}
+					} else {
+						for i := 0; i < ms.Len(); i++ {
+							if ms.At(i).Obj().Name() == name {
+								if fn := a.Prog.MethodValue(ms.At(i)); fn != nil {
+									out = append(out, fn)
+								}
 							}
 						}
 					}
+					break
 				}
-				break
 			}
 		}
 	}
+	scan(a.modNamed)
+	scan(a.genNamed)
 	return out
 }
 
@@ -347,6 +385,16 @@ func (a *Analysis) reach(e *Entry) {
 						iface, _ := c.Value.Type().Underlying().(*types.Interface)
 						if iface != nil {
 							for _, impl := range a.implementations(iface, c.Method.Name()) {
+								if q := a.QueryFns[impl]; q != nil {
+									site := Site{Query: q, Pos: a.pos(ins.Pos()), Fn: fn.String()}
+									e.Sites = append(e.Sites, site)
+									if q.DML != nil {
+										e.Writes[q.Key()] = q
+									} else {
+										e.Reads[q.Key()] = q
+									}
+									continue
+								}
 								push(impl)
 							}
 						}
@@ -377,7 +425,7 @@ func (a *Analysis) reach(e *Entry) {
 	}
 }
 
-// WritesColumn reports whether e can write table.col (or insert/delete rows of table).
+// WritesTable reports whether e can write table (insert/update/delete).
 func (e *Entry) WritesTable(table string) bool {
 	for _, q := range e.Writes {
 		if q.DML.Table == table {
@@ -385,4 +433,42 @@ func (e *Entry) WritesTable(table string) bool {
 		}
 	}
 	return false
+}
+
+// WriteTableList returns the sorted unique table names written by e.
+func (e *Entry) WriteTableList() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, q := range e.Writes {
+		if q.DML != nil && q.DML.Table != "" && !seen[q.DML.Table] {
+			seen[q.DML.Table] = true
+			out = append(out, q.DML.Table)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ReadTableList returns the sorted unique table names read by e (including tables read inside write queries).
+func (e *Entry) ReadTableList() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(t string) {
+		if t != "" && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	for _, q := range e.Reads {
+		for _, t := range q.Reads {
+			add(t)
+		}
+	}
+	for _, q := range e.Writes {
+		for _, t := range q.Reads {
+			add(t)
+		}
+	}
+	sort.Strings(out)
+	return out
 }

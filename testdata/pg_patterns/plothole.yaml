@@ -1,0 +1,50 @@
+version: 1
+module: .
+engine: postgres
+postgres:
+  dsn_env: PLOTHOLE_PG_DSN
+  max_workers: 4
+  intra_tx_races: true
+  lock_timeout: 2s
+invariants: invariants.sql
+inputs:
+  profiles.Service.UpdateContactSafe:
+    - [{"$id": "users", "col": "id", "i": 0}, "new@example.com"]
+    - [{"$id": "users", "col": "id", "i": 0}, "other@example.com"]
+  profiles.Service.UpdateContactKeepVerified:
+    - [{"$id": "users", "col": "id", "i": 0}, "new@example.com"]
+  profiles.Service.UpdateContactNonIdempotent:
+    - [{"$id": "users", "col": "id", "i": 0}, "new@example.com"]
+  profiles.Service.UpdateContactRacy:
+    - [{"$id": "users", "col": "id", "i": 0}, "new@example.com"]
+    - [{"$id": "users", "col": "id", "i": 0}, "other@example.com"]
+  profiles.Service.LinkProfile:
+    - [{"$id": "users", "col": "id", "i": 0}, {"$id": "oauth_clients", "col": "id", "i": 0}]
+  profiles.Service.RevokeProfile:
+    - [{"$id": "users", "col": "id", "i": 0}, {"$id": "oauth_clients", "col": "id", "i": 0}]
+  profiles.Service.ExpireProfile:
+    - [{"$id": "users", "col": "id", "i": 0}, {"$id": "oauth_clients", "col": "id", "i": 0}]
+state:
+  numeric_buckets:
+    users.contact_version: [0, 1, 2]
+checks:
+  idempotency:
+    - ^profiles\.Service\.UpdateContactSafe$
+    - ^profiles\.Service\.UpdateContactNonIdempotent$
+    - ^profiles\.Service\.RevokeProfile$
+  clock:
+    step: 24h
+    max_steps: 1
+search:
+  workers: 4
+  reach_depth: 5
+  reach_states: 60
+  race_states: 15
+  no_legal: true
+policy:
+  fail_on:
+    - reachable
+    - race
+    - idempotency
+output:
+  format: text

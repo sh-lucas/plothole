@@ -283,6 +283,9 @@ func (g *SeedGen) fillValue(table string, c *Column, id int) string {
 		if reTimeCol.MatchString(c.Name) {
 			return "'" + strings.ReplaceAll(g.Now, " ", "T") + "Z'"
 		}
+		if fv, ok := seedFormatValue(c.Name, id); ok {
+			return g.sqlLit(c, fv)
+		}
 		return fmt.Sprintf("'%s%d'", c.Name, id)
 	}
 	switch {
@@ -295,7 +298,118 @@ func (g *SeedGen) fillValue(table string, c *Column, id int) string {
 	if reTimeCol.MatchString(c.Name) {
 		return "'" + g.Now + "'"
 	}
+	if fv, ok := seedFormatValue(c.Name, id); ok {
+		return g.sqlLit(c, fv)
+	}
 	return fmt.Sprintf("'%s%d'", c.Name, id)
+}
+
+var (
+	reSeedCPF   = regexp.MustCompile(`(?i)(^|_)cpf($|_)`)
+	reSeedCNPJ  = regexp.MustCompile(`(?i)(^|_)cnpj($|_)`)
+	reSeedEmail = regexp.MustCompile(`(?i)(^|_)e?_?mail$`)
+	reSeedPhone = regexp.MustCompile(`(?i)(^|_)(phone|celular|telefone|fone|whatsapp)$`)
+	reSeedCEP   = regexp.MustCompile(`(?i)(^|_)(cep|zip|zip_code|postal_code)$`)
+)
+
+// validCPF generates a deterministic, unique, mod-11-valid 11-digit CPF for 1-based id.
+func validCPF(id int) string {
+	if id < 1 {
+		id = 1
+	}
+	// Avoid all-equal digits by mixing id into a non-repeating 9-digit base.
+	base := 100000000 + (id*7919)%899999999
+	var d [11]int
+	n := base
+	for i := 8; i >= 0; i-- {
+		d[i] = n % 10
+		n /= 10
+	}
+	s1 := 0
+	for i := 0; i < 9; i++ {
+		s1 += d[i] * (10 - i)
+	}
+	d[9] = (s1 * 10) % 11
+	if d[9] == 10 {
+		d[9] = 0
+	}
+	s2 := 0
+	for i := 0; i < 10; i++ {
+		s2 += d[i] * (11 - i)
+	}
+	d[10] = (s2 * 10) % 11
+	if d[10] == 10 {
+		d[10] = 0
+	}
+	var b strings.Builder
+	b.Grow(11)
+	for _, x := range d {
+		b.WriteByte(byte('0' + x))
+	}
+	return b.String()
+}
+
+// validCNPJ generates a deterministic, unique, mod-11-valid 14-digit CNPJ for 1-based id.
+func validCNPJ(id int) string {
+	if id < 1 {
+		id = 1
+	}
+	base := 11222333 + (id*97)%80000000
+	var d [14]int
+	n := base
+	for i := 7; i >= 0; i-- {
+		d[i] = n % 10
+		n /= 10
+	}
+	d[8], d[9], d[10], d[11] = 0, 0, 0, 1
+	w1 := [12]int{5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2}
+	s1 := 0
+	for i := 0; i < 12; i++ {
+		s1 += d[i] * w1[i]
+	}
+	if r := s1 % 11; r < 2 {
+		d[12] = 0
+	} else {
+		d[12] = 11 - r
+	}
+	w2 := [13]int{6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2}
+	s2 := 0
+	for i := 0; i < 13; i++ {
+		s2 += d[i] * w2[i]
+	}
+	if r := s2 % 11; r < 2 {
+		d[13] = 0
+	} else {
+		d[13] = 11 - r
+	}
+	var b strings.Builder
+	b.Grow(14)
+	for _, x := range d {
+		b.WriteByte(byte('0' + x))
+	}
+	return b.String()
+}
+
+// seedFormatValue returns a deterministic, unique, format-valid string for columns whose name
+// indicates a common validated format (CPF, CNPJ, email, E.164 phone, CEP) so regex/LIKE CHECK
+// constraints and UNIQUE constraints both succeed during seed generation.
+func seedFormatValue(colName string, id int) (string, bool) {
+	if id < 1 {
+		id = 1
+	}
+	switch {
+	case reSeedCPF.MatchString(colName):
+		return validCPF(id), true
+	case reSeedCNPJ.MatchString(colName):
+		return validCNPJ(id), true
+	case reSeedEmail.MatchString(colName):
+		return fmt.Sprintf("user%d@example.com", id), true
+	case reSeedPhone.MatchString(colName):
+		return fmt.Sprintf("+551198765%04d", id%10000), true
+	case reSeedCEP.MatchString(colName):
+		return fmt.Sprintf("%08d", 1001000+id), true
+	}
+	return "", false
 }
 
 func (g *SeedGen) cone() (root string, cts []*coneTable, err error) {

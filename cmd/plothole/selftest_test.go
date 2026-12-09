@@ -40,6 +40,36 @@ func runPlothole(bin string, args ...string) (stdout, stderr string, exitCode in
 	return outBuf.String(), errBuf.String(), exitCode
 }
 
+// assertEntryCompleted verifies that every listed entrypoint appears in the COVERAGE
+// section and completed at least one run (not 0% or missing), preventing vacuous
+// negative assertions from passing when an entrypoint never actually succeeded.
+func assertEntryCompleted(t *testing.T, rep string, entries ...string) {
+	t.Helper()
+	covIdx := strings.Index(rep, "\nCOVERAGE\n")
+	if covIdx < 0 {
+		t.Fatalf("report missing COVERAGE section:\n%s", rep)
+	}
+	cov := rep[covIdx:]
+	for _, entry := range entries {
+		var foundLine string
+		for _, line := range strings.Split(cov, "\n") {
+			f := strings.Fields(line)
+			if len(f) >= 4 && f[0] == entry && f[2] == "runs" && strings.HasPrefix(f[3], "completed") {
+				foundLine = line
+				break
+			}
+		}
+		if foundLine == "" {
+			t.Errorf("COVERAGE missing entry %q", entry)
+			continue
+		}
+		f := strings.Fields(foundLine)
+		if f[1] == "0%" {
+			t.Errorf("COVERAGE entry %q had 0%% completed runs: %s", entry, foundLine)
+		}
+	}
+}
+
 // TestToy runs check on testdata/toy, a small Go + sqlc module with four planted bugs:
 // Refund (one step), Close after PlaceHold → Freeze (reachable only through a sequence),
 // Withdraw reading the balance outside its transaction (only under interleaving), and
@@ -337,5 +367,224 @@ func TestClockAndIdempotency(t *testing.T) {
 	}
 	if !onlyParsed.Failed || len(onlyParsed.Violations) != 0 || len(onlyParsed.Idempotency) == 0 {
 		t.Fatalf("expected failure solely from idempotency: %+v", onlyParsed)
+	}
+}
+
+// TestPGPatterns runs check on testdata/pg_patterns against a real PostgreSQL instance:
+//  1. emit_interface: true (db.Querier interface) discovered and wired cleanly
+//  2. Regex CHECK constraints (cpf, email, phone) handled cleanly in SeedGen
+//  3. Transition invariant pre.users (email_change_resets_verification) violated by UpdateContactKeepVerified
+//  4. Postgres controlled clock (AdvanceClock +24h) unlocking append-only deletion bug in ExpireProfile
+//  5. Postgres idempotency flagging UpdateContactNonIdempotent while accepting UpdateContactSafe and RevokeProfile
+//  6. Postgres intra-tx OCC race in UpdateContactRacy while UpdateContactSafe has no race
+func TestPGPatterns(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a harness")
+	}
+	if os.Getenv("PLOTHOLE_PG_DSN") == "" {
+		t.Skip("PLOTHOLE_PG_DSN not set")
+	}
+	bin := buildPlothole(t)
+	cfg := filepath.Join("..", "..", "testdata", "pg_patterns", "plothole.yaml")
+	rep, errOut, code := runPlothole(bin, "check", "-c", cfg)
+	if code != 1 {
+		t.Fatalf("check exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
+	}
+	for _, want := range []string{
+		"VIOLATED (reachable)  email_change_resets_verification",
+		"  by profiles.Service.UpdateContactKeepVerified",
+		"VIOLATED (reachable)  audit_log_append_only",
+		"  by profiles.Service.ExpireProfile",
+		"plothole.AdvanceClock(+24h)",
+		"NON-IDEMPOTENT profiles.Service.UpdateContactNonIdempotent",
+		"RACE  contact_version_matches_audit — A=profiles.Service.UpdateContactRacy ‖ B=profiles.Service.UpdateContactRacy",
+		"HOLDS (in scope)  contact_version_non_negative",
+	} {
+		if !strings.Contains(rep, want) {
+			t.Errorf("report lacks %q", want)
+		}
+	}
+	for _, bad := range []string{
+		"NON-IDEMPOTENT profiles.Service.UpdateContactSafe",
+		"NON-IDEMPOTENT profiles.Service.RevokeProfile",
+		"RACE  contact_version_matches_audit — A=profiles.Service.UpdateContactSafe ‖ B=profiles.Service.UpdateContactSafe",
+		"by profiles.Service.UpdateContactSafe —",
+		"HARNESS ERROR",
+		"pre-state failed to load:",
+	} {
+		if strings.Contains(rep, bad) {
+			t.Errorf("report has %q", bad)
+		}
+	}
+	assertEntryCompleted(t, rep,
+		"profiles.Service.UpdateContactSafe",
+		"profiles.Service.RevokeProfile",
+	)
+	if t.Failed() {
+		t.Log(rep)
+	}
+}
+
+// TestPGConcurrency runs deep PostgreSQL concurrency checks on testdata/pg_concurrency:
+//  1. Write skew: LeaveOnCallUnsafe breaks at_least_one_doctor_on_call under concurrency,
+//     while LeaveOnCallSerializable (SERIALIZABLE isolation) holds.
+//  2. Job queue: ClaimUnsafe double-claims jobs under concurrency, while ClaimSkipLocked
+//     (CTE + FOR UPDATE SKIP LOCKED) holds.
+//  3. Multi-entity wallet transfer: TransferSelfBug violates conservation_of_money on self-transfer,
+//     while TransferSafe (rejects self-transfer + ordered FOR UPDATE) holds.
+func TestPGConcurrency(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a harness")
+	}
+	if os.Getenv("PLOTHOLE_PG_DSN") == "" {
+		t.Skip("PLOTHOLE_PG_DSN not set")
+	}
+	bin := buildPlothole(t)
+	cfg := filepath.Join("..", "..", "testdata", "pg_concurrency", "plothole.yaml")
+
+	t.Run("WriteSkew", func(t *testing.T) {
+		rep, errOut, code := runPlothole(bin, "check", "-c", cfg, "-only", "at_least_one_doctor_on_call")
+		if code != 1 {
+			t.Fatalf("exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
+		}
+		if !strings.Contains(rep, "RACE  at_least_one_doctor_on_call — A=conc.Service.LeaveOnCallUnsafe ‖ B=conc.Service.LeaveOnCallUnsafe") {
+			t.Errorf("expected write-skew race on LeaveOnCallUnsafe:\n%s", rep)
+		}
+		for _, bad := range []string{
+			"RACE  at_least_one_doctor_on_call — A=conc.Service.LeaveOnCallSerializable ‖ B=conc.Service.LeaveOnCallSerializable",
+			"by conc.Service.LeaveOnCallUnsafe —",
+			"by conc.Service.LeaveOnCallSerializable —",
+			"HARNESS ERROR",
+		} {
+			if strings.Contains(rep, bad) {
+				t.Errorf("report has %q:\n%s", bad, rep)
+			}
+		}
+		assertEntryCompleted(t, rep, "conc.Service.LeaveOnCallSerializable")
+	})
+
+	t.Run("SkipLockedJobQueue", func(t *testing.T) {
+		rep, errOut, code := runPlothole(bin, "check", "-c", cfg, "-only", "job_not_overclaimed")
+		if code != 1 {
+			t.Fatalf("exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
+		}
+		if !strings.Contains(rep, "RACE  job_not_overclaimed — A=conc.Service.ClaimUnsafe ‖ B=conc.Service.ClaimUnsafe") {
+			t.Errorf("expected concurrent double-claim race on ClaimUnsafe:\n%s", rep)
+		}
+		for _, bad := range []string{
+			"RACE  job_not_overclaimed — A=conc.Service.ClaimSkipLocked ‖ B=conc.Service.ClaimSkipLocked",
+			"by conc.Service.ClaimUnsafe —",
+			"by conc.Service.ClaimSkipLocked —",
+			"HARNESS ERROR",
+		} {
+			if strings.Contains(rep, bad) {
+				t.Errorf("report has %q:\n%s", bad, rep)
+			}
+		}
+		assertEntryCompleted(t, rep, "conc.Service.ClaimSkipLocked")
+	})
+
+	t.Run("MultiEntityTransfer", func(t *testing.T) {
+		rep, errOut, code := runPlothole(bin, "check", "-c", cfg, "-only", "conservation_of_money")
+		if code != 1 {
+			t.Fatalf("exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
+		}
+		if !strings.Contains(rep, "VIOLATED (reachable)  conservation_of_money") || !strings.Contains(rep, "  by conc.Service.TransferSelfBug") {
+			t.Errorf("expected TransferSelfBug violation:\n%s", rep)
+		}
+		for _, bad := range []string{
+			"by conc.Service.TransferSafe —",
+			"RACE  conservation_of_money — A=conc.Service.TransferSafe",
+			"HARNESS ERROR",
+		} {
+			if strings.Contains(rep, bad) {
+				t.Errorf("report has %q:\n%s", bad, rep)
+			}
+		}
+		assertEntryCompleted(t, rep, "conc.Service.TransferSafe")
+	})
+}
+
+// TestWorkflowScale exercises multi-step SQLite STRICT workflows modeled on real apps:
+//  1. Package-level function flow.ExpireAssignments(ctx, db, now) discovered, wired, and fed advancing clock
+//  2. 5-step sequence Queue -> Assign -> Complete -> Pay -> AdvanceClock -> ExpireAssignments caught
+//  3. AFTER DELETE trigger + ON DELETE CASCADE reset cleanly without seed/harness errors
+//  4. MarkChecked updating editado_em is recognized as idempotent (not falsely flagged)
+func TestWorkflowScale(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a harness")
+	}
+	bin := buildPlothole(t)
+	cfg := filepath.Join("..", "..", "testdata", "workflow_scale", "plothole.yaml")
+	rep, errOut, code := runPlothole(bin, "check", "-c", cfg, "-workers", "4")
+	if code != 1 {
+		t.Fatalf("check exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
+	}
+	for _, want := range []string{
+		"VIOLATED (reachable)  paid_requires_completed_assignment",
+		"  by flow.ExpireAssignments",
+		"plothole.AdvanceClock(+24h)",
+		"HOLDS (in scope)  paid_is_final",
+	} {
+		if !strings.Contains(rep, want) {
+			t.Errorf("report lacks %q", want)
+		}
+	}
+	for _, bad := range []string{
+		"NON-IDEMPOTENT flow.Service.MarkChecked",
+		"HARNESS ERROR",
+		"pre-state failed to load:",
+		"PARTIAL:",
+	} {
+		if strings.Contains(rep, bad) {
+			t.Errorf("report has %q", bad)
+		}
+	}
+	assertEntryCompleted(t, rep, "flow.Service.MarkChecked", "flow.ExpireAssignments")
+	if t.Failed() {
+		t.Log(rep)
+	}
+}
+
+// TestHTTPAPI exercises native Go 1.22+ net/http ServeMux HandlerFunc support:
+// unexported handler methods, r.PathValue, local decode() helper with anonymous JSON structs,
+// PlotholeRequest hook for BasicAuth, transition invariant violation, and idempotency checking.
+func TestHTTPAPI(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a harness")
+	}
+	bin := buildPlothole(t)
+	cfg := filepath.Join("..", "..", "testdata", "http_api", "plothole.yaml")
+	rep, errOut, code := runPlothole(bin, "check", "-c", cfg, "-workers", "4")
+	if code != 1 {
+		t.Fatalf("check exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
+	}
+	for _, want := range []string{
+		"VIOLATED (reachable)  email_change_clears_verified",
+		"  by api.Server.updateContacts",
+		"NON-IDEMPOTENT api.Server.touchProfile",
+		"HOLDS (in scope)  revoked_is_final",
+	} {
+		if !strings.Contains(rep, want) {
+			t.Errorf("report lacks %q", want)
+		}
+	}
+	for _, bad := range []string{
+		"NON-IDEMPOTENT api.Server.revokeProfile",
+		"HARNESS ERROR",
+		"pre-state failed to load:",
+		"unauthorized",
+	} {
+		if strings.Contains(rep, bad) {
+			t.Errorf("report has %q", bad)
+		}
+	}
+	assertEntryCompleted(t, rep,
+		"api.Server.revokeProfile",
+		"api.Server.createProfile",
+		"api.Server.verifyEmail",
+	)
+	if t.Failed() {
+		t.Log(rep)
 	}
 }

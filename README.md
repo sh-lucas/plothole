@@ -54,7 +54,11 @@ Runnable fixtures in `testdata/` cover each feature set:
 - `testdata/toy/` — single-step, sequence, transition (`pre.*`), and SQLite concurrency-race examples (`TestToy`)
 - `testdata/uuid_items/` — UUID PKs, composite PK child tables, `seeds.column_values`, `state.numeric_buckets`, and `//go:build plothole` wiring hooks (`TestUUIDItems`)
 - `testdata/pg_bank/` — PostgreSQL `pgx/v5`, ENUMs/UUIDs/BIGSERIAL, `pre.*` transitions, and intra-transaction races vs `SELECT ... FOR UPDATE` (`TestPGBank`)
+- `testdata/pg_patterns/` — PostgreSQL `emit_interface: true` (`db.Querier`), regex `CHECK` constraints, OCC versioning races, `pre.*` conditional resets & append-only checks, Postgres clock, and Postgres idempotency (`TestPGPatterns`)
+- `testdata/pg_concurrency/` — PostgreSQL write skew (`READ COMMITTED` vs `SERIALIZABLE`), job queue `FOR UPDATE SKIP LOCKED`, and multi-entity transfers (`TestPGConcurrency`)
 - `testdata/clock_idem/` — controlled clock (`AdvanceClock`) and opt-in idempotency checking (`TestClockAndIdempotency`)
+- `testdata/workflow_scale/` — multi-step `STRICT` SQLite workflow, package-level cron function with advancing `time.Time`, `AFTER DELETE` trigger / `ON DELETE CASCADE`, and `editado_em` idempotency (`TestWorkflowScale`)
+- `testdata/http_api/` — native Go 1.22+ `net/http` `ServeMux` handlers (including unexported methods, `r.PathValue`, anonymous JSON body structs via local decode helpers, and `PlotholeRequest`) (`TestHTTPAPI`)
 
 ## Install
 
@@ -202,10 +206,15 @@ WHERE o.status = 'closed' AND a.status <> 'closed';
 
 ## Real-World Schema & Wiring Support
 
-- **UUIDs, Composite PKs, and `$id` Resolution**: Plothole detects `UUID` columns (both SQLite and Postgres, including `gen_random_uuid()` defaults), generates deterministic UUIDs (`00000000-0000-4000-8000-...`), handles composite primary and foreign keys, decodes `encoding.TextUnmarshaler` / `json.Unmarshaler` inputs, and resolves `{"$id":"table","col":"id","i":0}` placeholders against live rows in the current state.
-- **Wiring Hooks (`//go:build plothole`)**: The harness compiles target code with `-tags plothole`. For services that need custom initialization or request context values (such as authenticated user IDs), add a `//go:build plothole` file in your package defining:
+- **Entrypoint Discovery**:
+  - Exported service methods taking `context.Context` as first parameter (supporting both concrete `*db.Queries` and `sqlc` `emit_interface: true` `db.Querier` interfaces).
+  - Exported package-level functions taking `(ctx context.Context, db *sql.DB /* or *pgxpool.Pool / DBTX */, ...)`.
+  - Standard `net/http` handlers (`func(http.ResponseWriter, *http.Request)`) registered via `http.ServeMux.HandleFunc` / `Handle` (including unexported methods) or exported on a receiver type. Plothole statically infers Go 1.22+ route methods/patterns, `r.PathValue`, query/form parameters, and JSON request body structs (including anonymous local structs passed through local decode helpers), executing handlers in-memory with `httptest`.
+- **UUIDs, Composite PKs, Regex `CHECK`s, and `$id` Resolution**: Plothole detects `UUID` columns (both SQLite and Postgres, including `gen_random_uuid()` defaults), generates deterministic UUIDs (`00000000-0000-4000-8000-...`) and format-valid unique values (CPF, CNPJ, email, E.164 phone, CEP) for regex/LIKE `CHECK` constraints, handles composite primary and foreign keys, decodes `encoding.TextUnmarshaler` / `json.Unmarshaler` inputs, and resolves `{"$id":"table","col":"id","i":0}` placeholders against live rows in the current state.
+- **Wiring Hooks (`//go:build plothole`)**: The harness compiles target code with `-tags plothole`. For services that need custom initialization, request context values, or HTTP auth headers/cookies, add a `//go:build plothole` file in your package defining:
   - `func PlotholeNew<Type>(db *sql.DB) *<Type>` (or `*pgxpool.Pool`) — overrides constructor wiring for `<Type>`
   - `func PlotholeContext(ctx context.Context, db *sql.DB) context.Context` (or `(ctx)` / `(ctx, pool)`) — populates context values before each entrypoint call
+  - `func PlotholeRequest(r *http.Request, db *sql.DB) *http.Request` (or `(r)` / `(r, pool)`) — customizes `*http.Request` (e.g. `BasicAuth`, `Authorization`, cookies, `Origin`) before invoking `net/http` handlers
 - **PostgreSQL (`pgx/v5`)**:
   - Set `PLOTHOLE_PG_DSN` (or the env var named by `postgres.dsn_env`) to a PostgreSQL instance where `plothole` can create and drop isolated `plothole_<runid>_*` databases.
   - Child harness processes receive a sanitized environment (all `PG*`, `DATABASE_URL`, and `dsn_env` stripped) and only connect to isolated per-worker databases cloned from a template DB.
@@ -217,16 +226,16 @@ WHERE o.status = 'closed' AND a.status <> 'closed';
 
 When an entrypoint matches any regexp in `checks.idempotency` (anchor with `^...$` for exact matching) and succeeds with a state change from a reachable state, `plothole` re-executes the **exact same entrypoint with the exact same concrete resolved arguments** (without re-resolving `$id` placeholders) against the resulting post-state.
 
-If the second call mutates any row across any database table (compared via a canonical full-database snapshot excluding auto-updated timestamp columns such as `updated_at` / `modified_at`) or violates any invariant, `plothole` reports `NON-IDEMPOTENT <entry>` (and fails with exit code `1` when `"idempotency"` is in `policy.fail_on`, which is enabled by default).
+If the second call mutates any row across any database table (compared via a canonical full-database snapshot excluding auto-updated timestamp columns such as `updated_at` / `modified_at` / `editado_em`) or violates any invariant, `plothole` reports `NON-IDEMPOTENT <entry>` (and fails with exit code `1` when `"idempotency"` is in `policy.fail_on`, which is enabled by default).
 
 ### Controlled Clock (`checks.clock`)
 
 When `checks.clock.step` is set (for example `24h` with `max_steps: 2`), `plothole`:
 1. Injects a thread-safe per-request clock through `context.Context` (`zzplothole.WithClock` / `zzplothole.Now(ctx)`), anchored at the same base timestamp used to generate seed rows.
-2. Automatically wires injected `func() time.Time` fields and constructor parameters to `func() time.Time { return zzplothole.Now(ctx) }`.
+2. Automatically wires injected `func() time.Time` fields and constructor parameters to `func() time.Time { return zzplothole.Now(ctx) }`, and resolves `time.Time` entrypoint parameters dynamically to the current controlled clock step.
 3. Explores synthetic `plothole.AdvanceClock(+<step>)` transitions during reachability search (up to `max_steps` per path), keeping states at different clock steps distinct.
 
-> **Scope limitation**: `checks.clock` controls **injected `func() time.Time` clocks** wired by `plothole` (via `context.Context`). It does **not** intercept direct `time.Now()` calls in Go code or database-side SQL functions such as `now()`, `CURRENT_TIMESTAMP`, or `datetime('now')`.
+> **Scope limitation**: `checks.clock` controls **injected `func() time.Time` clocks** and **`time.Time` entrypoint parameters** wired by `plothole`. It does **not** intercept direct `time.Now()` calls in Go code or database-side SQL functions such as `now()`, `CURRENT_TIMESTAMP`, or `datetime('now')`.
 
 ## Tests
 
@@ -237,6 +246,6 @@ go test -short -v ./...
 # Full unit + SQLite integration suite
 go test -v ./...
 
-# Include PostgreSQL integration test (requires a local PostgreSQL server)
-PLOTHOLE_PG_DSN="postgres://postgres@localhost:5432/postgres?sslmode=disable" go test -v -run TestPGBank ./cmd/plothole
+# Include PostgreSQL integration tests (requires a local PostgreSQL server)
+PLOTHOLE_PG_DSN="postgres://postgres@localhost:5432/postgres?sslmode=disable" go test -v ./...
 ```
