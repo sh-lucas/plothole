@@ -2,6 +2,7 @@ package plothole
 
 import (
 	"fmt"
+	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
@@ -17,11 +18,14 @@ import (
 )
 
 type Analysis struct {
-	P        *Project
-	Prog     *ssa.Program
-	Pkgs     []*packages.Package
-	ModPkgs  []*ssa.Package
-	GenPkgs  map[string]bool
+	P       *Project
+	Prog    *ssa.Program
+	Pkgs    []*packages.Package
+	ModPkgs []*ssa.Package
+	GenPkgs map[string]bool
+	// genFiles holds the files of sqlc output packages that sqlc wrote (or that mimic it).
+	// Anything else in those packages (a hand-written Store with TransferTx, say) is module code.
+	genFiles map[string]bool
 	QueryFns map[*ssa.Function]*Query
 	Entries  []*Entry
 	modNamed []*types.Named
@@ -93,6 +97,17 @@ func Analyze(p *Project) (*Analysis, error) {
 	for _, s := range p.Sets {
 		a.GenPkgs[s.PkgPath] = true
 	}
+	a.genFiles = map[string]bool{}
+	packages.Visit(pkgs, nil, func(pk *packages.Package) {
+		if !a.GenPkgs[pk.PkgPath] {
+			return
+		}
+		for _, f := range pk.Syntax {
+			if isGeneratedFile(f) || declaresQueryMethod(f, pk.PkgPath, p.Queries) {
+				a.genFiles[pk.Fset.File(f.Pos()).Name()] = true
+			}
+		}
+	})
 	for _, sp := range ssaPkgs {
 		if sp == nil {
 			continue
@@ -121,11 +136,17 @@ func Analyze(p *Project) (*Analysis, error) {
 						matchedQuery = true
 					}
 				}
-				if matchedQuery {
-					if _, isIface := named.Underlying().(*types.Interface); !isIface {
-						a.genNamed = append(a.genNamed, named)
-					}
+				_, isIface := named.Underlying().(*types.Interface)
+				switch {
+				case isIface:
+				case !a.inGenFile(named.Obj().Pos()):
+					a.modNamed = append(a.modNamed, named)
+				case matchedQuery:
+					a.genNamed = append(a.genNamed, named)
 				}
+			}
+			if a.hasHandWritten(sp.Pkg) {
+				a.ModPkgs = append(a.ModPkgs, sp)
 			}
 			continue
 		}
@@ -146,7 +167,7 @@ func Analyze(p *Project) (*Analysis, error) {
 	for _, sp := range a.ModPkgs {
 		sc := sp.Pkg.Scope()
 		for _, n := range sc.Names() {
-			if c, ok := sc.Lookup(n).(*types.Const); ok && c.Val().Kind() == constant.String {
+			if c, ok := sc.Lookup(n).(*types.Const); ok && c.Val().Kind() == constant.String && !a.inGenFile(c.Pos()) {
 				if _, named := types.Unalias(c.Type()).(*types.Named); !named {
 					a.consts = append(a.consts, c)
 				}
@@ -257,9 +278,56 @@ func (a *Analysis) isModFn(fn *ssa.Function) bool {
 	}
 	path := fn.Pkg.Pkg.Path()
 	if a.GenPkgs[path] {
-		return false
+		return fn.Pos().IsValid() && !a.inGenFile(fn.Pos())
 	}
 	return path == a.P.ModulePath || strings.HasPrefix(path, a.P.ModulePath+"/")
+}
+
+// inGenFile reports whether pos lies in a generated file of an sqlc output package.
+func (a *Analysis) inGenFile(pos token.Pos) bool {
+	if !pos.IsValid() {
+		return false
+	}
+	return a.genFiles[a.Prog.Fset.Position(pos).Filename]
+}
+
+// hasHandWritten reports whether an sqlc output package declares anything outside its
+// generated files.
+func (a *Analysis) hasHandWritten(pkg *types.Package) bool {
+	sc := pkg.Scope()
+	for _, n := range sc.Names() {
+		if !a.inGenFile(sc.Lookup(n).Pos()) {
+			return true
+		}
+	}
+	return false
+}
+
+// isGeneratedFile reports whether f starts with a "// Code generated" comment before its
+// package clause (the Go convention, also used by hand-written sqlc-shaped fixtures).
+func isGeneratedFile(f *ast.File) bool {
+	for _, cg := range f.Comments {
+		if cg.Pos() >= f.Package {
+			break
+		}
+		for _, c := range cg.List {
+			if strings.HasPrefix(c.Text, "// Code generated") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// declaresQueryMethod reports whether f declares a method named after one of the package's
+// sqlc queries, i.e. it is (a copy of) sqlc output.
+func declaresQueryMethod(f *ast.File, pkgPath string, queries map[string]*Query) bool {
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv != nil && queries[pkgPath+"."+fd.Name.Name] != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func isContext(t types.Type) bool {
@@ -272,6 +340,9 @@ func (a *Analysis) findEntries() {
 		names := sp.Pkg.Scope().Names()
 		for _, name := range names {
 			obj := sp.Pkg.Scope().Lookup(name)
+			if a.GenPkgs[sp.Pkg.Path()] && a.inGenFile(obj.Pos()) {
+				continue
+			}
 			if f, ok := obj.(*types.Func); ok {
 				if !f.Exported() || f.Pkg() != sp.Pkg || strings.HasPrefix(f.Name(), "Plothole") {
 					continue
@@ -312,6 +383,9 @@ func (a *Analysis) findEntries() {
 				m := sel.Obj().(*types.Func)
 				if !m.Exported() || m.Pkg() != sp.Pkg {
 					continue
+				}
+				if a.GenPkgs[sp.Pkg.Path()] && a.inGenFile(m.Pos()) {
+					continue // e.g. query methods promoted from an embedded *Queries
 				}
 				sig := m.Type().(*types.Signature)
 				if sig.Params().Len() == 0 || !isContext(sig.Params().At(0).Type()) {
