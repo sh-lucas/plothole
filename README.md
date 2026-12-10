@@ -58,6 +58,8 @@ Runnable fixtures in `testdata/` cover each feature set:
 - `testdata/pg_concurrency/` — PostgreSQL write skew (`READ COMMITTED` vs `SERIALIZABLE`), job queue `FOR UPDATE SKIP LOCKED`, and multi-entity transfers (`TestPGConcurrency`)
 - `testdata/clock_idem/` — controlled clock (`AdvanceClock`) and opt-in idempotency checking (`TestClockAndIdempotency`)
 - `testdata/workflow_scale/` — multi-step `STRICT` SQLite workflow, package-level cron function with advancing `time.Time`, `AFTER DELETE` trigger / `ON DELETE CASCADE`, and `editado_em` idempotency (`TestWorkflowScale`)
+- `testdata/marketplace/` — deep-search fixture: listing → offer → escrow state machine whose bugs need 7–13 step sequences, plus a TOCTOU race (`TestMarketplace`; the 12+ step paths run in the `deep` CI workflow)
+- `testdata/pg_billing/` — PostgreSQL deep-search fixture: subscription periods driven by the controlled clock and a missing row lock (`TestPGBilling`)
 - `testdata/http_api/` — native Go 1.22+ `net/http` `ServeMux` handlers (including unexported methods, `r.PathValue`, anonymous JSON body structs via local decode helpers, and `PlotholeRequest`) (`TestHTTPAPI`)
 
 ## Install
@@ -249,6 +251,11 @@ go test -v ./...
 # Include PostgreSQL integration tests (requires a local PostgreSQL server)
 PLOTHOLE_PG_DSN="postgres://postgres@localhost:5432/postgres?sslmode=disable" go test -v ./...
 ```
+
+## CI
+
+- `ci` workflow: `go vet` and the full test suite (SQLite + PostgreSQL) on every push and pull request.
+- `deep` workflow: runs the deep-search fixtures with large search budgets (`ci/deep/run.sh`, or `just deep` locally), writes a Markdown summary of findings, shortest traces, and search size to the job summary, and fails when the findings differ from `ci/deep/expect.json`.
 
 ## License
 

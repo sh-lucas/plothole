@@ -1,0 +1,44 @@
+name: deep
+
+# Long searches over the deep-search fixtures. The search is deterministic, so this runs when
+# code changes (or on demand with a different budget), not on a timer.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      reach_states:
+        description: Max states expanded by the reachability search
+        default: "20000"
+
+jobs:
+  deep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: plothole
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PLOTHOLE_PG_DSN: postgres://postgres:plothole@localhost:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run deep searches
+        run: |
+          set -o pipefail
+          ci/deep/run.sh "${{ inputs.reach_states || '20000' }}" reports | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deep-reports
+          path: |
+            reports/*.json
+            reports/*.log

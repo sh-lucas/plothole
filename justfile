@@ -32,3 +32,7 @@ check-orders *args:
 # Run the toy self-test fixture
 check-toy *args:
     go run ./cmd/plothole check -c testdata/toy/plothole.yaml {{args}}
+
+# Run the deep-search fixtures with large budgets and print the Markdown summary (needs PLOTHOLE_PG_DSN)
+deep reach_states="20000":
+    ci/deep/run.sh {{reach_states}}

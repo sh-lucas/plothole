@@ -1,0 +1,12 @@
+{
+  "marketplace": {
+    "reachable": ["one_accepted_offer_per_listing", "released_escrow_requires_sold", "no_double_payout", "sold_is_final"],
+    "races": ["one_accepted_offer_per_listing"],
+    "holds": ["sold_requires_released_escrow"]
+  },
+  "pg_billing": {
+    "reachable": ["active_paid_is_covered", "past_due_has_open_invoice"],
+    "races": ["one_live_subscription_per_customer", "one_trial_per_customer"],
+    "holds": ["one_live_subscription_per_customer", "one_trial_per_customer", "canceled_has_no_open_invoice"]
+  }
+}
