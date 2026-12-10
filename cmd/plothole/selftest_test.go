@@ -725,6 +725,25 @@ func TestMarketplace(t *testing.T) {
 	if t.Failed() {
 		t.Log(rep)
 	}
+
+	// -only narrows what is checked, not the state space: one_accepted_offer_per_listing never
+	// mentions listing, but listing.status gates AcceptOffer, so it must stay in the search.
+	only, errOut, code := runPlothole(bin, "check", "-c", cfg, "-workers", "4", "-only", "one_accepted_offer_per_listing")
+	if code != 1 {
+		t.Fatalf("-only check exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, only, errOut)
+	}
+	for _, want := range []string{
+		"plothole check — 1 invariants, 14 entrypoints",
+		"VIOLATED (reachable)  one_accepted_offer_per_listing",
+		"RACE  one_accepted_offer_per_listing — A=market.Service.AcceptOffer ‖ B=market.Service.AcceptOffer",
+	} {
+		if !strings.Contains(only, want) {
+			t.Errorf("-only report lacks %q\n%s", want, only)
+		}
+	}
+	if strings.Contains(only, "released_escrow_requires_sold") {
+		t.Errorf("-only report mentions an invariant outside -only:\n%s", only)
+	}
 }
 
 // TestPGBilling runs check on testdata/pg_billing: subscription periods driven by the controlled

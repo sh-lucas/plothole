@@ -379,6 +379,11 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The state space (cone, root, legal pre-states) always comes from every invariant: -only
+	// narrows what is checked and reported, not what the search can see. A table that gates an
+	// entrypoint is often referenced by another invariant only; dropping it from the abstract
+	// state would freeze it and hide paths the full run finds.
+	allInvs := invs
 	if o.Only != "" {
 		keep := map[string]bool{}
 		for _, n := range strings.Split(o.Only, ",") {
@@ -435,7 +440,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		}
 		sg := &SeedGen{
 			S:            schema,
-			Invs:         invs,
+			Invs:         allInvs,
 			Dialect:      "postgres",
 			Now:          now.Format("2006-01-02 15:04:05"),
 			MaxChildren:  2,
@@ -459,7 +464,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		defer sdb.Close()
 		sg := &SeedGen{
 			S:            schema,
-			Invs:         invs,
+			Invs:         allInvs,
 			Dialect:      "sqlite",
 			Now:          now.Format("2006-01-02 15:04:05"),
 			MaxChildren:  2,
