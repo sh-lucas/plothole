@@ -249,3 +249,7 @@ go test -v ./...
 # Include PostgreSQL integration tests (requires a local PostgreSQL server)
 PLOTHOLE_PG_DSN="postgres://postgres@localhost:5432/postgres?sslmode=disable" go test -v ./...
 ```
+
+## License
+
+[Mozilla Public License 2.0](LICENSE). You can use plothole in any project, proprietary or not. If you distribute a modified version of plothole's own files, those files must stay available as source under the MPL.
