@@ -22,8 +22,9 @@ type inputGen struct {
 	strs         []string        // per entry: domain values mentioned by the entry's code
 	now          string
 	clockEnabled bool
-	consts       []*types.Const      // module string constants reachable from the entry
-	colDomain    map[string][]string // snake_case column name -> CHECK IN / configured values (text columns)
+	consts       []*types.Const          // module string constants reachable from the entry
+	colDomain    map[string][]string     // snake_case column name -> CHECK IN / configured values (text columns)
+	fieldConsts  map[*types.Var][]string // Go struct field -> constants module code compares it with
 	genNamed     []*types.Named
 	sqlDBT       types.Type
 	pgxPoolT     types.Type
@@ -109,43 +110,39 @@ func (ig *inputGen) alts(t types.Type, depth int) []any {
 		return out
 	case *types.Struct:
 		def := map[string]any{}
-		var fieldAlts []struct {
-			name string
-			vals []any
-		}
+		var fieldAlts []mapFieldAlts
 		for i := 0; i < u.NumFields(); i++ {
 			f := u.Field(i)
-			a := ig.altsFor(f.Name(), f.Type(), depth+1)
+			a := ig.altsForWithField(f, f.Name(), f.Type(), depth+1)
 			def[f.Name()] = a[0]
 			if len(a) > 1 {
-				fieldAlts = append(fieldAlts, struct {
-					name string
-					vals []any
-				}{f.Name(), a[1:]})
+				fieldAlts = append(fieldAlts, mapFieldAlts{key: f.Name(), vals: a[1:]})
 			}
 		}
-		out := []any{def}
-		for _, fa := range fieldAlts {
-			for _, v := range fa.vals {
-				m := map[string]any{}
-				for k, x := range def {
-					m[k] = x
-				}
-				m[fa.name] = v
-				out = append(out, m)
-			}
-		}
-		return out
+		return roundRobinMapAlts(def, fieldAlts)
 	}
 	return []any{nil}
 }
 
 // altsFor refines alts using parameter/field name, schema FKs/PKs, and domain heuristics.
 func (ig *inputGen) altsFor(name string, t types.Type, depth int) []any {
+	return ig.altsForWithField(nil, name, t, depth)
+}
+
+func (ig *inputGen) altsForWithField(field *types.Var, name string, t types.Type, depth int) []any {
 	t = types.Unalias(t)
 	if p, ok := t.(*types.Pointer); ok {
 		if idA := ig.idAlts(name, p.Elem()); len(idA) > 0 {
 			return []any{nil, idA[0]}
+		}
+		if field != nil {
+			if d := ig.fieldConsts[field]; len(d) > 0 {
+				// same priority as the non-pointer case: declared domains before Go-compared constants
+				if a := ig.declaredStringAlts(name); len(a) > 0 {
+					return append([]any{nil}, a...)
+				}
+				return append([]any{nil}, ig.fieldConstAlts(name, d)...)
+			}
 		}
 		return ig.alts(t, depth)
 	}
@@ -169,15 +166,14 @@ func (ig *inputGen) altsFor(name string, t types.Type, depth int) []any {
 	}
 	if name != "" {
 		if b, ok := t.(*types.Basic); ok && b.Info()&types.IsString != 0 {
-			if m := ig.nameMatched(name); len(m) > 0 {
-				return m
-			} else if d := ig.colDomain[snake(name)]; len(d) > 0 {
-				a := make([]any, 0, len(d))
-				for _, v := range d {
-					a = append(a, v)
-				}
+			if a := ig.declaredStringAlts(name); len(a) > 0 {
 				return a
-			} else if v, ok := formatValue(name); ok {
+			} else if field != nil && len(ig.fieldConsts[field]) > 0 {
+				return ig.fieldConstAlts(name, ig.fieldConsts[field])
+			} else if v, alt, ok := formatValue(name); ok {
+				if alt != "" {
+					return []any{v, alt, "x"}
+				}
 				return []any{v, "x"}
 			} else if reDateField.MatchString(name) {
 				return []any{ig.day(1), ig.day(0)}
@@ -185,6 +181,106 @@ func (ig *inputGen) altsFor(name string, t types.Type, depth int) []any {
 		}
 	}
 	return ig.alts(t, depth)
+}
+
+// declaredStringAlts returns the values declared for a string named name: module constants
+// prefixed by the name, else the column's CHECK IN / configured domain. nil when neither exists.
+func (ig *inputGen) declaredStringAlts(name string) []any {
+	if name == "" {
+		return nil
+	}
+	if m := ig.nameMatched(name); len(m) > 0 {
+		return m
+	}
+	if d := ig.colDomain[snake(name)]; len(d) > 0 {
+		a := make([]any, 0, len(d))
+		for _, v := range d {
+			a = append(a, v)
+		}
+		return a
+	}
+	return nil
+}
+
+// fieldConstAlts returns Go-compared constants for a struct field followed by a fallback
+// (formatValue if applicable, plus "x") so denylist checks still get an accepted value.
+func (ig *inputGen) fieldConstAlts(name string, d []string) []any {
+	a := make([]any, 0, len(d)+3)
+	seen := map[string]bool{}
+	add := func(s string) {
+		if !seen[s] {
+			seen[s] = true
+			a = append(a, s)
+		}
+	}
+	for _, v := range d {
+		add(v)
+	}
+	if v, alt, ok := formatValue(name); ok {
+		add(v)
+		if alt != "" {
+			add(alt)
+		}
+	}
+	add("x")
+	return a
+}
+
+type mapFieldAlts struct {
+	key  string
+	vals []any
+}
+
+// roundRobinMapAlts changes one map key at a time, round-robin over keys (every key's first
+// alternative before any key's second) so truncation to arg_variants does not starve later keys.
+func roundRobinMapAlts(def map[string]any, fieldAlts []mapFieldAlts) []any {
+	out := []any{def}
+	for round := 0; ; round++ {
+		added := false
+		for _, x := range fieldAlts {
+			if round >= len(x.vals) {
+				continue
+			}
+			m := make(map[string]any, len(def))
+			for k, val := range def {
+				m[k] = val
+			}
+			m[x.key] = x.vals[round]
+			out = append(out, m)
+			added = true
+		}
+		if !added {
+			return out
+		}
+	}
+}
+
+// roundRobinTupleAlts changes one tuple position at a time, round-robin over positions, up to limit.
+func roundRobinTupleAlts(params [][]any, limit int) [][]any {
+	def := make([]any, len(params))
+	for i, p := range params {
+		def[i] = p[0]
+	}
+	combos := [][]any{def}
+	for round := 1; ; round++ {
+		added := false
+		for i, p := range params {
+			if round >= len(p) {
+				continue
+			}
+			c := append([]any(nil), def...)
+			c[i] = p[round]
+			combos = append(combos, c)
+			added = true
+		}
+		if !added {
+			break
+		}
+	}
+	if len(combos) > limit {
+		combos = combos[:limit]
+	}
+	return combos
 }
 
 // actions returns the argument lists to try for e (params after ctx), at most limit.
@@ -236,21 +332,7 @@ func (ig *inputGen) actions(e *Entry, limit int) [][]json.RawMessage {
 			combos = next
 		}
 	} else {
-		def := make([]any, len(params))
-		for i, p := range params {
-			def[i] = p[0]
-		}
-		combos = [][]any{def}
-		for i, p := range params {
-			for _, v := range p[1:] {
-				c := append([]any(nil), def...)
-				c[i] = v
-				combos = append(combos, c)
-			}
-		}
-		if len(combos) > limit {
-			combos = combos[:limit]
-		}
+		combos = roundRobinTupleAlts(params, limit)
 	}
 	var out [][]json.RawMessage
 	for _, c := range combos {
@@ -710,24 +792,26 @@ func strconvNum(s string) (float64, bool) {
 var formatValues = []struct {
 	re  *regexp.Regexp
 	val string
+	alt string // optional second valid form
 }{
-	{regexp.MustCompile(`(?i)cnpj`), "11222333000181"},
-	{regexp.MustCompile(`(?i)(cpf|documento|^doc)`), "52998224725"},
-	{regexp.MustCompile(`(?i)e-?mail`), "cliente@example.com"},
-	{regexp.MustCompile(`(?i)cep|zip|postal`), "01001000"},
-	{regexp.MustCompile(`(?i)(celular|telefone|phone|fone|whats)`), "11987654321"},
-	{regexp.MustCompile(`(?i)^(nome|name)`), "Fulano de Tal"},
-	{regexp.MustCompile(`(?i)^uf$|estado$`), "SP"},
-	{regexp.MustCompile(`(?i)^(numero|number)$`), "100"},
+	{regexp.MustCompile(`(?i)cnpj`), "11222333000181", ""},
+	{regexp.MustCompile(`(?i)(cpf|documento|^doc)`), "52998224725", ""},
+	{regexp.MustCompile(`(?i)e-?mail`), "cliente@example.com", ""},
+	{regexp.MustCompile(`(?i)cep|zip|postal`), "01001000", ""},
+	// E.164 first (what seeds and regex CHECKs use); national digits-only form as an alternative
+	{regexp.MustCompile(`(?i)(celular|telefone|phone|fone|whats)`), "+5511987654321", "11987654321"},
+	{regexp.MustCompile(`(?i)^(nome|name)`), "Fulano de Tal", ""},
+	{regexp.MustCompile(`(?i)^uf$|estado$`), "SP", ""},
+	{regexp.MustCompile(`(?i)^(numero|number)$`), "100", ""},
 }
 
-func formatValue(field string) (string, bool) {
+func formatValue(field string) (string, string, bool) {
 	for _, f := range formatValues {
 		if f.re.MatchString(field) {
-			return f.val, true
+			return f.val, f.alt, true
 		}
 	}
-	return "", false
+	return "", "", false
 }
 
 func isPlainInt(t types.Type) bool {
@@ -785,18 +869,28 @@ func (ig *inputGen) inferHTTPPathParam(param string) []any {
 				tables = append(tables, t)
 			}
 		}
-		sort.Strings(tables)
+		var match []string
 		for _, tname := range tables {
-			tb := ig.schema.Tables[tname]
-			if tb == nil || tb.View {
-				continue
+			if tb := ig.schema.Tables[tname]; tb != nil && !tb.View && tb.ByName[sn] != nil {
+				match = append(match, tname)
 			}
-			if c := tb.ByName[sn]; c != nil {
-				return []any{
-					map[string]any{"$id": tb.Name, "col": c.Name, "i": 0},
-					map[string]any{"$id": tb.Name, "col": c.Name, "i": 1},
-				}
+		}
+		// The entity table owning the value is usually the one other tables point at
+		// (profiles.handle, not profile_changes.handle): most-referenced
+		// first, then the other tables' values as alternatives.
+		refs := ig.schema.referencedBy()
+		sort.Slice(match, func(i, j int) bool {
+			if refs[match[i]] != refs[match[j]] {
+				return refs[match[i]] > refs[match[j]]
 			}
+			return match[i] < match[j]
+		})
+		if len(match) > 0 {
+			var out []any
+			for _, tname := range match {
+				out = append(out, map[string]any{"$id": tname, "col": ig.schema.Tables[tname].ByName[sn].Name, "i": 0})
+			}
+			return append(out, map[string]any{"$id": match[0], "col": ig.schema.Tables[match[0]].ByName[sn].Name, "i": 1})
 		}
 	}
 	return ig.altsFor(param, types.Typ[types.String], 0)
@@ -811,11 +905,7 @@ func (ig *inputGen) jsonBodyAlts(t types.Type, depth int) []any {
 		return ig.alts(t, depth)
 	}
 	def := map[string]any{}
-	type fa struct {
-		key  string
-		vals []any
-	}
-	var fieldAlts []fa
+	var fieldAlts []mapFieldAlts
 	for i := 0; i < st.NumFields(); i++ {
 		key, keep := jsonFieldName(st, i)
 		if !keep {
@@ -827,34 +917,23 @@ func (ig *inputGen) jsonBodyAlts(t types.Type, depth int) []any {
 		// For pointer-to-scalar in JSON PATCH/PUT bodies (e.g. Email *string), prefer non-nil first so
 		// the default body actually supplies a value instead of sending all-nil (400 invalid_request).
 		if p, isPtr := ft.(*types.Pointer); isPtr {
-			inner := ig.altsFor(f.Name(), p.Elem(), depth+1)
+			inner := ig.altsForWithField(f, f.Name(), p.Elem(), depth+1)
 			a = append([]any{inner[0]}, nil)
 			if len(inner) > 1 {
 				a = append(a, inner[1:]...)
 			}
 		} else {
-			a = ig.altsFor(f.Name(), ft, depth+1)
+			a = ig.altsForWithField(f, f.Name(), ft, depth+1)
 		}
 		if len(a) == 0 {
 			continue
 		}
 		def[key] = a[0]
 		if len(a) > 1 {
-			fieldAlts = append(fieldAlts, fa{key: key, vals: a[1:]})
+			fieldAlts = append(fieldAlts, mapFieldAlts{key: key, vals: a[1:]})
 		}
 	}
-	out := []any{def}
-	for _, x := range fieldAlts {
-		for _, v := range x.vals {
-			m := map[string]any{}
-			for k, val := range def {
-				m[k] = val
-			}
-			m[x.key] = v
-			out = append(out, m)
-		}
-	}
-	return out
+	return roundRobinMapAlts(def, fieldAlts)
 }
 
 // httpActions returns 3-element JSON tuples [pathMap, queryMap, bodyObj] for a net/http handler.
@@ -864,29 +943,33 @@ func (ig *inputGen) httpActions(e *Entry, limit int) [][]json.RawMessage {
 	pathMaps := []any{map[string]any{}}
 	if len(meta.PathParams) > 0 {
 		def := map[string]any{}
-		type pa struct {
-			name string
-			vals []any
-		}
-		var alts []pa
+		var alts []mapFieldAlts
 		for _, p := range meta.PathParams {
 			vs := ig.inferHTTPPathParam(p)
+			if cs := meta.PathConsts[p]; len(cs) > 0 {
+				// the handler checks these literal values: try them first, deduplicating against vs
+				pre := make([]any, 0, len(cs)+len(vs))
+				seenC := map[string]bool{}
+				for _, c := range cs {
+					if !seenC[c] {
+						seenC[c] = true
+						pre = append(pre, c)
+					}
+				}
+				for _, v := range vs {
+					if s, ok := v.(string); ok && seenC[s] {
+						continue
+					}
+					pre = append(pre, v)
+				}
+				vs = pre
+			}
 			def[p] = vs[0]
 			if len(vs) > 1 {
-				alts = append(alts, pa{name: p, vals: vs[1:]})
+				alts = append(alts, mapFieldAlts{key: p, vals: vs[1:]})
 			}
 		}
-		pathMaps = []any{def}
-		for _, a := range alts {
-			for _, v := range a.vals {
-				m := map[string]any{}
-				for k, val := range def {
-					m[k] = val
-				}
-				m[a.name] = v
-				pathMaps = append(pathMaps, m)
-			}
-		}
+		pathMaps = roundRobinMapAlts(def, alts)
 	}
 	// Build queryMap alternatives.
 	queryMaps := []any{map[string]any{}}
@@ -920,18 +1003,7 @@ func (ig *inputGen) httpActions(e *Entry, limit int) [][]json.RawMessage {
 			combos = next
 		}
 	} else {
-		def := []any{pathMaps[0], queryMaps[0], bodies[0]}
-		combos = [][]any{def}
-		for i, p := range params {
-			for _, v := range p[1:] {
-				c := append([]any(nil), def...)
-				c[i] = v
-				combos = append(combos, c)
-			}
-		}
-		if len(combos) > limit {
-			combos = combos[:limit]
-		}
+		combos = roundRobinTupleAlts(params, limit)
 	}
 	var out [][]json.RawMessage
 	for _, c := range combos {

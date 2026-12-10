@@ -588,6 +588,13 @@ func (rb *rowBuilder) refValue(refTable, refCol string, k, depth int) string {
 
 // insert builds one row of t with id, overriding vals; FKs point to row k of their table.
 func (rb *rowBuilder) insert(t *Table, id, k int, vals map[string]string) string {
+	sql, _ := rb.insertKeyed(t, id, k, vals)
+	return sql
+}
+
+// insertKeyed is insert plus the row's primary-key literals ("" when the table has no PK),
+// so callers can skip rows whose key repeats (e.g. a PK domain smaller than the row count).
+func (rb *rowBuilder) insertKeyed(t *Table, id, k int, vals map[string]string) (string, string) {
 	var compFKVals map[string]string
 	for _, fk := range t.FKs {
 		if len(fk.Cols) <= 1 {
@@ -637,7 +644,7 @@ func (rb *rowBuilder) insert(t *Table, id, k int, vals map[string]string) string
 			}
 		}
 	}
-	var cols, lits []string
+	var cols, lits, pk []string
 	for _, c := range t.Columns {
 		v, ok := vals[c.Name]
 		hasOverride := len(rb.g.ColumnValues) > 0 && len(rb.g.ColumnValues[t.Name+"."+c.Name]) > 0
@@ -671,8 +678,11 @@ func (rb *rowBuilder) insert(t *Table, id, k int, vals map[string]string) string
 		}
 		cols = append(cols, fmt.Sprintf("%q", c.Name))
 		lits = append(lits, v)
+		if c.PK {
+			pk = append(pk, v)
+		}
 	}
-	return fmt.Sprintf("INSERT INTO %q (%s) VALUES (%s)", t.Name, strings.Join(cols, ","), strings.Join(lits, ","))
+	return fmt.Sprintf("INSERT INTO %q (%s) VALUES (%s)", t.Name, strings.Join(cols, ","), strings.Join(lits, ",")), strings.Join(pk, "\x00")
 }
 
 func (rb *rowBuilder) needCatalog(t string) {
@@ -719,11 +729,23 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 	}
 	catRows := max(2, g.MaxChildren)
 	var catalog []seedStmt
-	for i := 0; i < len(rb.order); i++ { // rb.order grows while building
-		tname := rb.order[i]
+	catKeys := map[string]bool{}
+	addCatalog := func(tname string) {
 		for k := 1; k <= catRows; k++ {
-			catalog = append(catalog, seedStmt{table: tname, sql: rb.insert(g.S.Tables[tname], k, k, nil)})
+			sql, key := rb.insertKeyed(g.S.Tables[tname], k, k, nil)
+			// a configured PK domain smaller than catRows repeats keys: keep the first row only
+			// (refs to row k resolve to the same key, so they still point at an existing row)
+			if key != "" {
+				if catKeys[tname+"\x00"+key] {
+					continue
+				}
+				catKeys[tname+"\x00"+key] = true
+			}
+			catalog = append(catalog, seedStmt{table: tname, sql: sql})
 		}
+	}
+	for i := 0; i < len(rb.order); i++ { // rb.order grows while building
+		addCatalog(rb.order[i])
 	}
 	prevCatalog := len(rb.order)
 	// aggregate completion: one row in each other table hanging from the root by a NOT NULL FK
@@ -742,10 +764,7 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 		}
 	}
 	for i := prevCatalog; i < len(rb.order); i++ {
-		tname := rb.order[i]
-		for k := 1; k <= catRows; k++ {
-			catalog = append(catalog, seedStmt{table: tname, sql: rb.insert(g.S.Tables[tname], k, k, nil)})
-		}
+		addCatalog(rb.order[i])
 	}
 	sp.Catalog = append(sp.Catalog, rb.order...)
 

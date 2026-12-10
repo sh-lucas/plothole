@@ -21,14 +21,14 @@ test-short:
 vet:
     go vet ./...
 
-# Run plothole check against any Go + sqlc module
-check dir inv *args:
-    go run ./cmd/plothole check -C {{quote(dir)}} -inv {{quote(inv)}} {{args}}
+# Run plothole check with a plothole.yaml (e.g. just check path/to/plothole.yaml -v)
+check config *args:
+    go run ./cmd/plothole check -c {{quote(config)}} {{args}}
 
 # Run the README orders example
 check-orders *args:
-    go run ./cmd/plothole check -C testdata/orders -inv testdata/orders/invariants.sql {{args}}
+    go run ./cmd/plothole check -c testdata/orders/plothole.yaml {{args}}
 
 # Run the toy self-test fixture
 check-toy *args:
-    go run ./cmd/plothole check -C testdata/toy -inv testdata/toy/invariants.sql {{args}}
+    go run ./cmd/plothole check -c testdata/toy/plothole.yaml {{args}}

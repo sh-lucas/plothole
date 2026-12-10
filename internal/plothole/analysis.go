@@ -28,6 +28,10 @@ type Analysis struct {
 	genNamed []*types.Named
 	rawQ     map[string]*Query
 	consts   []*types.Const // module package-level untyped/basic string constants
+	// fieldConsts: Go struct field (*types.Var) -> string constants module code compares it with
+	// (d.Version == "A", switch d.Kind { case "x": }); keyed by *types.Var so unrelated structs
+	// (including stdlib types like http.Request.Method) never collide on bare field names.
+	fieldConsts map[*types.Var][]string
 }
 
 // Site is a call of a query from module code.
@@ -149,8 +153,93 @@ func Analyze(p *Project) (*Analysis, error) {
 			}
 		}
 	}
+	a.fieldConsts = a.collectFieldConsts()
 	a.findEntries()
 	return a, nil
+}
+
+// collectFieldConsts finds `<struct field> ==/!= "<const>"` comparisons in module code.
+// Keyed by *types.Var so fields on distinct structs never collide.
+// Fields compared only with "" (emptiness checks) get no domain.
+func (a *Analysis) collectFieldConsts() map[*types.Var][]string {
+	seen := map[*types.Var]map[string]bool{}
+	fieldVar := func(v ssa.Value) (*types.Var, bool) {
+		for {
+			switch x := v.(type) {
+			case *ssa.UnOp:
+				if x.Op != token.MUL {
+					return nil, false
+				}
+				v = x.X
+			case *ssa.FieldAddr:
+				st, ok := types.Unalias(x.X.Type()).Underlying().(*types.Pointer)
+				if !ok {
+					return nil, false
+				}
+				s, ok := st.Elem().Underlying().(*types.Struct)
+				if !ok {
+					return nil, false
+				}
+				return s.Field(x.Field), true
+			case *ssa.Field:
+				s, ok := types.Unalias(x.X.Type()).Underlying().(*types.Struct)
+				if !ok {
+					return nil, false
+				}
+				return s.Field(x.Field), true
+			default:
+				return nil, false
+			}
+		}
+	}
+	strConst := func(v ssa.Value) (string, bool) {
+		c, ok := v.(*ssa.Const)
+		if !ok || c.Value == nil || c.Value.Kind() != constant.String {
+			return "", false
+		}
+		return constant.StringVal(c.Value), true
+	}
+	for fn := range ssautil.AllFunctions(a.Prog) {
+		if !a.isModFn(fn) {
+			continue
+		}
+		for _, b := range fn.Blocks {
+			for _, ins := range b.Instrs {
+				bo, ok := ins.(*ssa.BinOp)
+				if !ok || (bo.Op != token.EQL && bo.Op != token.NEQ) {
+					continue
+				}
+				for _, pair := range [][2]ssa.Value{{bo.X, bo.Y}, {bo.Y, bo.X}} {
+					f, okF := fieldVar(pair[0])
+					c, okC := strConst(pair[1])
+					if okF && okC {
+						if seen[f] == nil {
+							seen[f] = map[string]bool{}
+						}
+						seen[f][c] = true
+					}
+				}
+			}
+		}
+	}
+	out := map[*types.Var][]string{}
+	for f, cs := range seen {
+		var vals []string
+		for c := range cs {
+			if c != "" {
+				vals = append(vals, c)
+			}
+		}
+		if len(vals) == 0 {
+			continue
+		}
+		sort.Strings(vals)
+		if cs[""] {
+			vals = append(vals, "")
+		}
+		out[f] = vals
+	}
+	return out
 }
 
 func (a *Analysis) isModFn(fn *ssa.Function) bool {

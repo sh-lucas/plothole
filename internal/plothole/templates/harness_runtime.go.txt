@@ -1137,6 +1137,11 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 			res.out.Err = err.Error()
 		}
 	}()
+	// a call that ran into the per-call deadline did not complete (e.g. a worker loop that only
+	// stops on ctx.Done() and returns nil): record it as a failure, not as a completed run
+	if ctx.Err() == context.DeadlineExceeded && res.out.Panic == "" && res.out.InfraErr == "" {
+		res.out.Err = plotholeTimeoutErr(plan.TimeoutMS, res.out.Err)
+	}
 	cancel()
 	rec.on.Store(false)
 	rec.mu.Lock()
@@ -1291,6 +1296,11 @@ func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, ch
 			out.Err = err.Error()
 		}
 	}()
+	// a call that ran into the per-call deadline did not complete (e.g. a worker loop that only
+	// stops on ctx.Done() and returns nil): record it as a failure, not as a completed run
+	if ctx.Err() == context.DeadlineExceeded && out.Panic == "" && out.InfraErr == "" {
+		out.Err = plotholeTimeoutErr(plan.TimeoutMS, out.Err)
+	}
 	cancel()
 	rec.on.Store(false)
 	rec.mu.Lock()
@@ -1381,12 +1391,18 @@ func (env *plotholeEnv) runPair(w int, node *plotholeNode, a, b, k int) (res plo
 	doneA := make(chan done, 1)
 	go func() {
 		x, e, o := env.call(db, ctxA, plan.Actions[a], node.ClockStep)
+		if ctxA.Err() == context.DeadlineExceeded && !strings.HasPrefix(e, "panic: ") {
+			e = plotholeTimeoutErr(2*plan.TimeoutMS, e)
+		}
 		doneA <- done{x, e, o}
 	}()
 	runB := func() bool {
 		ctxB, cancelB := context.WithTimeout(env.clockCtx(context.Background(), node.ClockStep), to)
 		defer cancelB()
 		x, e, o := env.call(db, ctxB, plan.Actions[b], node.ClockStep)
+		if ctxB.Err() == context.DeadlineExceeded && !strings.HasPrefix(e, "panic: ") {
+			e = plotholeTimeoutErr(plan.TimeoutMS, e)
+		}
 		res.ArgsB = x
 		if e != "" {
 			res.Err += " | B: " + e
@@ -1522,4 +1538,13 @@ func (env *plotholeEnv) loadSeed(t *testing.T, s plotholeSeed) (plotholeSeedLoad
 		dump:   plotholeDump(db, env.tabs),
 		bad:    bad,
 	}, ""
+}
+
+// plotholeTimeoutErr marks a call that hit the per-call deadline.
+func plotholeTimeoutErr(ms int, err string) string {
+	msg := fmt.Sprintf("plothole: timeout: call did not return within %dms (blocking loop or long-running worker?)", ms)
+	if err != "" {
+		msg += ": " + err
+	}
+	return msg
 }

@@ -3,6 +3,8 @@ package plothole
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"go/types"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +13,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/tools/go/ssa"
+	"golang.org/x/tools/go/ssa/ssautil"
 )
 
 func TestSQLParseStringParensAndClassify(t *testing.T) {
@@ -578,6 +583,81 @@ func TestSeedGenUUIDCompositePKAndColumnValues(t *testing.T) {
 	for _, want := range []string{"draft", "published", "archived"} {
 		if !statuses[want] {
 			t.Fatalf("missing configured status %q in generated seeds: %v", want, statuses)
+		}
+	}
+}
+
+// A PK domain from seeds.column_values smaller than the catalog row count must not insert
+// duplicate keys (it aborted the whole run); refs to every catalog row must still resolve.
+func TestSeedGenCatalogPKDomainSmallerThanRows(t *testing.T) {
+	s, db, err := LoadSchema([]string{`
+		CREATE TABLE client (
+			id TEXT PRIMARY KEY,
+			secret TEXT NOT NULL
+		);
+		CREATE TABLE profile (
+			id INTEGER PRIMARY KEY,
+			client_id TEXT NOT NULL REFERENCES client(id),
+			status TEXT NOT NULL CHECK (status IN ('linked', 'unlinked'))
+		);
+	`})
+	if err != nil {
+		t.Fatalf("LoadSchema: %v", err)
+	}
+	defer db.Close()
+	invSQL := `SELECT p.id FROM profile p WHERE p.status = 'gone'`
+	sg := &SeedGen{
+		S:            s,
+		Invs:         []*Invariant{{Name: "never_gone", SQL: invSQL, Refs: Refs(invSQL)}},
+		Now:          "2026-01-01 00:00:00",
+		MaxChildren:  3,
+		MaxSeeds:     200,
+		MaxCand:      50000,
+		ColumnValues: map[string][]string{"client.id": {"acme"}},
+	}
+	seeds, sp, err := sg.Generate(db)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if len(sp.Catalog) != 1 || sp.Catalog[0] != "client" {
+		t.Fatalf("Catalog = %v, want [client]", sp.Catalog)
+	}
+	if len(seeds) == 0 {
+		t.Fatal("expected seeds")
+	}
+	for _, sd := range seeds {
+		_, checkDB, err := LoadSchema(s.SQL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := checkDB.Exec("PRAGMA foreign_keys=ON"); err != nil {
+			t.Fatal(err)
+		}
+		for _, st := range sd.Stmts {
+			if _, err := checkDB.Exec(st); err != nil {
+				checkDB.Close()
+				t.Fatalf("seed %s stmt %s failed: %v", sd.Name, st, err)
+			}
+		}
+		var ids []string
+		rows, err := checkDB.Query("SELECT id FROM client ORDER BY id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var id string
+			rows.Scan(&id)
+			ids = append(ids, id)
+		}
+		rows.Close()
+		var bad int
+		checkDB.QueryRow("SELECT COUNT(*) FROM profile WHERE client_id <> 'acme'").Scan(&bad)
+		checkDB.Close()
+		if len(ids) != 1 || ids[0] != "acme" {
+			t.Fatalf("seed %s: client ids = %v, want [acme]", sd.Name, ids)
+		}
+		if bad != 0 {
+			t.Fatalf("seed %s: %d profile rows reference a client other than acme", sd.Name, bad)
 		}
 	}
 }
@@ -1873,5 +1953,337 @@ func TestAnalyzeAndCodegenHTTPHandlers(t *testing.T) {
 	}
 	if len(h.entries) != 5 || len(h.unwired) != 0 {
 		t.Fatalf("expected all 5 HTTP handlers wired cleanly; wired=%d unwired=%v", len(h.entries), h.unwired)
+	}
+}
+
+// Go-side domains: string constants compared with a struct field (==, !=, switch) become that
+// exact field's (*types.Var) domain with a non-constant fallback; unrelated structs (and stdlib
+// types like http.Request.Method) never collide on bare field names, and ""-only checks get none.
+func TestAnalyzeFieldConsts(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module example.com/fieldconsts\n\ngo 1.27\n",
+		"sqlc.yaml": `version: "2"
+sql:
+  - engine: sqlite
+    queries: db/queries.sql
+    schema: db/schema.sql
+    gen:
+      go:
+        package: db
+        out: internal/db
+`,
+		"db/schema.sql":  "CREATE TABLE policy (id INTEGER PRIMARY KEY, data TEXT NOT NULL);\n",
+		"db/queries.sql": "-- name: SetData :exec\nUPDATE policy SET data = ? WHERE id = 1;\n",
+		"internal/db/db.go": `package db
+
+import "context"
+import "database/sql"
+
+type Queries struct{ db *sql.DB }
+
+func New(db *sql.DB) *Queries { return &Queries{db: db} }
+
+func (q *Queries) SetData(ctx context.Context, data string) error {
+	_, err := q.db.ExecContext(ctx, "UPDATE policy SET data = ? WHERE id = 1", data)
+	return err
+}
+`,
+		"svc/svc.go": `package svc
+
+import "net/http"
+
+type Payload struct {
+	Version string
+	Channel *string
+	Name    string
+	Role    string
+	Method  string
+}
+
+type Config struct {
+	Name    string
+	Version string
+}
+
+func (p Payload) valid() bool {
+	return (p.Version == "" || p.Version == "B" || p.Version == "A") && p.Name != "" && p.Role != "superadmin"
+}
+
+func (c Config) isProd() bool {
+	return c.Name == "prod"
+}
+
+func kindOK(r *http.Request) bool {
+	return r.Method == "POST" && r.PathValue("kind") != "billing" && r.PathValue("kind") != ""
+}
+
+func channelOK(p *Payload) bool {
+	switch *p.Channel {
+	case "sms", "email":
+		return true
+	}
+	return false
+}
+
+type Envelope[T any] struct {
+	Kind string
+	Body T
+}
+
+func genericKind[T any](e Envelope[T]) bool { return e.Kind == "pong" }
+
+func HandleEnvelope(e Envelope[int]) bool { return e.Kind == "ping" || genericKind(e) }
+`,
+	}
+	for rel, content := range files {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := LoadProject(dir)
+	if err != nil {
+		t.Fatalf("LoadProject: %v", err)
+	}
+	a, err := Analyze(p)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	var payloadSt, cfgSt *types.Struct
+	for _, n := range a.modNamed {
+		switch n.Obj().Name() {
+		case "Payload":
+			payloadSt = n.Underlying().(*types.Struct)
+		case "Config":
+			cfgSt = n.Underlying().(*types.Struct)
+		}
+	}
+	if payloadSt == nil || cfgSt == nil {
+		t.Fatalf("missing Payload or Config struct in modNamed")
+	}
+	fieldByName := func(st *types.Struct, name string) *types.Var {
+		for i := 0; i < st.NumFields(); i++ {
+			if st.Field(i).Name() == name {
+				return st.Field(i)
+			}
+		}
+		t.Fatalf("field %s not found", name)
+		return nil
+	}
+	pVersion := fieldByName(payloadSt, "Version")
+	pChannel := fieldByName(payloadSt, "Channel")
+	pName := fieldByName(payloadSt, "Name")
+	pRole := fieldByName(payloadSt, "Role")
+	pMethod := fieldByName(payloadSt, "Method")
+	cName := fieldByName(cfgSt, "Name")
+	cVersion := fieldByName(cfgSt, "Version")
+
+	if got := strings.Join(a.fieldConsts[pVersion], ","); got != "A,B," {
+		t.Fatalf("Payload.Version domain = %q, want A,B,", got)
+	}
+	if got := strings.Join(a.fieldConsts[pChannel], ","); got != "email,sms" {
+		t.Fatalf("Payload.Channel domain (switch on *ptr field) = %q, want email,sms", got)
+	}
+	if got := strings.Join(a.fieldConsts[cName], ","); got != "prod" {
+		t.Fatalf("Config.Name domain = %q, want prod", got)
+	}
+	// Isolation: unrelated structs and stdlib fields must not leak across *types.Var
+	if d, ok := a.fieldConsts[pName]; ok {
+		t.Fatalf("Payload.Name only compared with \"\" must have no domain (Config.Name leaked?), got %v", d)
+	}
+	if d, ok := a.fieldConsts[pMethod]; ok {
+		t.Fatalf("Payload.Method must not inherit http.Request.Method domain, got %v", d)
+	}
+	if d, ok := a.fieldConsts[cVersion]; ok {
+		t.Fatalf("Config.Version must not inherit Payload.Version domain, got %v", d)
+	}
+
+	ig := newInputGen(nil, nil, nil, nil, nil, "")
+	ig.fieldConsts = a.fieldConsts
+	// Payload.Version includes fallback "x" after constants
+	if got := ig.altsForWithField(pVersion, "Version", types.Typ[types.String], 1); len(got) != 4 || got[0] != "A" || got[3] != "x" {
+		t.Fatalf("altsForWithField(Payload.Version) = %v, want [A B \"\" x]", got)
+	}
+	// Denylist field Payload.Role keeps fallback "x" so accepted values are still tried
+	if got := ig.altsForWithField(pRole, "Role", types.Typ[types.String], 1); len(got) != 2 || got[0] != "superadmin" || got[1] != "x" {
+		t.Fatalf("altsForWithField(Payload.Role) = %v, want [superadmin x]", got)
+	}
+	// Payload.Name keeps formatValue instead of being shadowed by Config.Name == "prod"
+	if got := ig.altsForWithField(pName, "Name", types.Typ[types.String], 1); len(got) == 0 || got[0] != "Fulano de Tal" {
+		t.Fatalf("altsForWithField(Payload.Name) = %v, want Fulano de Tal first", got)
+	}
+	// Pointer field Payload.Channel works for non-HTTP structs too
+	if got := ig.altsForWithField(pChannel, "Channel", pChannel.Type(), 1); len(got) != 4 || got[0] != nil || got[1] != "email" || got[3] != "x" {
+		t.Fatalf("altsForWithField(Payload.Channel) = %v, want [<nil> email sms x]", got)
+	}
+
+	// Generic structs: comparisons in the generic body (Envelope[T]) and on an instance
+	// (Envelope[int]) reach the field of the instance an entry would take as a parameter.
+	// Holds because Analyze builds SSA with ssa.InstantiateGenerics and go/types canonicalizes
+	// instances (same *types.Var for Envelope[int].Kind everywhere).
+	var envKind *types.Var
+	for fn := range ssautil.AllFunctions(a.Prog) {
+		if fn.Name() == "HandleEnvelope" && fn.Signature.Params().Len() == 1 {
+			envKind = fieldByName(fn.Signature.Params().At(0).Type().Underlying().(*types.Struct), "Kind")
+		}
+	}
+	if envKind == nil {
+		t.Fatal("HandleEnvelope not found")
+	}
+	if got := ig.altsForWithField(envKind, "Kind", types.Typ[types.String], 1); fmt.Sprint(got) != "[ping pong x]" {
+		t.Fatalf("altsForWithField(Envelope[int].Kind) = %v, want [ping pong x]", got)
+	}
+
+	// r.PathValue("kind") != "billing": the compared constant (not "") is the path domain
+	var pathConsts []string
+	for fn := range ssautil.AllFunctions(a.Prog) {
+		if fn.Name() != "kindOK" {
+			continue
+		}
+		for _, b := range fn.Blocks {
+			for _, ins := range b.Instrs {
+				if call, ok := ins.(*ssa.Call); ok && call.Call.StaticCallee() != nil && call.Call.StaticCallee().Name() == "PathValue" {
+					pathConsts = append(pathConsts, comparedStringConsts(call)...)
+				}
+			}
+		}
+	}
+	if got := strings.Join(pathConsts, ","); got != "billing" {
+		t.Fatalf("PathValue compared constants = %q, want billing", got)
+	}
+}
+
+// Body and struct variants change one field at a time, round-robin over fields, so a variant
+// limit does not starve the last fields of the struct.
+func TestJSONBodyAltsRoundRobin(t *testing.T) {
+	str := types.Typ[types.String]
+	st := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Email", str, false),
+		types.NewField(0, nil, "Phone", str, false),
+		types.NewField(0, nil, "Version", str, false),
+	}, nil)
+	ig := newInputGen(nil, nil, nil, nil, nil, "")
+	ig.fieldConsts = map[*types.Var][]string{st.Field(2): {"A", ""}}
+	extractChanged := func(alts []any) string {
+		var changed []string
+		def := alts[0].(map[string]any)
+		for _, a := range alts[1:] {
+			m := a.(map[string]any)
+			for k, v := range m {
+				if v != def[k] {
+					changed = append(changed, fmt.Sprintf("%s=%v", k, v))
+				}
+			}
+		}
+		return strings.Join(changed, ",")
+	}
+	// defaults: Email=cliente@example.com, Phone=+5511987654321, Version=A
+	want := "Email=x,Phone=11987654321,Version=,Phone=x,Version=x"
+	if got := extractChanged(ig.jsonBodyAlts(st, 1)); got != want {
+		t.Fatalf("jsonBodyAlts variant order = %s, want %s", got, want)
+	}
+	// Non-HTTP Go struct alts follow the same round-robin order
+	if got := extractChanged(ig.alts(st, 1)); got != want {
+		t.Fatalf("alts(Struct) variant order = %s, want %s", got, want)
+	}
+	// Tuple round-robin interleaves across positions rather than exhausting position 0 first
+	tuples := roundRobinTupleAlts([][]any{{"a0", "a1", "a2"}, {"b0", "b1"}}, 4)
+	if len(tuples) != 4 || tuples[1][0] != "a1" || tuples[2][1] != "b1" || tuples[3][0] != "a2" {
+		t.Fatalf("roundRobinTupleAlts = %v, want [a0 b0], [a1 b0], [a0 b1], [a2 b0]", tuples)
+	}
+}
+
+// HTTP inputs: path params come from the entity table other tables reference (not the
+// alphabetically first table with that column), PathConsts deduplicates, and phones default to E.164.
+func TestInputGenHTTPPathParamAndPhone(t *testing.T) {
+	s, db, err := LoadSchema([]string{`
+		CREATE TABLE users (id TEXT PRIMARY KEY);
+		CREATE TABLE profiles (
+			user_id TEXT NOT NULL REFERENCES users(id),
+			tenant_id TEXT NOT NULL,
+			handle TEXT NOT NULL,
+			PRIMARY KEY (user_id, tenant_id),
+			UNIQUE (tenant_id, handle)
+		);
+		CREATE TABLE profile_changes (
+			id TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL,
+			tenant_id TEXT NOT NULL,
+			handle TEXT NOT NULL,
+			FOREIGN KEY (user_id, tenant_id) REFERENCES profiles(user_id, tenant_id)
+		);
+		CREATE TABLE profile_settings (
+			user_id TEXT NOT NULL,
+			tenant_id TEXT NOT NULL,
+			PRIMARY KEY (user_id, tenant_id),
+			FOREIGN KEY (user_id, tenant_id) REFERENCES profiles(user_id, tenant_id)
+		);
+	`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	entry := &Entry{
+		Key:    "api.Handler.QueueEdit",
+		Writes: map[string]*Query{"q1": {DML: &DML{Kind: "INSERT", Table: "profile_changes"}}},
+		Reads:  map[string]*Query{"q2": {Reads: []string{"profiles", "profile_changes"}}},
+	}
+	ig := newInputGen(s, entry, nil, nil, nil, "profiles")
+	vs := ig.inferHTTPPathParam("handle")
+	tabs := make([]string, 0, len(vs))
+	for _, v := range vs {
+		m, _ := v.(map[string]any)
+		tabs = append(tabs, fmt.Sprint(m["$id"], ":", m["i"]))
+	}
+	if got := strings.Join(tabs, ","); got != "profiles:0,profile_changes:0,profiles:1" {
+		t.Fatalf("handle sources = %s, want profiles:0,profile_changes:0,profiles:1", got)
+	}
+	if got := ig.altsFor("Phone", types.Typ[types.String], 1); len(got) != 3 || got[0] != "+5511987654321" || got[1] != "11987654321" {
+		t.Fatalf("altsFor(Phone) = %v, want E.164 first, national form second", got)
+	}
+	// PathConsts deduplicates against inferred string values (e.g. colDomain/default "x")
+	entry.HTTP = &HTTPMeta{
+		Method:     "POST",
+		Pattern:    "/v1/{kind}",
+		PathParams: []string{"kind"},
+		PathConsts: map[string][]string{"kind": {"billing", "x"}},
+	}
+	acts := ig.httpActions(entry, 16)
+	seenKinds := map[string]int{}
+	for _, a := range acts {
+		var pm map[string]string
+		if err := json.Unmarshal(a[0], &pm); err != nil {
+			t.Fatal(err)
+		}
+		seenKinds[pm["kind"]]++
+	}
+	if seenKinds["billing"] != 1 || seenKinds["x"] != 1 {
+		t.Fatalf("expected deduplicated PathConsts in httpActions, got counts %v", seenKinds)
+	}
+}
+
+// A declared domain (CHECK IN / configured column values) outranks Go-compared constants for
+// both a string field and a *string field; the pointer form only adds nil in front.
+func TestFieldConstsYieldToDeclaredDomain(t *testing.T) {
+	str := types.Typ[types.String]
+	plain := types.NewField(0, nil, "Channel", str, false)
+	ptr := types.NewField(0, nil, "Channel", types.NewPointer(str), false)
+	ig := newInputGen(nil, nil, nil, nil, nil, "")
+	ig.fieldConsts = map[*types.Var][]string{plain: {"email", "sms"}, ptr: {"email", "sms"}}
+	ig.colDomain["channel"] = []string{"push", "sms"}
+	if got := fmt.Sprint(ig.altsForWithField(plain, "Channel", plain.Type(), 1)); got != "[push sms]" {
+		t.Fatalf("string field = %s, want [push sms]", got)
+	}
+	if got := fmt.Sprint(ig.altsForWithField(ptr, "Channel", ptr.Type(), 1)); got != "[<nil> push sms]" {
+		t.Fatalf("*string field = %s, want [<nil> push sms]", got)
+	}
+	// without a declared domain both fall back to the Go-compared constants
+	delete(ig.colDomain, "channel")
+	if got := fmt.Sprint(ig.altsForWithField(ptr, "Channel", ptr.Type(), 1)); got != "[<nil> email sms x]" {
+		t.Fatalf("*string field without domain = %s, want [<nil> email sms x]", got)
 	}
 }

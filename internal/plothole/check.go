@@ -654,6 +654,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		ig := newInputGen(schema, e, a.consts, colValues, o.ExplicitInputs, space.Root)
 		ig.clockEnabled = clockEnabled
 		ig.genNamed = a.genNamed
+		ig.fieldConsts = a.fieldConsts
 		ig.sqlDBT = sqlDBT
 		ig.pgxPoolT = pgxPoolT
 		for _, args := range ig.actions(e, o.ArgVariants) {
@@ -828,6 +829,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		return nil, err
 	}
 	rep := buildReport(invs, space, seeds, actions, h, res, time.Since(t0), time.Since(tb), o.Policy)
+	rep.RaceStats.IntraTx = pl.IntraTxRaces
 	rep.Warnings = append(rep.Warnings, validateOptsAgainstSchema(schema, a.Entries, o)...)
 	return rep, nil
 }

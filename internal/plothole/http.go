@@ -2,8 +2,10 @@ package plothole
 
 import (
 	"go/constant"
+	"go/token"
 	"go/types"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -20,6 +22,8 @@ type HTTPMeta struct {
 	PathParams  []string   // path parameter names from pattern and r.PathValue(...)
 	QueryParams []string   // query/form parameter names from r.URL.Query().Get(...) / r.FormValue(...)
 	BodyType    types.Type // struct type decoded from JSON body (may be an anonymous local struct)
+	// PathConsts: string constants a path parameter is compared with (r.PathValue("kind") == "billing")
+	PathConsts map[string][]string
 }
 
 func isHTTPResponseWriter(t types.Type) bool {
@@ -303,7 +307,18 @@ func (a *Analysis) inspectHTTPMeta(e *Entry, baseMethod, basePattern string, bas
 				// r.PathValue("param")
 				if callee.Name() == "PathValue" && callee.Pkg != nil && callee.Pkg.Pkg.Path() == "net/http" && len(c.Args) >= 2 {
 					if k, ok := c.Args[1].(*ssa.Const); ok && k.Value != nil && k.Value.Kind() == constant.String {
-						addPath(constant.StringVal(k.Value))
+						name := constant.StringVal(k.Value)
+						addPath(name)
+						if v, isVal := ins.(ssa.Value); isVal {
+							for _, cv := range comparedStringConsts(v) {
+								if meta.PathConsts == nil {
+									meta.PathConsts = map[string][]string{}
+								}
+								if !slices.Contains(meta.PathConsts[name], cv) {
+									meta.PathConsts[name] = append(meta.PathConsts[name], cv)
+								}
+							}
+						}
 					}
 					continue
 				}
@@ -344,6 +359,9 @@ func (a *Analysis) inspectHTTPMeta(e *Entry, baseMethod, basePattern string, bas
 	}
 	sort.Strings(meta.PathParams)
 	sort.Strings(meta.QueryParams)
+	for _, cs := range meta.PathConsts {
+		sort.Strings(cs)
+	}
 	return meta
 }
 
@@ -483,4 +501,30 @@ func (a *Analysis) findHTTPEntries() {
 		a.Entries = append(a.Entries, e)
 		existing[k] = true
 	}
+}
+
+// comparedStringConsts returns the non-empty string constants v is compared with (==, !=).
+func comparedStringConsts(v ssa.Value) []string {
+	var out []string
+	refs := v.Referrers()
+	if refs == nil {
+		return nil
+	}
+	for _, r := range *refs {
+		bo, ok := r.(*ssa.BinOp)
+		if !ok || (bo.Op != token.EQL && bo.Op != token.NEQ) {
+			continue
+		}
+		other := bo.X
+		if other == v {
+			other = bo.Y
+		}
+		if k, ok := other.(*ssa.Const); ok && k.Value != nil && k.Value.Kind() == constant.String {
+			if s := constant.StringVal(k.Value); s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }

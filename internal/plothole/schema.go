@@ -339,3 +339,16 @@ func (s *Schema) TopoOrder() []string {
 	}
 	return out
 }
+
+// referencedBy counts, per table, the foreign keys of other tables pointing at it.
+func (s *Schema) referencedBy() map[string]int {
+	out := map[string]int{}
+	for name, t := range s.Tables {
+		for _, fk := range t.FKs {
+			if fk.RefTable != name {
+				out[fk.RefTable]++
+			}
+		}
+	}
+	return out
+}

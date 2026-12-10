@@ -2,6 +2,8 @@ version: 1
 module: .
 engine: sqlite
 invariants: invariants.sql
+entries:
+  exclude: ^flow\.(RunExpiryWorker|ClaimHangsOnRetry)$ # block until ctx is cancelled; see TestBlockingWorkerTimeout, TestIdempotencyRetryTimeout
 checks:
   idempotency:
     - ^flow\.Service\.MarkChecked$

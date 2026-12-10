@@ -645,6 +645,7 @@ func TestPlothole(t *testing.T) {
 
 	type actStat struct {
 		Runs, Changed, Panics, Viol int
+		IdemTimeouts                int // idempotency retries that hit the per-call deadline
 		Errs                        map[string]int
 		InfraErrs                   map[string]int
 	}
@@ -961,6 +962,12 @@ func TestPlothole(t *testing.T) {
 				stats[idemJobs[i].action].InfraErrs[msg]++
 				continue
 			}
+			// a retry that ran into the per-call deadline did not complete: its writes say nothing
+			// about idempotency, so it is counted apart and not judged
+			if strings.HasPrefix(outRec.Err, "plothole: timeout:") {
+				stats[idemJobs[i].action].IdemTimeouts++
+				continue
+			}
 			if !idemOK[i] || (!idemChanged[i] && len(outRec.Viol) == 0) {
 				continue
 			}
@@ -1162,7 +1169,7 @@ func TestPlothole(t *testing.T) {
 	}
 
 	for i, st := range stats {
-		enc.Encode(plotholeOut{Type: "stat", Action: i, Stats: map[string]any{"runs": st.Runs, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "errs": st.Errs, "infra_errs": st.InfraErrs}})
+		enc.Encode(plotholeOut{Type: "stat", Action: i, Stats: map[string]any{"runs": st.Runs, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "idem_timeouts": st.IdemTimeouts, "errs": st.Errs, "infra_errs": st.InfraErrs}})
 	}
 	enc.Encode(plotholeOut{Type: "done", Stats: map[string]any{"states": len(nodes), "viol_count": violCount, "reach_viol_count": reachViol, "reach_expanded": reachExpanded, "race_runs": raceRuns, "race_states": raceStates, "partial": plotholePartial.Load()}})
 }

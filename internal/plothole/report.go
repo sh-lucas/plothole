@@ -150,8 +150,9 @@ type ReportExample struct {
 }
 
 type ReportRaceStats struct {
-	Runs   int `json:"runs"`
-	States int `json:"states"`
+	Runs    int  `json:"runs"`
+	States  int  `json:"states"`
+	IntraTx bool `json:"intra_tx,omitempty"` // A could also pause inside an open transaction (Postgres intra_tx_races)
 }
 
 type ReportRace struct {
@@ -523,12 +524,14 @@ func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planA
 
 	okRuns := map[string]int{}
 	allRuns := map[string]int{}
+	idemTimeouts := map[string]int{}
 	for ai, st := range r.stats {
 		if ai < 0 || ai >= len(actions) || actions[ai].Entry == AdvanceClockEntry {
 			continue
 		}
 		e := actions[ai].Entry
 		allRuns[e] += num(st, "runs")
+		idemTimeouts[e] += num(st, "idem_timeouts")
 		bad := 0
 		if errs, ok := st["errs"].(map[string]any); ok {
 			for _, n := range errs {
@@ -717,6 +720,17 @@ func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planA
 				Rows:       rows,
 			})
 		}
+	}
+
+	var idemTOKeys []string
+	for e, n := range idemTimeouts {
+		if n > 0 {
+			idemTOKeys = append(idemTOKeys, e)
+		}
+	}
+	sort.Strings(idemTOKeys)
+	for _, e := range idemTOKeys {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("idempotency: %d retries of %s hit the per-call timeout and were not judged", idemTimeouts[e], e))
 	}
 
 	if len(r.idems) > 0 {
@@ -923,8 +937,12 @@ func FormatText(w io.Writer, r *Report) error {
 	}
 
 	if r.RaceStats.Runs > 0 {
-		fmt.Fprintf(w, "INTERLEAVINGS — %d runs from %d reachable states: A paused before a statement outside a transaction, B ran to the end, A resumed\n",
-			r.RaceStats.Runs, r.RaceStats.States)
+		where := "outside a transaction"
+		if r.RaceStats.IntraTx {
+			where = "(inside or outside a transaction)"
+		}
+		fmt.Fprintf(w, "INTERLEAVINGS — %d runs from %d reachable states: A paused before a statement %s, B ran to the end, A resumed\n",
+			r.RaceStats.Runs, r.RaceStats.States, where)
 		if len(r.Races) == 0 {
 			fmt.Fprintln(w, "  no violation that the sequential orders A;B and B;A do not also produce")
 		}

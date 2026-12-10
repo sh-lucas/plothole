@@ -94,6 +94,7 @@ func TestToy(t *testing.T) {
 		"HOLDS (in scope)  balance_not_negative",
 		"VIOLATED (reachable)  closed_is_final",
 		"  by bank.Service.Reopen",
+		"A paused before a statement outside a transaction", // SQLite: no intra-tx yield points
 	} {
 		if !strings.Contains(rep, want) {
 			t.Errorf("report lacks %q", want)
@@ -229,6 +230,7 @@ func TestPGBank(t *testing.T) {
 		"  by bank.Service.Reopen",
 		"RACE  balance_matches_ledger — A=bank.Service.WithdrawUnsafe ‖ B=bank.Service.WithdrawUnsafe",
 		"HOLDS (in scope)  balance_not_negative",
+		"A paused before a statement (inside or outside a transaction)", // intra_tx_races: true
 	} {
 		if !strings.Contains(rep, want) {
 			t.Errorf("report lacks %q", want)
@@ -543,6 +545,99 @@ func TestWorkflowScale(t *testing.T) {
 	assertEntryCompleted(t, rep, "flow.Service.MarkChecked", "flow.ExpireAssignments")
 	if t.Failed() {
 		t.Log(rep)
+	}
+}
+
+// TestBlockingWorkerTimeout checks that an entrypoint that only returns when its context is
+// cancelled (a background worker loop) is reported as a timeout failure, not as a completed run.
+func TestBlockingWorkerTimeout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a harness")
+	}
+	bin := buildPlothole(t)
+	mod, err := filepath.Abs(filepath.Join("..", "..", "testdata", "workflow_scale"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(t.TempDir(), "plothole.yaml")
+	if err := os.WriteFile(cfg, []byte(`version: 1
+module: `+mod+`
+engine: sqlite
+invariants: `+filepath.Join(mod, "invariants.sql")+`
+entries:
+  include: ^flow\.RunExpiryWorker$
+search:
+  workers: 2
+  reach_depth: 1
+  reach_states: 1
+  race_states: 0
+  no_legal: true
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep, errOut, code := runPlothole(bin, "check", "-c", cfg)
+	if code == 2 {
+		t.Fatalf("check exit = 2\nstdout:\n%s\nstderr:\n%s", rep, errOut)
+	}
+	var line string
+	for _, l := range strings.Split(rep, "\n") {
+		if f := strings.Fields(l); len(f) > 0 && f[0] == "flow.RunExpiryWorker" {
+			line = l
+		}
+	}
+	if line == "" {
+		t.Fatalf("COVERAGE lacks flow.RunExpiryWorker:\n%s", rep)
+	}
+	if !strings.Contains(line, " 0% runs completed") || !strings.Contains(line, "plothole: timeout: call did not return within 5000ms") {
+		t.Fatalf("blocking worker not reported as timeout: %q\n%s", line, rep)
+	}
+}
+
+// TestIdempotencyRetryTimeout checks that an idempotency retry that hits the per-call deadline
+// (after writing) is counted as a timeout warning, not reported as NON-IDEMPOTENT.
+func TestIdempotencyRetryTimeout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a harness")
+	}
+	bin := buildPlothole(t)
+	mod, err := filepath.Abs(filepath.Join("..", "..", "testdata", "workflow_scale"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(t.TempDir(), "plothole.yaml")
+	if err := os.WriteFile(cfg, []byte(`version: 1
+module: `+mod+`
+engine: sqlite
+invariants: `+filepath.Join(mod, "invariants.sql")+`
+entries:
+  include: ^flow\.ClaimHangsOnRetry$
+checks:
+  idempotency:
+    - ^flow\.ClaimHangsOnRetry$
+search:
+  workers: 4
+  reach_depth: 1
+  reach_states: 1
+  race_states: 0
+  no_legal: true
+policy:
+  fail_on:
+    - idempotency
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep, errOut, code := runPlothole(bin, "check", "-c", cfg)
+	if code == 2 {
+		t.Fatalf("check exit = 2\nstdout:\n%s\nstderr:\n%s", rep, errOut)
+	}
+	if strings.Contains(rep, "NON-IDEMPOTENT") {
+		t.Fatalf("timed-out retry judged as NON-IDEMPOTENT:\n%s", rep)
+	}
+	if !strings.Contains(rep, "WARNING: idempotency: ") || !strings.Contains(rep, "retries of flow.ClaimHangsOnRetry hit the per-call timeout and were not judged") {
+		t.Fatalf("timed-out retry not reported as a warning:\n%s", rep)
+	}
+	if code != 0 {
+		t.Fatalf("check exit = %d, want 0 (a timed-out retry is not an idempotency failure)\n%s", code, rep)
 	}
 }
 
