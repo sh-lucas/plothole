@@ -1,0 +1,24 @@
+version: 1
+module: .
+engine: postgres
+postgres:
+  dsn_env: PLOTHOLE_PG_DSN
+  max_workers: 4
+  intra_tx_races: true
+invariants: invariants.sql
+checks:
+  idempotency:
+    - ^billing\.Service\.(Pay|Cancel)$
+  clock:
+    step: 24h
+    max_steps: 2
+search:
+  reach_depth: 12
+  reach_states: 800
+policy:
+  fail_on:
+    - reachable
+    - race
+    - idempotency
+output:
+  format: text

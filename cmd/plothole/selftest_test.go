@@ -683,3 +683,90 @@ func TestHTTPAPI(t *testing.T) {
 		t.Log(rep)
 	}
 }
+
+// TestMarketplace runs check on testdata/marketplace, a deep-search fixture whose planted bugs
+// only surface after 7+ step sequences across listing → offer → escrow, plus a TOCTOU race.
+// The 12-step no_double_payout path needs a larger reach budget and is exercised by the deep
+// CI workflow, so this test makes no claim about it either way.
+func TestMarketplace(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a harness")
+	}
+	bin := buildPlothole(t)
+	cfg := filepath.Join("..", "..", "testdata", "marketplace", "plothole.yaml")
+	rep, errOut, code := runPlothole(bin, "check", "-c", cfg, "-workers", "4")
+	if code != 1 {
+		t.Fatalf("check exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
+	}
+	for _, want := range []string{
+		"VIOLATED (reachable)  one_accepted_offer_per_listing",
+		"  by market.Service.AcceptOffer",
+		"market.Service.OpenDispute(1) → market.Service.ResolveForBuyer(1)",
+		"VIOLATED (reachable)  released_escrow_requires_sold",
+		"  by market.Service.ConfirmDelivery",
+		"market.Service.Fund(1) → market.Service.Withdraw(1)",
+		"RACE  one_accepted_offer_per_listing — A=market.Service.AcceptOffer ‖ B=market.Service.AcceptOffer",
+		"HOLDS (in scope)  sold_requires_released_escrow",
+	} {
+		if !strings.Contains(rep, want) {
+			t.Errorf("report lacks %q", want)
+		}
+	}
+	for _, bad := range []string{
+		"RACE  released_escrow_requires_sold", // sequential bug, not a race
+		"seed errors:",
+		"HARNESS ERROR",
+	} {
+		if strings.Contains(rep, bad) {
+			t.Errorf("report has %q", bad)
+		}
+	}
+	assertEntryCompleted(t, rep, "market.Service.ResolveForBuyer", "market.Service.ResolveForSeller", "market.Service.Relist", "market.Service.BackOut")
+	if t.Failed() {
+		t.Log(rep)
+	}
+}
+
+// TestPGBilling runs check on testdata/pg_billing: subscription periods driven by the controlled
+// clock, Resume bugs that need Bill/Cancel (and clock advances) first, and a StartTrial race that
+// only exists because StartTrial skips the customer row lock Subscribe takes.
+func TestPGBilling(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a harness")
+	}
+	if os.Getenv("PLOTHOLE_PG_DSN") == "" {
+		t.Skip("PLOTHOLE_PG_DSN not set")
+	}
+	bin := buildPlothole(t)
+	cfg := filepath.Join("..", "..", "testdata", "pg_billing", "plothole.yaml")
+	rep, errOut, code := runPlothole(bin, "check", "-c", cfg)
+	if code != 1 {
+		t.Fatalf("check exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
+	}
+	for _, want := range []string{
+		"VIOLATED (reachable)  active_paid_is_covered",
+		"VIOLATED (reachable)  past_due_has_open_invoice",
+		"  by billing.Service.Resume",
+		"RACE  one_trial_per_customer — A=billing.Service.StartTrial ‖ B=billing.Service.StartTrial",
+		"RACE  one_live_subscription_per_customer — A=billing.Service.StartTrial ‖ B=billing.Service.Subscribe",
+		"HOLDS (in scope)  canceled_has_no_open_invoice",
+	} {
+		if !strings.Contains(rep, want) {
+			t.Errorf("report lacks %q", want)
+		}
+	}
+	for _, bad := range []string{
+		"NON-IDEMPOTENT", // Pay and Cancel reject a repeated call without writing
+		"by billing.Service.Bill —",
+		"by billing.Service.Pay —",
+		"seed errors:",
+		"HARNESS ERROR",
+	} {
+		if strings.Contains(rep, bad) {
+			t.Errorf("report has %q", bad)
+		}
+	}
+	if t.Failed() {
+		t.Log(rep)
+	}
+}
