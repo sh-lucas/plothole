@@ -792,6 +792,12 @@ func TestPlothole(t *testing.T) {
 			if grow && r.changed && r.newKey != "" && !r.tooBig {
 				if ex := seen[r.newKey]; ex != nil && !ex.Reach && !expanded[r.newKey] {
 					ex.Parent, ex.Action, ex.Args, ex.Depth, ex.Reach, ex.ClockStep = j.node.ID, j.action, r.out.Args, j.node.Depth+1, true, j.node.ClockStep
+					// The legal pre-state only shares the abstract key: its concrete rows (ids,
+					// timestamps, untracked columns) differ from what this run produced. Keep the
+					// reached rows, so later steps continue from the state the trace really leads to
+					// and every reported trace replays.
+					ex.Key, ex.dbKey, ex.pretty, ex.focus, ex.root = strings.Join(r.pretty, " "), r.newDBKey, r.pretty, r.focus, r.root
+					ex.dump, ex.bad = r.newDump, r.bad
 					ex.novel = !seenFocus[ex.focus]
 					seenFocus[ex.focus] = true
 					ex.prio = 1

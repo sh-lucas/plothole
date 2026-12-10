@@ -21,4 +21,13 @@ for t in "${targets[@]}"; do
     exit "$code"
   fi
 done
+# every reachable trace must reproduce its violation when re-executed for real
+abs_out=$(cd "$out" && pwd)
+for t in "${targets[@]}"; do
+  if ! (cd "testdata/$t" && PLOTHOLE_REPORT="$abs_out/$t.json" GOFLAGS=-mod=mod go test -count=1 ./replay >"$abs_out/$t.replay.log" 2>&1); then
+    echo "$t: reported traces do not replay" >&2
+    tail -30 "$abs_out/$t.replay.log" >&2
+    exit 1
+  fi
+done
 go run ./ci/deepreport -expect ci/deep/expect.json -reports "$out"

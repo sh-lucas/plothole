@@ -770,3 +770,48 @@ func TestPGBilling(t *testing.T) {
 		t.Log(rep)
 	}
 }
+
+// TestReachTracesReplay re-executes every reachable trace that check reports, against a fresh
+// database, through each fixture's replay package (testdata/<fixture>/replay): a reported trace
+// must reproduce its violation when run for real, not just in plothole's abstract search.
+func TestReachTracesReplay(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a harness")
+	}
+	bin := buildPlothole(t)
+	for _, tc := range []struct {
+		fixture string
+		pg      bool
+		args    []string
+	}{
+		// default budget; the deep workflow replays the longer traces of its large runs
+		{"marketplace", false, []string{"-workers", "4"}},
+		{"pg_billing", true, nil},
+	} {
+		t.Run(tc.fixture, func(t *testing.T) {
+			if tc.pg && os.Getenv("PLOTHOLE_PG_DSN") == "" {
+				t.Skip("PLOTHOLE_PG_DSN not set")
+			}
+			dir := filepath.Join("..", "..", "testdata", tc.fixture)
+			args := append([]string{"check", "-c", filepath.Join(dir, "plothole.yaml"), "-format", "json"}, tc.args...)
+			out, errOut, code := runPlothole(bin, args...)
+			if code != 1 {
+				t.Fatalf("check exit = %d, want 1\nstderr:\n%s", code, errOut)
+			}
+			reportPath := filepath.Join(t.TempDir(), "report.json")
+			if err := os.WriteFile(reportPath, []byte(out), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("go", "test", "-count=1", "-v", "./replay")
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod", "PLOTHOLE_REPORT="+reportPath)
+			res, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("replay failed: %v\n%s", err, res)
+			}
+			if n := strings.Count(string(res), "--- PASS: TestReplay/"); n == 0 {
+				t.Fatalf("replay ran no traces:\n%s", res)
+			}
+		})
+	}
+}
