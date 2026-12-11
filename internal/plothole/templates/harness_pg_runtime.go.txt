@@ -1161,6 +1161,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 	rec.mu.Lock()
 	res.yields = rec.yieldN
 	wrote := rec.wrote
+	res.wrote = wrote
 	inTx := len(rec.inTx) > 0
 	res.out.Viol = append([]plotholeViolation(nil), rec.viol...)
 	if len(res.out.Viol) > 0 {

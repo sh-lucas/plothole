@@ -149,6 +149,14 @@ func (ig *inputGen) altsForWithField(field *types.Var, name string, t types.Type
 	if idA := ig.idAlts(name, t); len(idA) > 0 {
 		return idA
 	}
+	if sl, ok := t.Underlying().(*types.Slice); ok {
+		if one := pluralIDStem(name); one != "" {
+			if idA := ig.idAlts(one, sl.Elem()); len(idA) > 0 {
+				// a batch of ids: one existing row, none, two rows
+				return []any{[]any{idA[0]}, []any{}, []any{idA[0], idA[1]}}
+			}
+		}
+	}
 	if name != "" && isPlainInt(t) && !isIDName(name) {
 		if depth == 0 {
 			if isUnsignedInt(t) {
@@ -304,6 +312,7 @@ func (ig *inputGen) actions(e *Entry, limit int) [][]json.RawMessage {
 	}
 	sig := e.Method.Type().(*types.Signature)
 	var params [][]any
+	var names []string
 	for i := 0; i < sig.Params().Len(); i++ {
 		p := sig.Params().At(i)
 		pt := p.Type()
@@ -314,6 +323,7 @@ func (ig *inputGen) actions(e *Entry, limit int) [][]json.RawMessage {
 			continue
 		}
 		params = append(params, ig.altsFor(p.Name(), pt, 0))
+		names = append(names, p.Name())
 	}
 	total := 1
 	for _, p := range params {
@@ -334,6 +344,10 @@ func (ig *inputGen) actions(e *Entry, limit int) [][]json.RawMessage {
 	} else {
 		combos = roundRobinTupleAlts(params, limit)
 	}
+	return marshalCombos(ig.correlate(combos, names, limit))
+}
+
+func marshalCombos(combos [][]any) [][]json.RawMessage {
 	var out [][]json.RawMessage
 	for _, c := range combos {
 		var args []json.RawMessage
@@ -1005,14 +1019,5 @@ func (ig *inputGen) httpActions(e *Entry, limit int) [][]json.RawMessage {
 	} else {
 		combos = roundRobinTupleAlts(params, limit)
 	}
-	var out [][]json.RawMessage
-	for _, c := range combos {
-		var args []json.RawMessage
-		for _, v := range c {
-			b, _ := json.Marshal(v)
-			args = append(args, b)
-		}
-		out = append(out, args)
-	}
-	return out
+	return marshalCombos(ig.correlate(combos, nil, limit))
 }

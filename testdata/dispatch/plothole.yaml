@@ -1,0 +1,13 @@
+version: 1
+module: .
+engine: sqlite
+invariants: invariants.sql
+search:
+  reach_depth: 10
+  reach_states: 600
+policy:
+  fail_on:
+    - reachable
+    - race
+output:
+  format: text

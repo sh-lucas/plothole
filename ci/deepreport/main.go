@@ -24,6 +24,9 @@ type expectation struct {
 	LegalOnly []string `json:"legal_only"`
 	Races     []string `json:"races"`
 	Holds     []string `json:"holds"`
+	// WeakHolds are the holds expected to be weak (see plothole.ReportHold.Strength); every other
+	// hold must be strong, so a search that loses coverage fails the run.
+	WeakHolds []string `json:"weak_holds"`
 }
 
 func main() {
@@ -85,6 +88,9 @@ func summarize(w io.Writer, target string, rep *plothole.Report, exp expectation
 	if rep.Partial {
 		fmt.Fprint(w, " · **PARTIAL** (budget spent)")
 	}
+	if q := rep.Reachability.Queued; q > 0 {
+		fmt.Fprintf(w, " · reach budget exhausted (%d states unexpanded)", q)
+	}
 	fmt.Fprint(w, "\n\n| finding | invariant | shortest trace | by |\n|---|---|---|---|\n")
 
 	var got expectation
@@ -129,7 +135,12 @@ func summarize(w io.Writer, target string, rep *plothole.Report, exp expectation
 	}
 	for _, h := range rep.Holds {
 		got.Holds = append(got.Holds, h.Invariant)
-		fmt.Fprintf(w, "| HOLDS | `%s` | — | %d entrypoints exercised |\n", h.Invariant, h.ExercisedEntries)
+		kind := "HOLDS"
+		if h.Strength == "weak" {
+			kind = "HOLDS (weak)"
+			got.WeakHolds = append(got.WeakHolds, h.Invariant)
+		}
+		fmt.Fprintf(w, "| %s | `%s` | — | %d of %d writers completed from reachable states |\n", kind, h.Invariant, h.ReachableEntries, h.WriterEntries)
 	}
 	for _, d := range details {
 		fmt.Fprintf(w, "\n<details><summary><code>%s</code></summary>\n\n```text\n%s\n```\n</details>\n", d.title, d.trace)
@@ -140,6 +151,7 @@ func summarize(w io.Writer, target string, rep *plothole.Report, exp expectation
 	diffs = append(diffs, diff("legal_only", exp.LegalOnly, got.LegalOnly)...)
 	diffs = append(diffs, diff("races", exp.Races, got.Races)...)
 	diffs = append(diffs, diff("holds", exp.Holds, got.Holds)...)
+	diffs = append(diffs, diff("weak_holds", exp.WeakHolds, got.WeakHolds)...)
 	if len(rep.HarnessErrors) > 0 || len(rep.SeedErrors) > 0 {
 		diffs = append(diffs, fmt.Sprintf("%d harness errors, %d seed errors", len(rep.HarnessErrors), len(rep.SeedErrors)))
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,6 +44,37 @@ func runPlothole(bin string, args ...string) (stdout, stderr string, exitCode in
 // assertEntryCompleted verifies that every listed entrypoint appears in the COVERAGE
 // section and completed at least one run (not 0% or missing), preventing vacuous
 // negative assertions from passing when an entrypoint never actually succeeded.
+// assertEntryReached checks that each entry completed at least once from a reachable state
+// (COVERAGE "(N from reachable states)" with N > 0), not only from synthetic pre-states.
+func assertEntryReached(t *testing.T, rep string, entries ...string) {
+	t.Helper()
+	covIdx := strings.Index(rep, "\nCOVERAGE\n")
+	if covIdx < 0 {
+		t.Fatalf("report missing COVERAGE section:\n%s", rep)
+	}
+	for _, entry := range entries {
+		found := false
+		for _, line := range strings.Split(rep[covIdx:], "\n") {
+			f := strings.Fields(line)
+			if len(f) < 6 || f[0] != entry {
+				continue
+			}
+			found = true
+			var n int
+			i := strings.Index(line, "(")
+			if i >= 0 {
+				fmt.Sscanf(line[i:], "(%d from reachable states)", &n)
+			}
+			if n == 0 {
+				t.Errorf("entry %q never completed from a reachable state: %s", entry, line)
+			}
+		}
+		if !found {
+			t.Errorf("COVERAGE missing entry %q", entry)
+		}
+	}
+}
+
 func assertEntryCompleted(t *testing.T, rep string, entries ...string) {
 	t.Helper()
 	covIdx := strings.Index(rep, "\nCOVERAGE\n")
@@ -743,6 +775,51 @@ func TestMarketplace(t *testing.T) {
 	}
 	if strings.Contains(only, "released_escrow_requires_sold") {
 		t.Errorf("-only report mentions an invariant outside -only:\n%s", only)
+	}
+}
+
+// TestDispatch runs check on testdata/dispatch, a two-layer service shaped like real backends: a
+// domain core whose steps take {OfferID, JobID, WorkerID} together, and handlers that read the
+// caller from the context. Both planted bugs are out of reach of independent, fixed inputs:
+//   - the second worker's accept needs the three ids of the job's last offer at once (argument
+//     correlation through the offer table);
+//   - the missing staff check on Pay needs a worker caller, and reaching a done job through the
+//     handlers needs a staff caller for Offer and a worker caller for Accept/Start/Finish
+//     (context values varied per action).
+func TestDispatch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a harness")
+	}
+	bin := buildPlothole(t)
+	cfg := filepath.Join("..", "..", "testdata", "dispatch", "plothole.yaml")
+	rep, errOut, code := runPlothole(bin, "check", "-c", cfg, "-workers", "4")
+	if code != 1 {
+		t.Fatalf("check exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
+	}
+	for _, want := range []string{
+		"VIOLATED (reachable)  one_accepted_offer_per_job",
+		`call:  jobs.Service.Accept({"JobID":1,"OfferID":2,"WorkerID":2})`,
+		"VIOLATED (reachable)  only_staff_pays",
+		"  by api.Handler.Pay",
+		`api.Handler.Pay({"JobID":1}) as auth.ctxKey={"ID":`,
+		`"Kind":"worker"}`,
+		"HOLDS (in scope)  paid_after_done",
+		`varied over 4 values as $ctx "auth.ctxKey"`,
+	} {
+		if !strings.Contains(rep, want) {
+			t.Errorf("report lacks %q", want)
+		}
+	}
+	for _, bad := range []string{"HOLDS (weak)", "seed errors:", "HARNESS ERROR", "not run:"} {
+		if strings.Contains(rep, bad) {
+			t.Errorf("report has %q", bad)
+		}
+	}
+	// the handlers behind each caller kind ran to completion from reachable states
+	assertEntryReached(t, rep, "api.Handler.Offer", "api.Handler.Accept", "api.Handler.Start", "api.Handler.Finish", "api.Handler.Pay",
+		"jobs.Service.Accept", "jobs.Service.Start", "jobs.Service.Finish", "jobs.Service.Pay")
+	if t.Failed() {
+		t.Log(rep)
 	}
 }
 

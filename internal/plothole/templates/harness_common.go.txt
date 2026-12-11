@@ -146,6 +146,7 @@ type plotholeJobResult struct {
 	pretty       []string
 	bad          map[string]bool
 	changed      bool
+	wrote        bool // the call executed a write statement
 	skipped      bool
 	yields       int
 	focus        string
@@ -557,6 +558,26 @@ func plotholeStmtKind(q string, isPG bool) (kind, label string, mayWrite bool) {
 	}
 }
 
+// plotholeErrSig is an error message without its numbers (ids, counts), so the same check failing
+// on another row has the same signature.
+func plotholeErrSig(msg string) string {
+	b := make([]byte, 0, len(msg))
+	digits := false
+	for i := 0; i < len(msg); i++ {
+		c := msg[i]
+		if c >= '0' && c <= '9' {
+			if !digits {
+				b = append(b, '#')
+			}
+			digits = true
+			continue
+		}
+		digits = false
+		b = append(b, c)
+	}
+	return string(b)
+}
+
 func TestPlothole(t *testing.T) {
 	planPath := plotholePlanFile
 	raw, err := os.ReadFile(planPath)
@@ -645,6 +666,8 @@ func TestPlothole(t *testing.T) {
 
 	type actStat struct {
 		Runs, Changed, Panics, Viol int
+		ReachRuns, ReachOK          int // runs from reachable states, and those that completed without error and wrote
+		OKWrote                     int // runs from any state that completed without error and wrote
 		IdemTimeouts                int // idempotency retries that hit the per-call deadline
 		Errs                        map[string]int
 		InfraErrs                   map[string]int
@@ -666,6 +689,10 @@ func TestPlothole(t *testing.T) {
 	seenFocus := map[string]bool{}
 	seenRoot := map[string]bool{}
 	entryChanged := map[string]bool{}
+	// errSeen holds entry|error signatures seen from reachable states. A state on which an
+	// entrypoint fails in a way not seen before got past a precondition that stopped it
+	// elsewhere, so the states one step after it are searched first.
+	errSeen := map[string]bool{}
 	var idemJobs []plotholeIdemJob
 	idemCandSeen := map[string]bool{}
 	idemCandPerEntry := map[string]int{}
@@ -731,6 +758,7 @@ func TestPlothole(t *testing.T) {
 		close(next)
 		wg.Wait()
 		var newFrontier []*plotholeNode
+		progress := map[int]bool{} // node ids whose runs failed in a new way
 		for i, r := range results {
 			if r.skipped {
 				continue
@@ -738,6 +766,16 @@ func TestPlothole(t *testing.T) {
 			j := jobs[i]
 			st := &stats[j.action]
 			st.Runs++
+			if r.out.InfraErr == "" && r.out.Panic == "" && r.out.Err == "" && r.wrote {
+				st.OKWrote++
+			}
+			if j.node.Reach {
+				st.ReachRuns++
+				// a call that succeeds without writing (an empty batch, a no-op) exercised nothing
+				if r.out.InfraErr == "" && r.out.Panic == "" && r.out.Err == "" && r.wrote {
+					st.ReachOK++
+				}
+			}
 			if r.out.InfraErr != "" {
 				msg := r.out.InfraErr
 				if len(msg) > 120 {
@@ -757,6 +795,13 @@ func TestPlothole(t *testing.T) {
 					msg = msg[:120]
 				}
 				st.Errs[msg]++
+			}
+			if grow && j.node.Reach && r.out.Err != "" {
+				sig := plan.Actions[j.action].Entry + "|" + plotholeErrSig(r.out.Err)
+				if !errSeen[sig] {
+					errSeen[sig] = true
+					progress[j.node.ID] = true
+				}
 			}
 			if len(r.out.Viol) > 0 {
 				st.Viol++
@@ -893,6 +938,11 @@ func TestPlothole(t *testing.T) {
 				enc.Encode(plotholeOut{Type: "node", Node: cn})
 			}
 		}
+		for _, n := range newFrontier {
+			if n.Parent >= 0 && progress[n.Parent] && n.Action != plan.ClockActionIdx {
+				n.prio = 0
+			}
+		}
 		return newFrontier
 	}
 
@@ -901,7 +951,7 @@ func TestPlothole(t *testing.T) {
 	if reachCap <= 0 {
 		reachCap = 1000
 	}
-	reachExpanded := 0
+	reachExpanded, reachDepthCut := 0, 0
 	var queues [3][]*plotholeNode
 	if plan.ReachDepth > 0 {
 		queues[0] = append(queues[0], initial...)
@@ -925,11 +975,13 @@ func TestPlothole(t *testing.T) {
 		fmt.Fprintf(os.Stderr, "plothole: reach: expanding %d states of priority %d (%d/%d expanded, %d known, queued %d/%d/%d)\n", len(batch), q, reachExpanded, reachCap, len(nodes), len(queues[0]), len(queues[1]), len(queues[2]))
 		for _, nn := range expand(batch, 0, true) {
 			if nn.Depth >= plan.ReachDepth {
+				reachDepthCut++
 				continue
 			}
 			queues[nn.prio] = append(queues[nn.prio], nn)
 		}
 	}
+	reachQueued := len(queues[0]) + len(queues[1]) + len(queues[2])
 
 	// phase 1b: opt-in idempotency checks (re-run with exact resolved arguments on post-state).
 	if len(idemJobs) > 0 {
@@ -1175,7 +1227,7 @@ func TestPlothole(t *testing.T) {
 	}
 
 	for i, st := range stats {
-		enc.Encode(plotholeOut{Type: "stat", Action: i, Stats: map[string]any{"runs": st.Runs, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "idem_timeouts": st.IdemTimeouts, "errs": st.Errs, "infra_errs": st.InfraErrs}})
+		enc.Encode(plotholeOut{Type: "stat", Action: i, Stats: map[string]any{"runs": st.Runs, "reach_runs": st.ReachRuns, "reach_ok": st.ReachOK, "ok_wrote": st.OKWrote, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "idem_timeouts": st.IdemTimeouts, "errs": st.Errs, "infra_errs": st.InfraErrs}})
 	}
-	enc.Encode(plotholeOut{Type: "done", Stats: map[string]any{"states": len(nodes), "viol_count": violCount, "reach_viol_count": reachViol, "reach_expanded": reachExpanded, "race_runs": raceRuns, "race_states": raceStates, "partial": plotholePartial.Load()}})
+	enc.Encode(plotholeOut{Type: "done", Stats: map[string]any{"states": len(nodes), "viol_count": violCount, "reach_viol_count": reachViol, "reach_expanded": reachExpanded, "reach_queued": reachQueued, "reach_depth_cut": reachDepthCut, "race_runs": raceRuns, "race_states": raceStates, "partial": plotholePartial.Load()}})
 }

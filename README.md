@@ -11,6 +11,8 @@ Plothole is a semantic state invariant checker for Go + `sqlc` modules, supporti
 - **Opt-in idempotency bugs** (`NON-IDEMPOTENT`), by re-executing configured entrypoints with the exact concrete arguments on their resulting state
 - **Time-dependent bugs** via a thread-safe controlled clock (`plothole.AdvanceClock(+step)`)
 
+Plothole works where state changes are decided: it calls service methods and handlers in-process, with the database as the state. Handlers run without the middleware chain around them (the caller is placed in the context instead, see *Context Values*), so it is not an API fuzzer: the invariants are about what the code writes, whichever request led there.
+
 ## Example
 
 Suppose you have an `orders` service where **an order can only reach `'shipped'` after a `'confirmed'` payment**. Write that rule as a SQL query that returns offending rows (0 rows means the rule holds):
@@ -60,6 +62,7 @@ Runnable fixtures in `testdata/` cover each feature set:
 - `testdata/workflow_scale/` — multi-step `STRICT` SQLite workflow, package-level cron function with advancing `time.Time`, `AFTER DELETE` trigger / `ON DELETE CASCADE`, and `editado_em` idempotency (`TestWorkflowScale`)
 - `testdata/marketplace/` — deep-search fixture: listing → offer → escrow state machine whose bugs need 7–13 step sequences, plus a TOCTOU race (`TestMarketplace`; the 12+ step paths run in the `deep` CI workflow)
 - `testdata/pg_billing/` — PostgreSQL deep-search fixture: subscription periods driven by the controlled clock and a missing row lock (`TestPGBilling`)
+- `testdata/dispatch/` — a domain core plus handlers that read the caller from the context: one bug needs correlated ids (the last offer's id, job and worker together), the other a worker caller on a staff-only path (`TestDispatch`)
 - `testdata/http_api/` — native Go 1.22+ `net/http` `ServeMux` handlers (including unexported methods, `r.PathValue`, anonymous JSON body structs via local decode helpers, and `PlotholeRequest`) (`TestHTTPAPI`)
 
 ## Install
@@ -182,7 +185,7 @@ policy:
     - reachable
     - race
     - partial
-    - idempotency # also accepts "legal"
+    - idempotency # also accepts "legal" and "weak" (a HOLDS whose search coverage is weak)
   ignore: []      # invariant names to ignore in policy evaluation
 
 output:
@@ -206,6 +209,14 @@ SELECT a.id FROM account a JOIN pre.account o ON o.id = a.id
 WHERE o.status = 'closed' AND a.status <> 'closed';
 ```
 
+## Reading the Verdicts
+
+- `VIOLATED (reachable)` comes with a call trace from an initial state that replays: a real bug, or a missing precondition.
+- `VIOLATED (only from legal pre-states ...)` starts from a synthetic state that satisfies every invariant but was not reached from an initial one. It may be unreachable in practice; read it as a lead.
+- `HOLDS (in scope)` means no run broke the invariant **and** every entrypoint that writes a table it reads completed at least once from a reachable state with a write (a call that succeeds without writing, like an empty batch, does not count), and the run did not stop at its time budget.
+- `HOLDS (weak)` means no run broke it, but the search did not get far enough to say much: some of those entrypoints never completed with a write, did so only from synthetic pre-states, could not be wired, or the run hit `search.timeout`.
+- Neither is a proof: the search is bounded. When it stops at `search.reach_states` with states left, the reachability line says so (`budget exhausted with N reachable states unexpanded`); with balances, counters or timestamps that is the normal case, so it does not make a hold weak by itself. The report lists which, and `COVERAGE` shows each entrypoint's top failure (usually the precondition the search could not satisfy). Add `weak` to `policy.fail_on` to fail CI when coverage regresses.
+
 ## Real-World Schema & Wiring Support
 
 - **Entrypoint Discovery**:
@@ -214,6 +225,8 @@ WHERE o.status = 'closed' AND a.status <> 'closed';
   - Hand-written code inside the sqlc output package (for example a `Store` embedding `*Queries` with a `TransferTx` method) counts as module code. Generated files (a `// Code generated` header, or a file declaring query methods) and the query methods a type promotes from `*Queries` do not.
   - Standard `net/http` handlers (`func(http.ResponseWriter, *http.Request)`) registered via `http.ServeMux.HandleFunc` / `Handle` (including unexported methods) or exported on a receiver type. Plothole statically infers Go 1.22+ route methods/patterns, `r.PathValue`, query/form parameters, and JSON request body structs (including anonymous local structs passed through local decode helpers), executing handlers in-memory with `httptest`.
 - **UUIDs, Composite PKs, Regex `CHECK`s, and `$id` Resolution**: Plothole detects `UUID` columns (both SQLite and Postgres, including `gen_random_uuid()` defaults), generates deterministic UUIDs (`00000000-0000-4000-8000-...`) and format-valid unique values (CPF, CNPJ, email, E.164 phone, CEP) for regex/LIKE `CHECK` constraints, handles composite primary and foreign keys, decodes `encoding.TextUnmarshaler` / `json.Unmarshaler` inputs, and resolves `{"$id":"table","col":"id","i":0}` placeholders against live rows in the current state.
+- **Correlated Arguments**: ids are generated per parameter (`PedidoID` → `pedido.id`, row 0 or 1), varying one position at a time. When an entrypoint takes several ids that must belong together (`{RequisicaoID, PedidoID, InstaladorID}` looked up in one `WHERE`), plothole also proposes them from one row of a *link table* the entrypoint touches: a table holding each id as its own key or as a foreign key (`requisicao.id`, `requisicao.pedido_id`, `requisicao.instalador_id`), taken from its first and its last row. List parameters named like ids (`PedidoIDs []int64`) get existing rows too.
+- **Context Values (callers, tenants)**: every `ctx.Value(key).(T)` read by module code gets a harness value. When `T` has fields that select behavior (enum constants, booleans, small ints, e.g. `Principal{Kind, Role, ID}`), each action that reads the key also runs with other values, covering every pair of field values (at most 8 per key). Traces show them as `as auth.ctxKey={"Kind":"worker","ID":2}`. Middlewares are not run: plothole calls the handler or service directly with the caller already in the context, so a staff-only step and a worker-only step can both run in one sequence, and a missing authorization check shows up as a violation (pair it with an invariant over the actor columns your code records, such as `actor_kind` in an audit table). `PlotholeContext` hooks still run after and override these values.
 - **Wiring Hooks (`//go:build plothole`)**: The harness compiles target code with `-tags plothole`. For services that need custom initialization, request context values, or HTTP auth headers/cookies, add a `//go:build plothole` file in your package defining:
   - `func PlotholeNew<Type>(db *sql.DB) *<Type>` (or `*pgxpool.Pool`) — overrides constructor wiring for `<Type>`
   - `func PlotholeContext(ctx context.Context, db *sql.DB) context.Context` (or `(ctx)` / `(ctx, pool)`) — populates context values before each entrypoint call

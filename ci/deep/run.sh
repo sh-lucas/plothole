@@ -4,7 +4,7 @@
 set -euo pipefail
 reach_states=${1:-20000}
 out=${2:-reports}
-targets=(marketplace pg_billing)
+targets=(marketplace pg_billing dispatch)
 
 mkdir -p "$out"
 go build -o "$out/plothole" ./cmd/plothole
@@ -24,6 +24,7 @@ done
 # every reachable trace must reproduce its violation when re-executed for real
 abs_out=$(cd "$out" && pwd)
 for t in "${targets[@]}"; do
+  [ -d "testdata/$t/replay" ] || continue
   if ! (cd "testdata/$t" && PLOTHOLE_REPORT="$abs_out/$t.json" GOFLAGS=-mod=mod go test -count=1 ./replay >"$abs_out/$t.replay.log" 2>&1); then
     echo "$t: reported traces do not replay" >&2
     tail -30 "$abs_out/$t.replay.log" >&2

@@ -324,11 +324,11 @@ func (c *Config) applyDefaultsAndValidate() error {
 	if c.Policy.FailOn == nil {
 		c.Policy.FailOn = []string{"reachable", "race", "partial", "idempotency"}
 	}
-	validFailOn := map[string]bool{"reachable": true, "race": true, "legal": true, "partial": true, "idempotency": true}
+	validFailOn := map[string]bool{"reachable": true, "race": true, "legal": true, "partial": true, "idempotency": true, "weak": true}
 	for i, f := range c.Policy.FailOn {
 		f = strings.ToLower(strings.TrimSpace(f))
 		if !validFailOn[f] {
-			return fmt.Errorf("policy.fail_on: invalid value %q (valid: reachable, race, legal, partial, idempotency)", f)
+			return fmt.Errorf("policy.fail_on: invalid value %q (valid: reachable, race, legal, partial, idempotency, weak)", f)
 		}
 		c.Policy.FailOn[i] = f
 	}

@@ -56,6 +56,8 @@ type results struct {
 	violCount map[string]int // inv|action
 	reachViol map[string]int // inv|action, from reachable states
 	reachExp  int
+	reachQ    int // reachable states left unexpanded when the search budget ran out
+	reachCut  int // reachable states not expanded because they were at the depth limit
 	races     []*rOut
 	idems     []*rOut
 	raceRuns  int
@@ -115,6 +117,10 @@ type ReportReachability struct {
 	Initial  int `json:"initial"`
 	Reached  int `json:"reached"`
 	Expanded int `json:"expanded"`
+	// Queued reachable states were never expanded because search.reach_states ran out; DepthCut
+	// ones because they sat at search.reach_depth. Either way the search stopped before the end.
+	Queued   int `json:"queued,omitempty"`
+	DepthCut int `json:"depth_cut,omitempty"`
 }
 
 type ReportViolation struct {
@@ -186,9 +192,19 @@ type ReportIdempotency struct {
 	StateChanged bool     `json:"state_changed"`
 }
 
+// ReportHold is an invariant no run broke. How much that says depends on how far the search got:
+// Strength is "strong" when every entrypoint that writes a table the invariant reads completed at
+// least once with a write from a reachable state and the run did not stop at its time budget,
+// else "weak", with the gaps in Reasons.
 type ReportHold struct {
 	Invariant           string   `json:"invariant"`
 	Doc                 string   `json:"doc,omitempty"`
+	Strength            string   `json:"strength"`
+	Reasons             []string `json:"reasons,omitempty"`
+	WriterEntries       int      `json:"writer_entries"`               // entrypoints writing a table the invariant reads
+	ReachableEntries    int      `json:"reachable_entries"`            // of those, completed with a write from a reachable state
+	LegalOnlyEntries    []string `json:"legal_only_entries,omitempty"` // completed with a write only from synthetic legal pre-states
+	NeverEntries        []string `json:"never_entries,omitempty"`      // never completed with a write
 	ExercisedEntries    int      `json:"exercised_entries"`
 	ZeroCoverageEntries []string `json:"zero_coverage_entries,omitempty"`
 	UnwiredEntries      []string `json:"unwired_entries,omitempty"`
@@ -199,6 +215,8 @@ type ReportCoverage struct {
 	CompletedPct    int    `json:"completed_pct"`
 	OkRuns          int    `json:"ok_runs"`
 	TotalRuns       int    `json:"total_runs"`
+	ReachableOkRuns int    `json:"reachable_ok_runs"` // runs from a reachable state that completed and wrote
+	ReachableRuns   int    `json:"reachable_runs"`
 	TopFailureCount int    `json:"top_failure_count,omitempty"`
 	TopFailure      string `json:"top_failure,omitempty"`
 }
@@ -280,6 +298,13 @@ func (r *Report) EvaluatePolicy(p PolicyCfg) {
 			addReason("non-idempotent entrypoint: " + id.Entry)
 		}
 	}
+	if want["weak"] {
+		for _, hd := range r.Holds {
+			if hd.Strength == "weak" && !ignored[hd.Invariant] {
+				addReason("weak hold: " + hd.Invariant)
+			}
+		}
+	}
 	if r.Partial && want["partial"] {
 		addReason("partial run (timeout budget exhausted)")
 	}
@@ -327,6 +352,8 @@ func loadResults(path string) (*results, error) {
 				}
 			}
 			r.reachExp = num(o.Stats, "reach_expanded")
+			r.reachQ = num(o.Stats, "reach_queued")
+			r.reachCut = num(o.Stats, "reach_depth_cut")
 			r.raceRuns = num(o.Stats, "race_runs")
 			r.raceSt = num(o.Stats, "race_states")
 			r.partial, _ = o.Stats["partial"].(bool)
@@ -356,12 +383,37 @@ func writeSites(e *Entry, label string) []string {
 }
 
 // trace returns the actions that led from an initial state to node id.
+// callString renders a call: entry(args), and the context values the action set (a trailing
+// {"$ctx": {...}} argument) as "as name=value".
+func callString(entry, args string) string {
+	i := strings.LastIndex(args, `{"$ctx":`)
+	if i < 0 {
+		return entry + "(" + args + ")"
+	}
+	var p struct {
+		Ctx map[string]json.RawMessage `json:"$ctx"`
+	}
+	if json.Unmarshal([]byte(args[i:]), &p) != nil {
+		return entry + "(" + args + ")"
+	}
+	names := make([]string, 0, len(p.Ctx))
+	for k := range p.Ctx {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	var as []string
+	for _, k := range names {
+		as = append(as, k+"="+string(p.Ctx[k]))
+	}
+	return entry + "(" + strings.TrimSuffix(args[:i], ", ") + ") as " + strings.Join(as, " ")
+}
+
 func (r *results) trace(id int, actions []planAction) (seed string, steps []string) {
 	for n := r.nodes[id]; n != nil; n = r.nodes[n.Parent] {
 		if n.Parent < 0 || n.Action < 0 {
 			return n.Seed, steps
 		}
-		steps = append([]string{fmt.Sprintf("%s(%s)", actions[n.Action].Entry, n.Args)}, steps...)
+		steps = append([]string{callString(actions[n.Action].Entry, n.Args)}, steps...)
 		if len(steps) > 50 {
 			break
 		}
@@ -463,6 +515,8 @@ func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planA
 		Initial:  sp.Initial,
 		Reached:  nReach,
 		Expanded: r.reachExp,
+		Queued:   r.reachQ,
+		DepthCut: r.reachCut,
 	}
 
 	type key struct{ inv, entry string }
@@ -524,6 +578,9 @@ func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planA
 
 	okRuns := map[string]int{}
 	allRuns := map[string]int{}
+	reachOK := map[string]int{}
+	reachAll := map[string]int{}
+	okWrote := map[string]int{}
 	idemTimeouts := map[string]int{}
 	for ai, st := range r.stats {
 		if ai < 0 || ai >= len(actions) || actions[ai].Entry == AdvanceClockEntry {
@@ -531,6 +588,9 @@ func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planA
 		}
 		e := actions[ai].Entry
 		allRuns[e] += num(st, "runs")
+		reachOK[e] += num(st, "reach_ok")
+		reachAll[e] += num(st, "reach_runs")
+		okWrote[e] += num(st, "ok_wrote")
 		idemTimeouts[e] += num(st, "idem_timeouts")
 		bad := 0
 		if errs, ok := st["errs"].(map[string]any); ok {
@@ -793,13 +853,74 @@ func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planA
 			}
 		}
 		sort.Strings(zeroCov)
-		rep.Holds = append(rep.Holds, ReportHold{
+		hd := ReportHold{
 			Invariant:           inv.Name,
 			Doc:                 inv.Doc,
 			ExercisedEntries:    touch,
 			ZeroCoverageEntries: zeroCov,
 			UnwiredEntries:      append([]string(nil), uk...),
-		})
+		}
+		reads := map[string]bool{}
+		if inv.Refs != nil {
+			for _, t := range inv.Refs.Tables {
+				reads[t] = true
+			}
+			for _, t := range inv.Refs.Pre {
+				reads[t] = true
+			}
+		}
+		for _, e := range h.entries {
+			writes := false
+			for t := range reads {
+				if e.WritesTable(t) {
+					writes = true
+					break
+				}
+			}
+			if !writes {
+				continue
+			}
+			hd.WriterEntries++
+			switch {
+			case reachOK[e.Key] > 0:
+				hd.ReachableEntries++
+			case okWrote[e.Key] > 0:
+				hd.LegalOnlyEntries = append(hd.LegalOnlyEntries, e.Key)
+			default:
+				hd.NeverEntries = append(hd.NeverEntries, e.Key)
+			}
+		}
+		sort.Strings(hd.LegalOnlyEntries)
+		sort.Strings(hd.NeverEntries)
+		if n := len(hd.NeverEntries); n > 0 {
+			hd.Reasons = append(hd.Reasons, fmt.Sprintf("%d of %d entrypoints writing its tables never completed with a write", n, hd.WriterEntries))
+		}
+		if n := len(hd.LegalOnlyEntries); n > 0 {
+			hd.Reasons = append(hd.Reasons, fmt.Sprintf("%d of %d entrypoints writing its tables wrote only from synthetic pre-states, never from a reachable one", n, hd.WriterEntries))
+		}
+		unwiredW := 0
+		for _, e := range h.unwiredEntries {
+			for t := range reads {
+				if e.WritesTable(t) {
+					unwiredW++
+					break
+				}
+			}
+		}
+		if unwiredW > 0 {
+			hd.Reasons = append(hd.Reasons, fmt.Sprintf("%d entrypoints writing its tables could not be wired and never ran", unwiredW))
+		}
+		// An exhausted search.reach_states is not a reason by itself: with balances, counters or
+		// timestamps the reachable space is unbounded and every search ends at its budget. The
+		// reachability line reports it; here only gaps in what the entrypoints did count.
+		if r.partial {
+			hd.Reasons = append(hd.Reasons, "the run stopped at its time budget")
+		}
+		hd.Strength = "strong"
+		if len(hd.Reasons) > 0 {
+			hd.Strength = "weak"
+		}
+		rep.Holds = append(rep.Holds, hd)
 	}
 
 	var covKeys []string
@@ -814,10 +935,12 @@ func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planA
 		}
 		pct := 100 * ok / all
 		rc := ReportCoverage{
-			Entry:        k,
-			CompletedPct: pct,
-			OkRuns:       ok,
-			TotalRuns:    all,
+			Entry:           k,
+			CompletedPct:    pct,
+			OkRuns:          ok,
+			TotalRuns:       all,
+			ReachableOkRuns: reachOK[k],
+			ReachableRuns:   reachAll[k],
 		}
 		if pct < 100 {
 			errs := map[string]int{}
@@ -885,8 +1008,15 @@ func FormatText(w io.Writer, r *Report) error {
 	if r.Partial {
 		fmt.Fprintf(w, "PARTIAL: the timeout budget ran out; the counts below cover only the runs that were done\n")
 	}
-	fmt.Fprintf(w, "reachability: %d initial states (root rows without dependents), %d states reached, %d expanded\n\n",
+	fmt.Fprintf(w, "reachability: %d initial states (root rows without dependents), %d states reached, %d expanded",
 		r.Reachability.Initial, r.Reachability.Reached, r.Reachability.Expanded)
+	if r.Reachability.Queued > 0 {
+		fmt.Fprintf(w, "; budget exhausted with %d reachable states unexpanded (raise search.reach_states)", r.Reachability.Queued)
+	}
+	if r.Reachability.DepthCut > 0 {
+		fmt.Fprintf(w, "; %d states at the depth limit not expanded", r.Reachability.DepthCut)
+	}
+	fmt.Fprint(w, "\n\n")
 
 	for _, v := range r.Violations {
 		tag := "VIOLATED (only from legal pre-states not reached from an initial state)"
@@ -911,7 +1041,7 @@ func FormatText(w io.Writer, r *Report) error {
 					fmt.Fprintf(w, "    reach: none found (legal pre-state %s)\n", ex.Seed)
 				}
 				fmt.Fprintf(w, "    pre:   %s\n", ex.Pre)
-				fmt.Fprintf(w, "    call:  %s(%s)\n", ex.Call, ex.Args)
+				fmt.Fprintf(w, "    call:  %s\n", callString(ex.Call, ex.Args))
 				var steps []string
 				for i, l := range ex.Ran {
 					if i == ex.FailAt {
@@ -960,8 +1090,8 @@ func FormatText(w io.Writer, r *Report) error {
 			if rc.Pre != "" {
 				fmt.Fprintf(w, "    pre:   %s\n", rc.Pre)
 			}
-			fmt.Fprintf(w, "    A:     %s(%s), paused at yield point %d\n", rc.EntryA, rc.ArgsA, rc.YieldPoint)
-			fmt.Fprintf(w, "    B:     %s(%s)\n", rc.EntryB, rc.ArgsB)
+			fmt.Fprintf(w, "    A:     %s, paused at yield point %d\n", callString(rc.EntryA, rc.ArgsA), rc.YieldPoint)
+			fmt.Fprintf(w, "    B:     %s\n", callString(rc.EntryB, rc.ArgsB))
 			fmt.Fprintf(w, "    ran:   %s   (‖ = B runs here)\n", strings.Join(rc.Ran, " → "))
 			if rc.Errs != "" {
 				fmt.Fprintf(w, "    errs:  %s\n", rc.Errs)
@@ -991,7 +1121,7 @@ func FormatText(w io.Writer, r *Report) error {
 			} else {
 				fmt.Fprintf(w, "  reach: initial state %s → %s\n", id.Seed, strings.Join(id.Trace, " → "))
 			}
-			fmt.Fprintf(w, "  call:  %s(%s)  (repeated with same arguments)\n", id.Entry, id.Args)
+			fmt.Fprintf(w, "  call:  %s  (repeated with same arguments)\n", callString(id.Entry, id.Args))
 			fmt.Fprintf(w, "  pre:   %s\n", id.Pre)
 			if len(id.Ran) > 0 {
 				fmt.Fprintf(w, "  ran:   %s\n", strings.Join(id.Ran, " → "))
@@ -1005,18 +1135,32 @@ func FormatText(w io.Writer, r *Report) error {
 	}
 
 	for _, hd := range r.Holds {
-		caveat := ""
-		if len(hd.ZeroCoverageEntries) > 0 || len(hd.UnwiredEntries) > 0 {
-			caveat = fmt.Sprintf(" [warning: %d zero-coverage, %d unwired]", len(hd.ZeroCoverageEntries), len(hd.UnwiredEntries))
+		if hd.Strength != "weak" {
+			fmt.Fprintf(w, "HOLDS (in scope)  %s — all %d entrypoints writing its tables completed with writes from reachable states, none broke it\n",
+				hd.Invariant, hd.WriterEntries)
+			continue
 		}
-		fmt.Fprintf(w, "HOLDS (in scope)  %s — no completed run of %d entrypoints broke it%s\n",
-			hd.Invariant, hd.ExercisedEntries, caveat)
+		fmt.Fprintf(w, "HOLDS (weak)  %s — no completed run broke it, but only %d of %d entrypoints writing its tables completed with a write from a reachable state\n",
+			hd.Invariant, hd.ReachableEntries, hd.WriterEntries)
+		for _, rs := range hd.Reasons {
+			fmt.Fprintf(w, "    %s\n", rs)
+		}
+		if len(hd.NeverEntries) > 0 {
+			fmt.Fprintf(w, "    never completed with a write: %s\n", strings.Join(hd.NeverEntries, ", "))
+		}
+		if len(hd.LegalOnlyEntries) > 0 {
+			fmt.Fprintf(w, "    wrote only from synthetic pre-states: %s\n", strings.Join(hd.LegalOnlyEntries, ", "))
+		}
 	}
 	fmt.Fprintln(w)
 
 	fmt.Fprintln(w, "COVERAGE")
 	for _, c := range r.Coverage {
-		line := fmt.Sprintf("  %-48s %3d%% runs completed", c.Entry, c.CompletedPct)
+		pct := fmt.Sprintf("%3d%%", c.CompletedPct)
+		if c.CompletedPct == 0 && c.OkRuns > 0 {
+			pct = " <1%"
+		}
+		line := fmt.Sprintf("  %-48s %s runs completed (%d with writes from reachable states)", c.Entry, pct, c.ReachableOkRuns)
 		if c.CompletedPct < 100 && c.TopFailureCount > 0 {
 			line += fmt.Sprintf("; top failure (%d): %s", c.TopFailureCount, c.TopFailure)
 		}

@@ -25,7 +25,41 @@ type Entry func(ctx context.Context, db *sql.DB, pg any, args []json.RawMessage)
 
 var Entries = map[string]Entry{}
 
-func Register(key string, fn Entry) { Entries[key] = fn }
+// Register adds an entrypoint. A trailing {"$ctx": {...}} argument is not the entrypoint's:
+// it carries the context values this action sets (see CtxArg) and is stripped before the call.
+func Register(key string, fn Entry) {
+	Entries[key] = func(ctx context.Context, db *sql.DB, pg any, args []json.RawMessage) error {
+		if n := len(args); n > 0 {
+			if m, ok := ctxPayload(args[n-1]); ok {
+				ctx = context.WithValue(ctx, ctxArgsKey{}, m)
+				args = args[:n-1]
+			}
+		}
+		return fn(ctx, db, pg, args)
+	}
+}
+
+type ctxArgsKey struct{}
+
+func ctxPayload(raw json.RawMessage) (map[string]json.RawMessage, bool) {
+	if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte(`{"$ctx":`)) {
+		return nil, false
+	}
+	var p struct {
+		Ctx map[string]json.RawMessage `json:"$ctx"`
+	}
+	if json.Unmarshal(raw, &p) != nil || p.Ctx == nil {
+		return nil, false
+	}
+	return p.Ctx, true
+}
+
+// CtxArg returns the value the running action sets for the context key named name.
+func CtxArg(ctx context.Context, name string) (json.RawMessage, bool) {
+	m, _ := ctx.Value(ctxArgsKey{}).(map[string]json.RawMessage)
+	raw, ok := m[name]
+	return raw, ok
+}
 
 // CtxFn adds one value the module reads from the context (ctx.Value(key).(T)).
 type CtxFn func(ctx context.Context, db *sql.DB, pg any) context.Context

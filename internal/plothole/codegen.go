@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"go/types"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -625,11 +626,12 @@ type ctxKey struct {
 	Const constant.Value
 	T     types.Type
 	Pos   string
+	Fns   []*ssa.Function // the functions that read it
 }
 
 // ctxKeys finds ctx.Value(k).(T) in module code where k is a constant of a module type.
 func (a *Analysis) ctxKeys() []ctxKey {
-	seen := map[string]bool{}
+	seen := map[string]int{} // id -> index in out
 	var out []ctxKey
 	for fn := range ssautil.AllFunctions(a.Prog) {
 		if !a.isModFn(fn) {
@@ -667,11 +669,17 @@ func (a *Analysis) ctxKeys() []ctxKey {
 						continue
 					}
 					id := types.TypeString(kn, nil) + "|" + k.String() + "|" + types.TypeString(ta.AssertedType, nil)
-					if seen[id] {
+					if i, ok := seen[id]; ok {
+						if !slices.Contains(out[i].Fns, fn) {
+							out[i].Fns = append(out[i].Fns, fn)
+						}
+						if p := a.pos(call.Pos()); p < out[i].Pos {
+							out[i].Pos = p
+						}
 						continue
 					}
-					seen[id] = true
-					out = append(out, ctxKey{Pkg: kn.Obj().Pkg(), Key: kn, Const: k.Value, T: ta.AssertedType, Pos: a.pos(call.Pos())})
+					seen[id] = len(out)
+					out = append(out, ctxKey{Pkg: kn.Obj().Pkg(), Key: kn, Const: k.Value, T: ta.AssertedType, Pos: a.pos(call.Pos()), Fns: []*ssa.Function{fn}})
 				}
 			}
 		}

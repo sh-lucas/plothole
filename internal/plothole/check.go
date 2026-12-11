@@ -125,6 +125,9 @@ type harness struct {
 	entries  []*Entry
 	unwired  map[string]string // entry key -> reason
 	ctxNotes []string
+	ctxArgs  []ctxArg // context values actions can set through a $ctx argument
+	// unwiredEntries are the entries behind unwired, for the coverage verdicts
+	unwiredEntries []*Entry
 }
 
 func (a *Analysis) pkgDirs() map[string]string {
@@ -159,11 +162,13 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 		if err != nil {
 			g.imports = save
 			h.unwired[e.Key] = err.Error()
+			h.unwiredEntries = append(h.unwiredEntries, e)
 			continue
 		}
 		bodies[e.Pkg].WriteString(src)
 		h.entries = append(h.entries, e)
 	}
+	keyNames := map[string]int{}
 	for _, k := range a.ctxKeys() {
 		g := genFor(k.Pkg)
 		save := map[string]string{}
@@ -178,9 +183,28 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 			continue
 		}
 		reg := g.alias(g.regPath(), "plothole")
-		fmt.Fprintf(bodies[k.Pkg], "\t%s.RegisterCtx(%q, func(ctx %s.Context, db *%s.DB, _ any) %s.Context {\n\t\treturn %s.WithValue(ctx, %s, %s)\n\t})\n",
-			reg, types.TypeString(k.Key, nil)+"="+k.Pos, g.alias("context", "context"), g.alias("database/sql", "sql"), g.alias("context", "context"), g.alias("context", "context"), ke, ve)
-		h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("context %s = %s (read at %s)", types.TypeString(k.Key, nil), ve, k.Pos))
+		ctxPkg := g.alias("context", "context")
+		vars := ctxVariants(k.T)
+		if len(vars) < 2 {
+			fmt.Fprintf(bodies[k.Pkg], "\t%s.RegisterCtx(%q, func(ctx %s.Context, db *%s.DB, _ any) %s.Context {\n\t\treturn %s.WithValue(ctx, %s, %s)\n\t})\n",
+				reg, types.TypeString(k.Key, nil)+"="+k.Pos, ctxPkg, g.alias("database/sql", "sql"), ctxPkg, ctxPkg, ke, ve)
+			h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("context %s = %s (read at %s)", types.TypeString(k.Key, nil), ve, k.Pos))
+			continue
+		}
+		// a varied key: the action's $ctx payload, when it names this key, replaces the default
+		name := types.TypeString(k.Key, func(p *types.Package) string { return p.Name() })
+		if n := keyNames[name]; n > 0 {
+			keyNames[name] = n + 1
+			name = fmt.Sprintf("%s#%d", name, n+1)
+		} else {
+			keyNames[name] = 1
+		}
+		ts := g.typeStr(k.T)
+		fmt.Fprintf(bodies[k.Pkg], "\t%s.RegisterCtx(%q, func(ctx %s.Context, db *%s.DB, _ any) %s.Context {\n\t\tvar v %s = %s\n\t\tif raw, ok := %s.CtxArg(ctx, %q); ok {\n\t\t\tvar x %s\n\t\t\tif %s.Decode([]%s.RawMessage{raw}, 0, &x) == nil {\n\t\t\t\tv = x\n\t\t\t}\n\t\t}\n\t\treturn %s.WithValue(ctx, %s, v)\n\t})\n",
+			reg, types.TypeString(k.Key, nil)+"="+k.Pos, ctxPkg, g.alias("database/sql", "sql"), ctxPkg,
+			ts, ve, reg, name, ts, reg, g.alias("encoding/json", "json"), ctxPkg, ke)
+		h.ctxArgs = append(h.ctxArgs, ctxArg{Name: name, T: k.T, Fns: k.Fns, Vars: vars})
+		h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("context %s = %s (read at %s), varied over %d values as $ctx %q", types.TypeString(k.Key, nil), ve, k.Pos, len(vars), name))
 	}
 	for _, sp := range a.ModPkgs {
 		if sp.Pkg.Name() == "main" || dirs[sp.Pkg.Path()] == "" {
@@ -662,7 +686,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		ig.fieldConsts = a.fieldConsts
 		ig.sqlDBT = sqlDBT
 		ig.pgxPoolT = pgxPoolT
-		for _, args := range ig.actions(e, o.ArgVariants) {
+		for _, args := range withCtx(ig.actions(e, o.ArgVariants), ctxPayloads(h.ctxArgs, e)) {
 			actions = append(actions, planAction{
 				Entry:       e.Key,
 				Args:        args,
