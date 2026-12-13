@@ -51,6 +51,8 @@ type rOut struct {
 	CtxB    map[string]json.RawMessage `json:"ctx_b,omitempty"`
 	K       int                        `json:"k"`
 	Changed bool                       `json:"changed"`
+	Cover   string                     `json:"cover"`
+	Rows    []string                   `json:"rows"`
 }
 
 type results struct {
@@ -64,6 +66,8 @@ type results struct {
 	reachCut  int // reachable states not expanded because they were at the depth limit
 	races     []*rOut
 	idems     []*rOut
+	covers    map[string]*rOut
+	coverErrs map[string]string
 	raceRuns  int
 	raceSt    int
 	partial   bool
@@ -81,6 +85,7 @@ type Report struct {
 	Races         []ReportRace         `json:"races"`
 	Idempotency   []ReportIdempotency  `json:"idempotency,omitempty"`
 	Holds         []ReportHold         `json:"holds"`
+	Covers        []ReportCover        `json:"covers,omitempty"`
 	Coverage      []ReportCoverage     `json:"coverage"`
 	Unwired       []ReportUnwired      `json:"unwired,omitempty"`
 	ContextNotes  []string             `json:"context_notes,omitempty"`
@@ -210,9 +215,17 @@ type ReportHarnessError struct {
 	Count   int    `json:"count"`
 }
 
-// HasInfraError reports whether any harness infrastructure or seed loading error occurred.
+// HasInfraError reports whether any harness infrastructure, seed loading, or cover query error occurred.
 func (r *Report) HasInfraError() bool {
-	return len(r.HarnessErrors) > 0 || len(r.SeedErrors) > 0
+	if len(r.HarnessErrors) > 0 || len(r.SeedErrors) > 0 {
+		return true
+	}
+	for _, c := range r.Covers {
+		if c.Err != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // EvaluatePolicy applies ignore rules and sets Failed / FailReasons according to fail_on.
@@ -284,6 +297,16 @@ func (r *Report) EvaluatePolicy(p PolicyCfg) {
 			}
 		}
 	}
+	for i := range r.Covers {
+		c := &r.Covers[i]
+		c.Ignored = ignored[c.Name]
+		if c.Ignored || c.Err != "" {
+			continue
+		}
+		if !c.Covered && want["uncovered"] {
+			addReason("uncovered property: " + c.Name)
+		}
+	}
 	if r.Partial && want["partial"] {
 		addReason("partial run (timeout budget exhausted)")
 	}
@@ -295,7 +318,14 @@ func loadResults(path string) (*results, error) {
 		return nil, err
 	}
 	defer f.Close()
-	r := &results{nodes: map[int]*rNode{}, stats: map[int]map[string]any{}, violCount: map[string]int{}, reachViol: map[string]int{}}
+	r := &results{
+		nodes:     map[int]*rNode{},
+		stats:     map[int]map[string]any{},
+		violCount: map[string]int{},
+		reachViol: map[string]int{},
+		covers:    map[string]*rOut{},
+		coverErrs: map[string]string{},
+	}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<20), 64<<20)
 	for sc.Scan() {
@@ -317,6 +347,15 @@ func loadResults(path string) (*results, error) {
 		case "idempotency":
 			oo := o
 			r.idems = append(r.idems, &oo)
+		case "cover":
+			oo := o
+			if oo.Err != "" {
+				if r.coverErrs[oo.Cover] == "" {
+					r.coverErrs[oo.Cover] = oo.Err
+				}
+			} else if r.covers[oo.Cover] == nil {
+				r.covers[oo.Cover] = &oo
+			}
 		case "seed_error":
 			r.seedErrs = append(r.seedErrs, o.Err)
 		case "done":
@@ -415,6 +454,11 @@ func (r *results) trace(id int, actions []planAction) (seed string, steps []stri
 
 func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planAction,
 	h *harness, r *results, total, runTime time.Duration, policy PolicyCfg) *Report {
+	return buildReportWithCovers(invs, nil, sp, seeds, actions, h, r, total, runTime, policy)
+}
+
+func buildReportWithCovers(invs []*Invariant, covers []*Cover, sp *SeedSpace, seeds []Seed, actions []planAction,
+	h *harness, r *results, total, runTime time.Duration, policy PolicyCfg) *Report {
 	runs := 0
 	for ai, st := range r.stats {
 		if ai >= 0 && ai < len(actions) && actions[ai].Entry == AdvanceClockEntry {
@@ -428,13 +472,14 @@ func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planA
 			realActions++
 		}
 	}
+	hookCount := len(h.seedHooks)
 	rep := &Report{
 		SchemaVersion: ReportSchemaVersion,
 		Summary: ReportSummary{
 			Invariants:  len(invs),
 			Entrypoints: len(h.entries),
 			Actions:     realActions,
-			PreStates:   len(seeds),
+			PreStates:   len(seeds) + hookCount,
 			Runs:        runs,
 			TotalMS:     total.Milliseconds(),
 			RunMS:       runTime.Milliseconds(),
@@ -442,7 +487,7 @@ func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planA
 		Scope: ReportScope{
 			Legal:      sp.Legal,
 			Candidates: sp.Candidates,
-			Used:       len(seeds),
+			Used:       len(seeds) + hookCount,
 		},
 		RaceStats: ReportRaceStats{
 			Runs:   r.raceRuns,
@@ -488,6 +533,34 @@ func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planA
 			}
 		}
 	}
+	ignoredNames := map[string]bool{}
+	for _, ig := range policy.Ignore {
+		if ig != "" {
+			ignoredNames[ig] = true
+		}
+	}
+	coverNames := map[string]bool{}
+	for _, c := range covers {
+		coverNames[c.Name] = true
+		rc := ReportCover{
+			Name:    c.Name,
+			Doc:     c.Doc,
+			For:     append([]string(nil), c.For...),
+			Ignored: ignoredNames[c.Name],
+		}
+		if hit := r.covers[c.Name]; hit != nil {
+			rc.Covered = true
+			rc.Rows = append([]string(nil), hit.Rows...)
+			rc.Seed, rc.Trace = r.trace(hit.From, actions)
+			if n := r.nodes[hit.From]; n != nil {
+				rc.State = n.Key
+			}
+		} else if errMsg := r.coverErrs[c.Name]; errMsg != "" {
+			rc.Err = errMsg
+			harnessErrs["cover "+c.Name+": "+errMsg]++
+		}
+		rep.Covers = append(rep.Covers, rc)
+	}
 	var heKeys []string
 	for msg := range harnessErrs {
 		heKeys = append(heKeys, msg)
@@ -504,7 +577,7 @@ func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planA
 		}
 	}
 	rep.Reachability = ReportReachability{
-		Initial:  sp.Initial,
+		Initial:  sp.Initial + hookCount,
 		Reached:  nReach,
 		Expanded: r.reachExp,
 		Queued:   r.reachQ,
@@ -830,12 +903,12 @@ func buildReport(invs []*Invariant, sp *SeedSpace, seeds []Seed, actions []planA
 		rep.Unwired = append(rep.Unwired, ReportUnwired{Entry: k, Reason: h.unwired[k]})
 	}
 
-	rep.Holds = evaluateHolds(preserved, h, uk, es, r.partial)
+	rep.Holds = evaluateHolds(preserved, covers, rep.Covers, h, uk, es, r.partial)
 	rep.Coverage = buildCoverage(h.entries, actions, r.stats, es)
 
 	for _, ig := range policy.Ignore {
 		if ig != "" {
-			if _, ok := invDoc[ig]; !ok {
+			if _, ok := invDoc[ig]; !ok && !coverNames[ig] {
 				rep.Warnings = append(rep.Warnings, fmt.Sprintf("policy.ignore references unknown invariant %q", ig))
 			}
 		}
@@ -1000,6 +1073,7 @@ func FormatText(w io.Writer, r *Report) error {
 	}
 
 	formatHoldsText(w, r.Holds)
+	formatCoversText(w, r.Covers)
 	formatCoverageText(w, r)
 	return nil
 }

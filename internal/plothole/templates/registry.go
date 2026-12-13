@@ -89,6 +89,34 @@ func ApplyReq(r *http.Request, db *sql.DB, pg any) *http.Request {
 	return r
 }
 
+// SeedFn populates an initial database state before reachability search.
+type SeedFn func(ctx context.Context, db *sql.DB, pg any) error
+
+// SeedHook pairs a registered PlotholeSeed hook with its package name.
+type SeedHook struct {
+	Name string
+	Fn   SeedFn
+}
+
+var seedFns = map[string]SeedFn{}
+
+// RegisterSeed registers a PlotholeSeed hook.
+func RegisterSeed(name string, fn SeedFn) { seedFns[name] = fn }
+
+// Seeds returns all registered PlotholeSeed hooks sorted by name.
+func Seeds() []SeedHook {
+	keys := make([]string, 0, len(seedFns))
+	for k := range seedFns {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]SeedHook, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, SeedHook{Name: k, Fn: seedFns[k]})
+	}
+	return out
+}
+
 // HTTPRequest builds an *http.Request from [pathMap, queryMap, bodyObj] JSON arguments,
 // populates Go 1.22+ PathValue entries, attaches Ctx, and runs registered PlotholeRequest hooks.
 func HTTPRequest(ctx context.Context, db *sql.DB, pg any, method, pattern string, args []json.RawMessage) (*http.Request, error) {

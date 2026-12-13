@@ -829,6 +829,16 @@ func (rb *rowBuilder) needCatalog(t string) {
 	rb.order = append(rb.order, t)
 }
 
+// Space computes the invariant cone and variable tables without enumerating synthetic seeds.
+// Used when seeds.only_files is enabled so stateTables, focusTables, and root tracking still work.
+func (g *SeedGen) Space() (*SeedSpace, error) {
+	root, cts, err := g.cone()
+	if err != nil {
+		return nil, err
+	}
+	return &SeedSpace{Root: root, Tables: cts}, nil
+}
+
 // Generate enumerates small pre-states (root row, 0..MaxChildren rows per child table, 0..1 below)
 // and keeps those where every invariant holds.
 func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {

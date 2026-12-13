@@ -16,6 +16,11 @@ type plotholeInv struct {
 	SQL  string `json:"sql"`
 }
 
+type plotholeCover struct {
+	Name string `json:"name"`
+	SQL  string `json:"sql"`
+}
+
 type plotholeAction struct {
 	Entry       string                     `json:"entry"`
 	Args        []json.RawMessage          `json:"args"`
@@ -42,6 +47,7 @@ type plotholePlan struct {
 	LockTimeout      string                          `json:"lock_timeout,omitempty"`
 	Schema           []string                        `json:"schema"`
 	Invariants       []plotholeInv                   `json:"invariants"`
+	Covers           []plotholeCover                 `json:"covers,omitempty"`
 	StateTables      map[string][]string             `json:"state_tables"`
 	FocusTables      map[string][]string             `json:"focus_tables"`
 	PreTables        []string                        `json:"pre_tables"`
@@ -118,6 +124,8 @@ type plotholeOut struct {
 	K        int                        `json:"k,omitempty"`
 	Seq      bool                       `json:"seq,omitempty"`
 	Changed  bool                       `json:"changed,omitempty"`
+	Cover    string                     `json:"cover,omitempty"`
+	Rows     []string                   `json:"rows,omitempty"`
 }
 
 type plotholeJob struct {
@@ -140,6 +148,8 @@ type plotholeJobResult struct {
 	focus        string
 	root         string
 	tooBig       bool
+	coverHits    map[string][]string
+	coverErrs    map[string]string
 }
 
 type plotholeIdemJob struct {
@@ -155,12 +165,15 @@ type plotholeIdemJob struct {
 }
 
 type plotholeSeedLoad struct {
-	dbKey  string
-	pretty []string
-	focus  string
-	root   string
-	dump   plotholeDumpData
-	bad    map[string]bool
+	dbKey     string
+	pretty    []string
+	focus     string
+	root      string
+	dump      plotholeDumpData
+	bad       map[string]bool
+	coverHits map[string][]string
+	coverErrs map[string]string
+	rowCounts map[string]int
 }
 
 type plotholeEff struct {

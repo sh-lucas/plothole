@@ -23,6 +23,21 @@ type ReportHold struct {
 	ExercisedEntries    int      `json:"exercised_entries"`
 	ZeroCoverageEntries []string `json:"zero_coverage_entries,omitempty"`
 	UnwiredEntries      []string `json:"unwired_entries,omitempty"`
+	UncoveredCovers     []string `json:"uncovered_covers,omitempty"`
+}
+
+// ReportCover is the outcome of a `-- cover:` reachability milestone query.
+type ReportCover struct {
+	Name    string   `json:"name"`
+	Doc     string   `json:"doc,omitempty"`
+	For     []string `json:"for,omitempty"`
+	Covered bool     `json:"covered"`
+	Ignored bool     `json:"ignored,omitempty"`
+	Seed    string   `json:"seed,omitempty"`
+	Trace   []string `json:"trace,omitempty"`
+	State   string   `json:"state,omitempty"`
+	Rows    []string `json:"rows,omitempty"`
+	Err     string   `json:"err,omitempty"`
 }
 
 type ReportCoverage struct {
@@ -107,15 +122,39 @@ func entryWritesAny(e *Entry, tables map[string]bool) bool {
 	return false
 }
 
-func evaluateHolds(preserved []*Invariant, h *harness, unwiredKeys []string, es entryRunStats, partial bool) []ReportHold {
+func coverAppliesTo(c *Cover, inv *Invariant, invReads map[string]bool) bool {
+	if len(c.For) > 0 {
+		for _, target := range c.For {
+			if target == "*" || target == inv.Name {
+				return true
+			}
+		}
+		return false
+	}
+	if c.Refs == nil {
+		return false
+	}
+	for _, t := range c.Refs.Tables {
+		if invReads[t] {
+			return true
+		}
+	}
+	return false
+}
+
+func evaluateHolds(preserved []*Invariant, covers []*Cover, repCovers []ReportCover, h *harness, unwiredKeys []string, es entryRunStats, partial bool) []ReportHold {
+	rcByName := make(map[string]ReportCover, len(repCovers))
+	for _, rc := range repCovers {
+		rcByName[rc.Name] = rc
+	}
 	holds := make([]ReportHold, 0, len(preserved))
 	for _, inv := range preserved {
-		holds = append(holds, evaluateHold(inv, h, unwiredKeys, es, partial))
+		holds = append(holds, evaluateHold(inv, covers, rcByName, h, unwiredKeys, es, partial))
 	}
 	return holds
 }
 
-func evaluateHold(inv *Invariant, h *harness, unwiredKeys []string, es entryRunStats, partial bool) ReportHold {
+func evaluateHold(inv *Invariant, covers []*Cover, rcByName map[string]ReportCover, h *harness, unwiredKeys []string, es entryRunStats, partial bool) ReportHold {
 	touch := 0
 	var zeroCov []string
 	for _, e := range h.entries {
@@ -171,6 +210,20 @@ func evaluateHold(inv *Invariant, h *harness, unwiredKeys []string, es entryRunS
 	// reachability line reports it; here only gaps in what the entrypoints did count.
 	if partial {
 		hd.Reasons = append(hd.Reasons, "the run stopped at its time budget")
+	}
+	for _, c := range covers {
+		rc := rcByName[c.Name]
+		if rc.Ignored || rc.Covered {
+			continue
+		}
+		if coverAppliesTo(c, inv, reads) {
+			if rc.Err != "" {
+				hd.Reasons = append(hd.Reasons, "cover "+c.Name+" errored")
+			} else {
+				hd.Reasons = append(hd.Reasons, "cover "+c.Name+" not reached")
+			}
+			hd.UncoveredCovers = append(hd.UncoveredCovers, c.Name)
+		}
 	}
 	hd.Strength = "strong"
 	if len(hd.Reasons) > 0 {
@@ -246,8 +299,13 @@ func formatHoldsText(w io.Writer, holds []ReportHold) {
 				hd.Invariant, hd.WriterEntries)
 			continue
 		}
-		fmt.Fprintf(w, "HOLDS (weak)  %s — no completed run broke it, but only %d of %d entrypoints writing its tables completed with a write from a reachable state\n",
-			hd.Invariant, hd.ReachableEntries, hd.WriterEntries)
+		if hd.ReachableEntries < hd.WriterEntries {
+			fmt.Fprintf(w, "HOLDS (weak)  %s — no completed run broke it, but only %d of %d entrypoints writing its tables completed with a write from a reachable state\n",
+				hd.Invariant, hd.ReachableEntries, hd.WriterEntries)
+		} else {
+			fmt.Fprintf(w, "HOLDS (weak)  %s — no completed run broke it, but coverage is incomplete (%d of %d writers reached)\n",
+				hd.Invariant, hd.ReachableEntries, hd.WriterEntries)
+		}
 		for _, rs := range hd.Reasons {
 			fmt.Fprintf(w, "    %s\n", rs)
 		}
@@ -256,6 +314,44 @@ func formatHoldsText(w io.Writer, holds []ReportHold) {
 		}
 		if len(hd.LegalOnlyEntries) > 0 {
 			fmt.Fprintf(w, "    wrote only from synthetic pre-states: %s\n", strings.Join(hd.LegalOnlyEntries, ", "))
+		}
+	}
+	fmt.Fprintln(w)
+}
+
+func formatCoversText(w io.Writer, covers []ReportCover) {
+	if len(covers) == 0 {
+		return
+	}
+	fmt.Fprintln(w, "COVER")
+	for _, c := range covers {
+		tag := "UNCOVERED"
+		if c.Err != "" {
+			tag = "ERROR"
+		} else if c.Covered {
+			tag = "COVERED"
+		}
+		if c.Ignored {
+			tag = "IGNORED " + tag
+		}
+		if c.Doc != "" {
+			fmt.Fprintf(w, "  %-10s %s — %s\n", tag, c.Name, c.Doc)
+		} else {
+			fmt.Fprintf(w, "  %-10s %s\n", tag, c.Name)
+		}
+		if c.Err != "" {
+			fmt.Fprintf(w, "    error: %s\n", c.Err)
+			continue
+		}
+		if c.Covered {
+			if len(c.Trace) == 0 {
+				fmt.Fprintf(w, "    reach: initial state %s\n", c.Seed)
+			} else {
+				fmt.Fprintf(w, "    reach: initial state %s → %s\n", c.Seed, strings.Join(c.Trace, " → "))
+			}
+			if c.State != "" {
+				fmt.Fprintf(w, "    state: %s\n", c.State)
+			}
 		}
 	}
 	fmt.Fprintln(w)

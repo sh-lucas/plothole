@@ -45,6 +45,8 @@ type CheckOpts struct {
 	Checks         ChecksCfg            // opt-in checks (idempotency, clock)
 	Policy         PolicyCfg            // fail_on and ignore rules
 	ColumnValues   map[string][]string  // "table.col" -> override domain/default values
+	SeedFiles      []string             // SQL seed files (each file or -- name: block becomes an initial seed)
+	OnlySeedFiles  bool                 // skip synthetic SeedGen seeds; use only SeedFiles and/or PlotholeSeed hooks
 	ExplicitInputs map[string][][]any   // entry key -> explicit argument lists
 	LogTables      []string             // tables tracked by row existence in abstract state
 	NumericBuckets map[string][]float64 // "table.col" -> sorted bucket thresholds
@@ -64,6 +66,7 @@ type plan struct {
 	LockTimeout      string                          `json:"lock_timeout,omitempty"`
 	Schema           []string                        `json:"schema"`
 	Invariants       []planInv                       `json:"invariants"`
+	Covers           []planCover                     `json:"covers,omitempty"`
 	StateTables      map[string][]string             `json:"state_tables"`
 	FocusTables      map[string][]string             `json:"focus_tables"`
 	PreTables        []string                        `json:"pre_tables"`
@@ -97,6 +100,11 @@ type planInv struct {
 	SQL  string `json:"sql"`
 }
 
+type planCover struct {
+	Name string `json:"name"`
+	SQL  string `json:"sql"`
+}
+
 type planAction struct {
 	Entry       string                     `json:"entry"`
 	Args        []json.RawMessage          `json:"args"`
@@ -116,6 +124,8 @@ type harness struct {
 	ctxArgs  []ctxArg // context values actions can set through an explicit Ctx field
 	// unwiredEntries are the entries behind unwired, for the coverage verdicts
 	unwiredEntries []*Entry
+	hasSeedHooks   bool
+	seedHooks      []string
 }
 
 func (a *Analysis) pkgDirs() map[string]string {
@@ -286,6 +296,61 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 			reg, "zz_req:"+sp.Pkg.Path(), httpPkg, dbParam, sqlPkg, pgParam, httpPkg, call)
 		h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("request hook %s.%s", sp.Pkg.Path(), note))
 	}
+	for _, sp := range a.ModPkgs {
+		if sp.Pkg.Name() == "main" || dirs[sp.Pkg.Path()] == "" {
+			continue
+		}
+		fn, ok := sp.Pkg.Scope().Lookup("PlotholeSeed").(*types.Func)
+		if !ok {
+			continue
+		}
+		sig, ok := fn.Type().(*types.Signature)
+		if !ok || sig.TypeParams() != nil || sig.Results().Len() != 1 || !isError(sig.Results().At(0).Type()) {
+			continue
+		}
+		var call, note string
+		var needCtx, needDB, needPG bool
+		switch {
+		case sig.Params().Len() == 1 && isSQLDB(sig.Params().At(0).Type()):
+			needDB, call, note = true, "PlotholeSeed(db)", "PlotholeSeed(db)"
+		case sig.Params().Len() == 2 && isContext(sig.Params().At(0).Type()) && isSQLDB(sig.Params().At(1).Type()):
+			needCtx, needDB, call, note = true, true, "PlotholeSeed(ctx, db)", "PlotholeSeed(ctx, db)"
+		case sig.Params().Len() == 1 && isPgxPool(sig.Params().At(0).Type()):
+			needPG, note = true, "PlotholeSeed(pool)"
+		case sig.Params().Len() == 2 && isContext(sig.Params().At(0).Type()) && isPgxPool(sig.Params().At(1).Type()):
+			needCtx, needPG, note = true, true, "PlotholeSeed(ctx, pool)"
+		default:
+			continue
+		}
+		g := genFor(sp.Pkg)
+		reg := g.alias(g.regPath(), "plothole")
+		ctxPkg := g.alias("context", "context")
+		sqlPkg := g.alias("database/sql", "sql")
+		ctxParam, dbParam, pgParam := "_", "_", "_"
+		if needCtx {
+			ctxParam = "ctx"
+		}
+		if needDB {
+			dbParam = "db"
+		} else if needPG {
+			pgPkg := g.alias(pgxPoolPkg, "pgxpool")
+			pgParam = "pg"
+			if needCtx {
+				call = fmt.Sprintf("PlotholeSeed(ctx, pg.(*%s.Pool))", pgPkg)
+			} else {
+				call = fmt.Sprintf("PlotholeSeed(pg.(*%s.Pool))", pgPkg)
+			}
+		}
+		seedName := strings.TrimPrefix(sp.Pkg.Path(), a.P.ModulePath+"/")
+		if seedName == "" || seedName == a.P.ModulePath {
+			seedName = sp.Pkg.Name()
+		}
+		fmt.Fprintf(bodies[sp.Pkg], "\t%s.RegisterSeed(%q, func(%s %s.Context, %s *%s.DB, %s any) error {\n\t\treturn %s\n\t})\n",
+			reg, seedName, ctxParam, ctxPkg, dbParam, sqlPkg, pgParam, call)
+		h.hasSeedHooks = true
+		h.seedHooks = append(h.seedHooks, seedName)
+		h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("seed hook %s.%s", sp.Pkg.Path(), note))
+	}
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		return nil, err
 	}
@@ -387,9 +452,16 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	} else if !a.usesModernc() {
 		return nil, fmt.Errorf("sqlite engine requires modernc.org/sqlite in target go.mod")
 	}
-	invs, err := ParseInvariants(o.InvFile)
+	invs, covers, err := ParseSpec(o.InvFile)
 	if err != nil {
 		return nil, err
+	}
+	var fileSeeds []Seed
+	if len(o.SeedFiles) > 0 {
+		fileSeeds, err = LoadSeedFiles(o.SeedFiles)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// The state space (cone, root, legal pre-states) always comes from every invariant: -only
 	// narrows what is checked and reported, not what the search can see. A table that gates an
@@ -411,6 +483,16 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		if len(invs) == 0 {
 			return nil, fmt.Errorf("no invariants matched -only=%q", o.Only)
 		}
+		var fc []*Cover
+		for _, c := range covers {
+			for _, inv := range invs {
+				if coverAppliesTo(c, inv, invariantReadTables(inv)) {
+					fc = append(fc, c)
+					break
+				}
+			}
+		}
+		covers = fc
 	}
 	files, err := a.P.SchemaSQLText()
 	if err != nil {
@@ -446,10 +528,6 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			return nil, pgErr
 		}
 		defer pgEnv.Cleanup()
-		sdb, closeSeedDB, err := pgEnv.OpenSeedDB(context.Background())
-		if err != nil {
-			return nil, err
-		}
 		sg := &SeedGen{
 			S:            schema,
 			Invs:         allInvs,
@@ -462,10 +540,21 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			Inserts:      a.P.inserts(),
 			ColumnValues: colValues,
 		}
-		seeds, space, err = sg.Generate(sdb)
-		closeSeedDB()
-		if err != nil {
-			return nil, err
+		if o.OnlySeedFiles {
+			space, err = sg.Space()
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			sdb, closeSeedDB, err := pgEnv.OpenSeedDB(context.Background())
+			if err != nil {
+				return nil, err
+			}
+			seeds, space, err = sg.Generate(sdb)
+			closeSeedDB()
+			if err != nil {
+				return nil, err
+			}
 		}
 	} else {
 		var sdb *sql.DB
@@ -486,10 +575,22 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			Inserts:      a.P.inserts(),
 			ColumnValues: colValues,
 		}
-		seeds, space, err = sg.Generate(sdb)
-		if err != nil {
-			return nil, err
+		if o.OnlySeedFiles {
+			space, err = sg.Space()
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			seeds, space, err = sg.Generate(sdb)
+			if err != nil {
+				return nil, err
+			}
 		}
+	}
+	if len(fileSeeds) > 0 {
+		seeds = append(append([]Seed(nil), fileSeeds...), seeds...)
+		space.Initial += len(fileSeeds)
+		space.Kept = len(seeds)
 	}
 	cone, stateTables, focusTables := buildStateTables(space, colValues)
 	numBuckets := map[string]map[string][]float64{}
@@ -575,6 +676,9 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	h, err := a.generate(work, relevant, engine)
 	if err != nil {
 		return nil, err
+	}
+	if o.OnlySeedFiles && len(seeds) == 0 && !h.hasSeedHooks {
+		return nil, fmt.Errorf("seeds.only_files is true, but no seeds.files or PlotholeSeed hooks were found")
 	}
 	// idempotency matchers & clock configuration
 	var idemRes []*regexp.Regexp
@@ -669,8 +773,11 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		if n < 1 {
 			n = 1
 		}
+		if n < len(fileSeeds) {
+			n = len(fileSeeds)
+		}
 		if n < len(seeds) {
-			seeds = seeds[:n] // seeds are interleaved by root state: a prefix stays stratified
+			seeds = seeds[:n] // file seeds are first and preserved; synthetic prefix stays stratified
 		}
 	}
 	clockActionIdx := -1
@@ -772,6 +879,9 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			}
 		}
 	}
+	for _, c := range covers {
+		pl.Covers = append(pl.Covers, planCover{Name: c.Name, SQL: c.SQL})
+	}
 	if o.Timeout > 0 {
 		// the harness stops starting runs at the deadline and reports what it did; the
 		// process is killed only if it overruns that by a lot
@@ -826,7 +936,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	rep := buildReport(invs, space, seeds, actions, h, res, time.Since(t0), time.Since(tb), o.Policy)
+	rep := buildReportWithCovers(invs, covers, space, seeds, actions, h, res, time.Since(t0), time.Since(tb), o.Policy)
 	rep.RaceStats.IntraTx = pl.IntraTxRaces
 	rep.Warnings = append(rep.Warnings, validateOptsAgainstSchema(schema, a.Entries, o)...)
 	return rep, nil
@@ -980,6 +1090,13 @@ func InspectSeedsWithOpts(w io.Writer, a *Analysis, o CheckOpts) error {
 	if err != nil {
 		return err
 	}
+	var fileSeeds []Seed
+	if len(o.SeedFiles) > 0 {
+		fileSeeds, err = LoadSeedFiles(o.SeedFiles)
+		if err != nil {
+			return err
+		}
+	}
 	files, err := a.P.SchemaSQLText()
 	if err != nil {
 		return err
@@ -1008,15 +1125,22 @@ func InspectSeedsWithOpts(w io.Writer, a *Analysis, o CheckOpts) error {
 			return err
 		}
 		defer pgEnv.Cleanup()
-		db, closeDB, err := pgEnv.OpenSeedDB(context.Background())
-		if err != nil {
-			return err
-		}
-		defer closeDB()
 		g := &SeedGen{S: s, Invs: invs, Dialect: "postgres", Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 20000, Inserts: a.P.inserts(), ColumnValues: colValues}
-		seeds, sp, err = g.Generate(db)
-		if err != nil {
-			return err
+		if o.OnlySeedFiles {
+			sp, err = g.Space()
+			if err != nil {
+				return err
+			}
+		} else {
+			db, closeDB, err := pgEnv.OpenSeedDB(context.Background())
+			if err != nil {
+				return err
+			}
+			defer closeDB()
+			seeds, sp, err = g.Generate(db)
+			if err != nil {
+				return err
+			}
 		}
 	} else {
 		s, db, err := LoadSchema(files)
@@ -1025,10 +1149,22 @@ func InspectSeedsWithOpts(w io.Writer, a *Analysis, o CheckOpts) error {
 		}
 		defer db.Close()
 		g := &SeedGen{S: s, Invs: invs, Dialect: "sqlite", Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 2000000, Inserts: a.P.inserts(), ColumnValues: colValues}
-		seeds, sp, err = g.Generate(db)
-		if err != nil {
-			return err
+		if o.OnlySeedFiles {
+			sp, err = g.Space()
+			if err != nil {
+				return err
+			}
+		} else {
+			seeds, sp, err = g.Generate(db)
+			if err != nil {
+				return err
+			}
 		}
+	}
+	if len(fileSeeds) > 0 {
+		seeds = append(append([]Seed(nil), fileSeeds...), seeds...)
+		sp.Initial += len(fileSeeds)
+		sp.Kept = len(seeds)
 	}
 	fmt.Fprintf(w, "root %s; catalog %v; completion %v\n", sp.Root, sp.Catalog, sp.Completion)
 	for _, ct := range sp.Tables {

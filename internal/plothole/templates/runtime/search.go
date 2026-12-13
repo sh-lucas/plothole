@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	zzplothole "__PLOTHOLE_MODULE__/zzplothole"
 )
 
 type plotholeRunner struct {
@@ -40,6 +42,8 @@ type plotholeRunner struct {
 	idemJobs         []plotholeIdemJob
 	idemCandSeen     map[string]bool
 	idemCandPerEntry map[string]int
+	covered          map[string]bool
+	coverErrs        map[string]string
 }
 
 func newPlotholeRunner(plan *plotholePlan, env *plotholeEnv, enc *json.Encoder, workers int) *plotholeRunner {
@@ -72,6 +76,8 @@ func newPlotholeRunner(plan *plotholePlan, env *plotholeEnv, enc *json.Encoder, 
 		errSeen:          map[string]bool{},
 		idemCandSeen:     map[string]bool{},
 		idemCandPerEntry: map[string]int{},
+		covered:          map[string]bool{},
+		coverErrs:        map[string]string{},
 	}
 }
 
@@ -106,6 +112,7 @@ func TestPlothole(t *testing.T) {
 	r := newPlotholeRunner(&plan, env, enc, workers)
 	r.loadSeeds(t)
 	reachExpanded, reachQueued, reachDepthCut := r.runReachability()
+	r.emitCoverErrors()
 	r.runIdempotency()
 	r.runLegalPreStates()
 	raceRuns, raceStates := r.runRaces()
@@ -116,7 +123,133 @@ func (r *plotholeRunner) stateKey(dbKey string, step int) string {
 	return plotholeStateKey(dbKey, step, r.plan.ClockStepMS)
 }
 
+func (r *plotholeRunner) pendingCovers() []plotholeCover {
+	if len(r.plan.Covers) == 0 {
+		return nil
+	}
+	var out []plotholeCover
+	for _, c := range r.plan.Covers {
+		if !r.covered[c.Name] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (r *plotholeRunner) recordCoverErrs(errs map[string]string) {
+	if len(errs) == 0 {
+		return
+	}
+	for _, c := range r.plan.Covers {
+		msg, ok := errs[c.Name]
+		if !ok || r.covered[c.Name] || r.coverErrs[c.Name] != "" {
+			continue
+		}
+		r.coverErrs[c.Name] = msg
+	}
+}
+
+func (r *plotholeRunner) emitCoverErrors() {
+	for _, c := range r.plan.Covers {
+		if r.covered[c.Name] {
+			continue
+		}
+		if msg := r.coverErrs[c.Name]; msg != "" {
+			r.enc.Encode(plotholeOut{Type: "cover", Cover: c.Name, Err: msg})
+		}
+	}
+}
+
+func (r *plotholeRunner) recordCoverHits(node *plotholeNode, hits map[string][]string) bool {
+	if node == nil || len(hits) == 0 {
+		return false
+	}
+	hitNew := false
+	for _, c := range r.plan.Covers {
+		rows, ok := hits[c.Name]
+		if !ok || len(rows) == 0 || r.covered[c.Name] {
+			continue
+		}
+		r.covered[c.Name] = true
+		delete(r.coverErrs, c.Name)
+		hitNew = true
+		r.enc.Encode(plotholeOut{Type: "cover", Cover: c.Name, From: node.ID, Rows: rows})
+	}
+	return hitNew
+}
+
+func (r *plotholeRunner) hasNewCoverHit(hits map[string][]string) bool {
+	for name, rows := range hits {
+		if len(rows) > 0 && !r.covered[name] {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *plotholeRunner) bumpMaxRows(counts map[string]int) {
+	for t, n := range counts {
+		if mx, ok := r.plan.MaxRows[t]; ok && n > mx {
+			r.plan.MaxRows[t] = n + 2
+		}
+	}
+}
+
+func (r *plotholeRunner) addLoadedSeed(seedName string, initial, explicit bool, sl plotholeSeedLoad) {
+	r.recordCoverErrs(sl.coverErrs)
+	key := r.stateKey(sl.dbKey, 0)
+	if !explicit && r.seen[key] != nil {
+		return
+	}
+	n := &plotholeNode{
+		ID:     len(r.nodes),
+		Parent: -1,
+		Action: -1,
+		Key:    strings.Join(sl.pretty, " "),
+		Seed:   seedName,
+		Reach:  initial,
+		dbKey:  sl.dbKey,
+		pretty: sl.pretty,
+		focus:  sl.focus,
+		novel:  true,
+		root:   sl.root,
+		dump:   sl.dump,
+		bad:    sl.bad,
+	}
+	if r.seen[key] == nil {
+		r.seen[key] = n
+	}
+	r.nodeKey[n] = key
+	r.nodes = append(r.nodes, n)
+	if initial {
+		r.bumpMaxRows(sl.rowCounts)
+		r.initial = append(r.initial, n)
+	} else {
+		r.legal = append(r.legal, n)
+	}
+	r.enc.Encode(plotholeOut{Type: "node", Node: n})
+	if initial && len(sl.bad) == 0 {
+		r.recordCoverHits(n, sl.coverHits)
+	}
+}
+
 func (r *plotholeRunner) loadSeeds(t *testing.T) {
+	// Run Go PlotholeSeed hooks first so their concrete states take precedence over synthetic seeds.
+	for _, hook := range zzplothole.Seeds() {
+		if plotholeLate(r.plan) {
+			break
+		}
+		sl, se, err := r.env.loadSeedHook(0, hook.Name, hook.Fn, r.pendingCovers())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if se != "" {
+			r.enc.Encode(plotholeOut{Type: "seed_error", Err: se})
+			continue
+		}
+		r.addLoadedSeed("hook:"+hook.Name, true, true, sl)
+	}
+
 	var toLoad []plotholeSeed
 	for _, s := range r.plan.Seeds {
 		if r.plan.NoLegal && !s.Initial {
@@ -131,6 +264,7 @@ func (r *plotholeRunner) loadSeeds(t *testing.T) {
 		skipped bool
 	}
 	seedResults := make([]plotholeSeedRes, len(toLoad))
+	initCovers := r.pendingCovers()
 	if len(toLoad) > 0 {
 		nw := r.workers
 		if nw > len(toLoad) {
@@ -144,7 +278,11 @@ func (r *plotholeRunner) loadSeeds(t *testing.T) {
 					}
 					break
 				}
-				sl, se, err := r.env.loadSeed(0, s)
+				var cov []plotholeCover
+				if s.Initial {
+					cov = initCovers
+				}
+				sl, se, err := r.env.loadSeed(0, s, cov)
 				seedResults[i] = plotholeSeedRes{sl: sl, seedErr: se, err: err}
 			}
 		} else {
@@ -159,7 +297,11 @@ func (r *plotholeRunner) loadSeeds(t *testing.T) {
 							seedResults[i].skipped = true
 							continue
 						}
-						sl, se, err := r.env.loadSeed(w, toLoad[i])
+						var cov []plotholeCover
+						if toLoad[i].Initial {
+							cov = initCovers
+						}
+						sl, se, err := r.env.loadSeed(w, toLoad[i], cov)
 						seedResults[i] = plotholeSeedRes{sl: sl, seedErr: se, err: err}
 					}
 				}(w)
@@ -189,35 +331,7 @@ func (r *plotholeRunner) loadSeeds(t *testing.T) {
 			r.enc.Encode(plotholeOut{Type: "seed_error", Err: sr.seedErr})
 			continue
 		}
-		sl := sr.sl
-		key := r.stateKey(sl.dbKey, 0)
-		if r.seen[key] != nil {
-			continue
-		}
-		n := &plotholeNode{
-			ID:     len(r.nodes),
-			Parent: -1,
-			Action: -1,
-			Key:    strings.Join(sl.pretty, " "),
-			Seed:   s.Name,
-			Reach:  s.Initial,
-			dbKey:  sl.dbKey,
-			pretty: sl.pretty,
-			focus:  sl.focus,
-			novel:  true,
-			root:   sl.root,
-			dump:   sl.dump,
-			bad:    sl.bad,
-		}
-		r.seen[key] = n
-		r.nodeKey[n] = key
-		r.nodes = append(r.nodes, n)
-		if s.Initial {
-			r.initial = append(r.initial, n)
-		} else {
-			r.legal = append(r.legal, n)
-		}
-		r.enc.Encode(plotholeOut{Type: "node", Node: n})
+		r.addLoadedSeed(s.Name, s.Initial, strings.HasPrefix(s.Name, "file:"), sr.sl)
 	}
 	for _, n := range r.initial {
 		r.seenFocus[n.focus] = true
@@ -259,6 +373,10 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 			}
 		}
 	}
+	var pendingCovers []plotholeCover
+	if grow {
+		pendingCovers = r.pendingCovers()
+	}
 	results := make([]plotholeJobResult, len(jobs))
 	var wg sync.WaitGroup
 	next := make(chan jobSpan)
@@ -272,7 +390,7 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 						results[i].skipped = true
 						continue
 					}
-					results[i] = r.env.run(w+1, jobs[i], grow)
+					results[i] = r.env.run(w+1, jobs[i], grow, pendingCovers)
 				}
 			}
 		}(w)
@@ -398,6 +516,31 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 				r.nodes = append(r.nodes, n)
 				newFrontier = append(newFrontier, n)
 				r.enc.Encode(plotholeOut{Type: "node", Node: n})
+			}
+		}
+		if grow && j.node.Reach && len(res.bad) == 0 && res.out.InfraErr == "" && res.out.Panic == "" && len(res.out.Viol) == 0 {
+			r.recordCoverErrs(res.coverErrs)
+		}
+		if grow && j.node.Reach && len(res.bad) == 0 && res.out.InfraErr == "" && res.out.Panic == "" && len(res.out.Viol) == 0 && r.hasNewCoverHit(res.coverHits) {
+			if afterNode != nil {
+				if r.recordCoverHits(afterNode, res.coverHits) {
+					afterNode.prio = 0
+				}
+			} else {
+				coverNode := &plotholeNode{
+					ID:        len(r.nodes),
+					Parent:    j.node.ID,
+					Action:    j.action,
+					Args:      res.out.Args,
+					Ctx:       res.out.Ctx,
+					Depth:     j.node.Depth + 1,
+					Key:       strings.Join(res.pretty, " "),
+					Reach:     true,
+					ClockStep: j.node.ClockStep,
+				}
+				r.nodes = append(r.nodes, coverNode)
+				r.enc.Encode(plotholeOut{Type: "node", Node: coverNode})
+				r.recordCoverHits(coverNode, res.coverHits)
 			}
 		}
 		if grow && j.node.Reach && r.plan.Actions[j.action].Idempotent &&

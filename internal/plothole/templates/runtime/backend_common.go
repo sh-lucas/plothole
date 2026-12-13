@@ -118,3 +118,26 @@ func plotholeInvokePair(ctx context.Context, timeoutMS int, act plotholeAction, 
 	}
 	return errStr, true
 }
+
+// plotholeInvokeSeed executes a registered PlotholeSeed hook under a timeout with panic recovery.
+func plotholeInvokeSeed(baseCtx context.Context, timeoutMS int, fn zzplothole.SeedFn, db *sql.DB, pg any) (errStr string) {
+	if timeoutMS < 10000 {
+		timeoutMS = 10000
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, time.Duration(timeoutMS)*time.Millisecond)
+	defer cancel()
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				errStr = fmt.Sprintf("panic: %v", p)
+			}
+		}()
+		if err := fn(ctx, db, pg); err != nil {
+			errStr = err.Error()
+		}
+	}()
+	if ctx.Err() == context.DeadlineExceeded && errStr == "" {
+		errStr = plotholeTimeoutErr(timeoutMS, "")
+	}
+	return errStr
+}

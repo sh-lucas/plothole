@@ -21,6 +21,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
+
+	zzplothole "__PLOTHOLE_MODULE__/zzplothole"
 )
 
 type plotholeTableDump struct {
@@ -352,24 +354,55 @@ func plotholePGSafeDB(name, prefix string) bool {
 // ---- state inspection, dump/restore/reset, $id resolution ----
 
 func plotholePGIDs(ctx context.Context, pool *pgxpool.Pool, q string) []string {
+	out, _ := plotholePGIDsErr(ctx, pool, q)
+	return out
+}
+
+func plotholePGIDsErr(ctx context.Context, pool *pgxpool.Pool, q string) ([]string, error) {
 	rows, err := pool.Query(ctx, q)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 	fds := rows.FieldDescriptions()
 	if len(fds) == 0 {
-		return nil
+		return nil, nil
 	}
 	var out []string
 	for rows.Next() && len(out) < 5 {
 		vals, err := rows.Values()
-		if err != nil || len(vals) == 0 {
+		if err != nil {
+			return out, err
+		}
+		if len(vals) == 0 {
 			break
 		}
 		out = append(out, plotholeFormatVal(vals[0]))
 	}
-	return out
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func (env *plotholeEnv) evalCovers(ctx context.Context, pool *pgxpool.Pool, covers []plotholeCover) (hits map[string][]string, errs map[string]string) {
+	for _, c := range covers {
+		rows, err := plotholePGIDsErr(ctx, pool, c.SQL)
+		if err != nil {
+			if errs == nil {
+				errs = map[string]string{}
+			}
+			errs[c.Name] = err.Error()
+			continue
+		}
+		if len(rows) > 0 {
+			if hits == nil {
+				hits = map[string][]string{}
+			}
+			hits[c.Name] = rows
+		}
+	}
+	return hits, errs
 }
 
 func plotholePGSnapshot(ctx context.Context, pool *pgxpool.Pool, preTables []string) error {
@@ -914,7 +947,7 @@ func (env *plotholeEnv) isABlockingB(wk *plotholeWorker) bool {
 	return err == nil && blocked
 }
 
-func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJobResult) {
+func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers []plotholeCover) (res plotholeJobResult) {
 	plan := env.plan
 	res.out = plotholeOut{Type: "run", From: j.node.ID, Action: j.action}
 	wk, err := env.worker(w)
@@ -1018,6 +1051,25 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 		for _, inv := range plan.Invariants {
 			if len(plotholePGIDs(bg, wk.inspectPool, inv.SQL)) > 0 {
 				res.bad[inv.Name] = true
+			}
+		}
+		if len(res.bad) == 0 && j.node.Reach && len(pendingCovers) > 0 && res.out.InfraErr == "" && res.out.Panic == "" && len(res.out.Viol) == 0 {
+			res.coverHits, res.coverErrs = env.evalCovers(bg, wk.inspectPool, pendingCovers)
+		}
+	} else if !res.changed && needDump && j.node.Reach && wrote && len(pendingCovers) > 0 && res.out.InfraErr == "" && res.out.Panic == "" && len(res.out.Viol) == 0 {
+		valid := true
+		for _, inv := range plan.Invariants {
+			if len(plotholePGIDs(bg, wk.inspectPool, inv.SQL)) > 0 {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			hits, errs := env.evalCovers(bg, wk.inspectPool, pendingCovers)
+			res.coverErrs = errs
+			if len(hits) > 0 {
+				res.coverHits = hits
+				res.pretty = after
 			}
 		}
 	}
@@ -1311,7 +1363,51 @@ func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) {
 func (env *plotholeEnv) defaultWorkers() int { return 4 }
 func (env *plotholeEnv) maxYields() int      { return 12 }
 
-func (env *plotholeEnv) loadSeed(w int, s plotholeSeed) (plotholeSeedLoad, string, error) {
+func (env *plotholeEnv) inspectLoadedSeed(ctx context.Context, pool *pgxpool.Pool, name string, initial bool, pendingCovers []plotholeCover) (plotholeSeedLoad, string) {
+	if err := plotholePGAdvanceSeqs(ctx, pool, env.seqs, env.uuidCols); err != nil {
+		return plotholeSeedLoad{}, name + ": seqs: " + err.Error()
+	}
+	dbKey, pretty := plotholeKey(ctx, pool, env.plan)
+	dmp, err := plotholePGDump(ctx, pool, env.plan.TopoTables)
+	if err != nil {
+		return plotholeSeedLoad{}, name + ": dump: " + err.Error()
+	}
+	rootKey, _ := plotholeKeyOf(ctx, pool, env.plan, env.plan.RootTables, false)
+	bad := map[string]bool{}
+	for _, inv := range env.plan.Invariants {
+		if len(plotholePGIDs(ctx, pool, inv.SQL)) > 0 {
+			bad[inv.Name] = true
+		}
+	}
+	var coverHits map[string][]string
+	var coverErrs map[string]string
+	if initial && len(bad) == 0 && len(pendingCovers) > 0 {
+		coverHits, coverErrs = env.evalCovers(ctx, pool, pendingCovers)
+	}
+	var rowCounts map[string]int
+	if initial && len(env.plan.MaxRows) > 0 {
+		rowCounts = map[string]int{}
+		for t := range env.plan.MaxRows {
+			var n int
+			if pool.QueryRow(ctx, fmt.Sprintf("SELECT COUNT(*) FROM public.%s", plotholePGQuoteIdent(t))).Scan(&n) == nil {
+				rowCounts[t] = n
+			}
+		}
+	}
+	return plotholeSeedLoad{
+		dbKey:     dbKey,
+		pretty:    pretty,
+		focus:     plotholeFocus(ctx, pool, env.plan),
+		root:      rootKey,
+		dump:      dmp,
+		bad:       bad,
+		coverHits: coverHits,
+		coverErrs: coverErrs,
+		rowCounts: rowCounts,
+	}, ""
+}
+
+func (env *plotholeEnv) loadSeed(w int, s plotholeSeed, pendingCovers []plotholeCover) (plotholeSeedLoad, string, error) {
 	bg := context.Background()
 	wk, err := env.worker(w)
 	if err != nil {
@@ -1325,27 +1421,24 @@ func (env *plotholeEnv) loadSeed(w int, s plotholeSeed) (plotholeSeedLoad, strin
 			return plotholeSeedLoad{}, s.Name + ": " + stmt + ": " + err.Error(), nil
 		}
 	}
-	if err := plotholePGAdvanceSeqs(bg, wk.inspectPool, env.seqs, env.uuidCols); err != nil {
-		return plotholeSeedLoad{}, s.Name + ": seqs: " + err.Error(), nil
-	}
-	dbKey, pretty := plotholeKey(bg, wk.inspectPool, env.plan)
-	dmp, err := plotholePGDump(bg, wk.inspectPool, env.plan.TopoTables)
+	sl, se := env.inspectLoadedSeed(bg, wk.inspectPool, s.Name, s.Initial, pendingCovers)
+	return sl, se, nil
+}
+
+func (env *plotholeEnv) loadSeedHook(w int, name string, fn zzplothole.SeedFn, pendingCovers []plotholeCover) (plotholeSeedLoad, string, error) {
+	bg := context.Background()
+	wk, err := env.worker(w)
 	if err != nil {
-		return plotholeSeedLoad{}, s.Name + ": dump: " + err.Error(), nil
+		return plotholeSeedLoad{}, "", fmt.Errorf("seed hook worker %d: %w", w, err)
 	}
-	rootKey, _ := plotholeKeyOf(bg, wk.inspectPool, env.plan, env.plan.RootTables, false)
-	bad := map[string]bool{}
-	for _, inv := range env.plan.Invariants {
-		if len(plotholePGIDs(bg, wk.inspectPool, inv.SQL)) > 0 {
-			bad[inv.Name] = true
-		}
+	if err := env.prepare(wk); err != nil {
+		return plotholeSeedLoad{}, "", fmt.Errorf("seed hook reset %d: %w", w, err)
 	}
-	return plotholeSeedLoad{
-		dbKey:  dbKey,
-		pretty: pretty,
-		focus:  plotholeFocus(bg, wk.inspectPool, env.plan),
-		root:   rootKey,
-		dump:   dmp,
-		bad:    bad,
-	}, "", nil
+	seedCtx := env.clockCtx(bg, 0)
+	if errStr := plotholeInvokeSeed(seedCtx, env.plan.TimeoutMS, fn, wk.sqlDB, wk.appPool); errStr != "" {
+		wk.appPool.Reset()
+		return plotholeSeedLoad{}, "hook:" + name + ": " + errStr, nil
+	}
+	sl, se := env.inspectLoadedSeed(bg, wk.inspectPool, "hook:"+name, true, pendingCovers)
+	return sl, se, nil
 }
