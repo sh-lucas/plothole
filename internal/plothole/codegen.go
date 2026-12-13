@@ -24,7 +24,7 @@ type codeGen struct {
 	notes          []string
 	helpers        map[string]string // exported helper name -> func decl
 	helperDB       map[string]bool   // helper returns a DB-wired value
-	helperOverride map[string]bool          // helper used a PlotholeNew<Type> hook
+	helperOverride map[string]bool   // helper used a PlotholeNew<Type> hook
 	wirePkg        func(*types.Package) *codeGen
 	importsSelf    map[*types.Package]bool // memoized pkgImports(p, g.pkg)
 }

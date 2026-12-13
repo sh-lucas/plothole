@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	_ "embed"
 	"encoding/json"
 	"fmt"
 	"go/types"
@@ -52,18 +51,6 @@ type CheckOpts struct {
 	Stderr         io.Writer            // verbose progress destination (default: os.Stderr)
 }
 
-//go:embed templates/harness_common.go.txt
-var commonRuntimeSrc string
-
-//go:embed templates/harness_runtime.go.txt
-var runtimeSrc string
-
-//go:embed templates/harness_pg_runtime.go.txt
-var pgRuntimeSrc string
-
-//go:embed templates/registry.go.txt
-var registrySrc string
-
 const AdvanceClockEntry = "plothole.AdvanceClock"
 
 type plan struct {
@@ -75,34 +62,34 @@ type plan struct {
 	IntraTxRaces     bool                            `json:"intra_tx_races,omitempty"`
 	DisableRacePrune bool                            `json:"disable_race_prune,omitempty"`
 	LockTimeout      string                          `json:"lock_timeout,omitempty"`
-	Schema         []string                        `json:"schema"`
-	Invariants     []planInv                       `json:"invariants"`
-	StateTables    map[string][]string             `json:"state_tables"`
-	FocusTables    map[string][]string             `json:"focus_tables"`
-	PreTables      []string                        `json:"pre_tables"`
-	RootTables     map[string][]string             `json:"root_tables"`
-	LogTables      []string                        `json:"log_tables"`
-	NumericBuckets map[string]map[string][]float64 `json:"numeric_buckets,omitempty"`
-	Seeds          []Seed                          `json:"seeds"`
-	Actions        []planAction                    `json:"actions"`
-	Depth          int                             `json:"depth"`
-	MaxStates      int                             `json:"max_states"`
-	ReachDepth     int                             `json:"reach_depth"`
-	ReachStates    int                             `json:"reach_states"`
-	RaceStates     int                             `json:"race_states"`
-	NoLegal        bool                            `json:"no_legal"`
-	ClockBase      string                          `json:"clock_base,omitempty"`
-	ClockStepMS    int64                           `json:"clock_step_ms,omitempty"`
-	ClockStepLabel string                          `json:"clock_step_label,omitempty"`
-	ClockMaxSteps  int                             `json:"clock_max_steps,omitempty"`
-	ClockActionIdx int                             `json:"clock_action_idx"`
-	DeadlineMS     int64                           `json:"deadline_ms"`
-	MaxRows        map[string]int                  `json:"max_rows"`
-	Workers        int                             `json:"workers"`
-	TimeoutMS      int                             `json:"timeout_ms"`
-	Out            string                          `json:"out"`
-	TmpDir         string                          `json:"tmpdir"`
-	MaxViolEx      int                             `json:"max_viol_examples"`
+	Schema           []string                        `json:"schema"`
+	Invariants       []planInv                       `json:"invariants"`
+	StateTables      map[string][]string             `json:"state_tables"`
+	FocusTables      map[string][]string             `json:"focus_tables"`
+	PreTables        []string                        `json:"pre_tables"`
+	RootTables       map[string][]string             `json:"root_tables"`
+	LogTables        []string                        `json:"log_tables"`
+	NumericBuckets   map[string]map[string][]float64 `json:"numeric_buckets,omitempty"`
+	Seeds            []Seed                          `json:"seeds"`
+	Actions          []planAction                    `json:"actions"`
+	Depth            int                             `json:"depth"`
+	MaxStates        int                             `json:"max_states"`
+	ReachDepth       int                             `json:"reach_depth"`
+	ReachStates      int                             `json:"reach_states"`
+	RaceStates       int                             `json:"race_states"`
+	NoLegal          bool                            `json:"no_legal"`
+	ClockBase        string                          `json:"clock_base,omitempty"`
+	ClockStepMS      int64                           `json:"clock_step_ms,omitempty"`
+	ClockStepLabel   string                          `json:"clock_step_label,omitempty"`
+	ClockMaxSteps    int                             `json:"clock_max_steps,omitempty"`
+	ClockActionIdx   int                             `json:"clock_action_idx"`
+	DeadlineMS       int64                           `json:"deadline_ms"`
+	MaxRows          map[string]int                  `json:"max_rows"`
+	Workers          int                             `json:"workers"`
+	TimeoutMS        int                             `json:"timeout_ms"`
+	Out              string                          `json:"out"`
+	TmpDir           string                          `json:"tmpdir"`
+	MaxViolEx        int                             `json:"max_viol_examples"`
 }
 
 type planInv struct {
@@ -327,43 +314,29 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 	}
 	sort.Strings(pkgPaths)
 	regDir := filepath.Join(a.P.Dir, "zzplothole")
+	regSrc, err := renderRegistryTemplate()
+	if err != nil {
+		return nil, err
+	}
 	regLocal := filepath.Join(work, "registry.go")
-	if err := os.WriteFile(regLocal, []byte(registrySrc), 0o644); err != nil {
+	if err := os.WriteFile(regLocal, regSrc, 0o644); err != nil {
 		return nil, err
 	}
 	h.overlay[filepath.Join(regDir, "registry.go")] = regLocal
-	var rb strings.Builder
-	rb.WriteString("// Code generated by plothole. DO NOT EDIT.\n\npackage run\n\nimport (\n")
-	if engine == "postgres" {
-		for _, imp := range []string{"context", "database/sql", "database/sql/driver", "encoding/json", "fmt", "io", "log", "log/slog", "os", "regexp", "sort", "strconv", "strings", "sync", "sync/atomic", "testing", "time"} {
-			fmt.Fprintf(&rb, "\t%q\n", imp)
-		}
-		fmt.Fprintf(&rb, "\n\t%q\n\t%q\n\t%q\n\n\tzzplothole %q\n",
-			"github.com/jackc/pgx/v5",
-			"github.com/jackc/pgx/v5/pgxpool",
-			"github.com/jackc/pgx/v5/stdlib",
-			a.P.ModulePath+"/zzplothole")
-	} else {
-		for _, imp := range []string{"context", "database/sql", "database/sql/driver", "encoding/json", "fmt", "io", "log", "log/slog", "os", "path/filepath", "regexp", "sort", "strings", "sync", "sync/atomic", "testing", "time"} {
-			fmt.Fprintf(&rb, "\t%q\n", imp)
-		}
-		fmt.Fprintf(&rb, "\n\tzzplothole %q\n\t_ \"modernc.org/sqlite\"\n", a.P.ModulePath+"/zzplothole")
-	}
-	for _, p := range pkgPaths {
-		fmt.Fprintf(&rb, "\t_ %q\n", p)
-	}
-	fmt.Fprintf(&rb, ")\n\nconst plotholePlanFile = %q\n", filepath.Join(work, "plan.json"))
-	rb.WriteString(commonRuntimeSrc)
-	if engine == "postgres" {
-		rb.WriteString(pgRuntimeSrc)
-	} else {
-		rb.WriteString(runtimeSrc)
-	}
-	runLocal := filepath.Join(work, "run_test.go")
-	if err := os.WriteFile(runLocal, []byte(rb.String()), 0o644); err != nil {
+
+	runWorkDir := filepath.Join(work, "run")
+	written, err := writeRuntimeFiles(runWorkDir, a.P.ModulePath, engine)
+	if err != nil {
 		return nil, err
 	}
-	h.overlay[filepath.Join(regDir, "run", "run_test.go")] = runLocal
+	for testName, local := range written {
+		h.overlay[filepath.Join(regDir, "run", testName)] = local
+	}
+	planGenLocal := filepath.Join(runWorkDir, "plan_gen_test.go")
+	if err := os.WriteFile(planGenLocal, renderPlanGenFile(filepath.Join(work, "plan.json"), pkgPaths), 0o644); err != nil {
+		return nil, err
+	}
+	h.overlay[filepath.Join(regDir, "run", "plan_gen_test.go")] = planGenLocal
 	ov, err := json.MarshalIndent(map[string]any{"Replace": h.overlay}, "", "  ")
 	if err != nil {
 		return nil, err
@@ -745,30 +718,30 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		TablePKs:         tablePKs,
 		DisableRacePrune: hasImplicitSideEffects(files),
 		MaxRows:          maxRows,
-		Schema:         files,
-		StateTables:    stateTables,
-		FocusTables:    focusTables,
-		RootTables:     map[string][]string{space.Root: focusTables[space.Root]},
-		LogTables:      o.LogTables,
-		NumericBuckets: numBuckets,
-		Seeds:          seeds,
-		Actions:        actions,
-		Depth:          1,
-		MaxStates:      1 << 30,
-		ReachDepth:     o.Reach,
-		ReachStates:    o.ReachMax,
-		RaceStates:     o.Race,
-		NoLegal:        o.NoLegal,
-		ClockBase:      now.Format(time.RFC3339),
-		ClockStepMS:    clockStepMS,
-		ClockStepLabel: clockStepLabel,
-		ClockMaxSteps:  clockMaxSteps,
-		ClockActionIdx: clockActionIdx,
-		Workers:        workers,
-		TimeoutMS:      5000,
-		Out:            filepath.Join(work, "results.jsonl"),
-		TmpDir:         work,
-		MaxViolEx:      3,
+		Schema:           files,
+		StateTables:      stateTables,
+		FocusTables:      focusTables,
+		RootTables:       map[string][]string{space.Root: focusTables[space.Root]},
+		LogTables:        o.LogTables,
+		NumericBuckets:   numBuckets,
+		Seeds:            seeds,
+		Actions:          actions,
+		Depth:            1,
+		MaxStates:        1 << 30,
+		ReachDepth:       o.Reach,
+		ReachStates:      o.ReachMax,
+		RaceStates:       o.Race,
+		NoLegal:          o.NoLegal,
+		ClockBase:        now.Format(time.RFC3339),
+		ClockStepMS:      clockStepMS,
+		ClockStepLabel:   clockStepLabel,
+		ClockMaxSteps:    clockMaxSteps,
+		ClockActionIdx:   clockActionIdx,
+		Workers:          workers,
+		TimeoutMS:        5000,
+		Out:              filepath.Join(work, "results.jsonl"),
+		TmpDir:           work,
+		MaxViolEx:        3,
 	}
 	if engine == "postgres" {
 		pl.PGTemplateDB = pgEnv.TemplateDB

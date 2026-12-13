@@ -467,7 +467,7 @@ func (s *Service) Do(ctx context.Context, id int64) error {
 }
 
 // TestSQLiteHarnessLoadSeedReuseNoLegalTimeoutAndWithoutRowID compiles the real SQLite harness
-// templates (registry + harness_common + harness_runtime) and deterministically verifies:
+// runtime templates (registry + modular runtime/*.go) and deterministically verifies:
 //   - WITHOUT ROWID tables order by PK columns (never selected column) so correlated columns
 //     always resolve from the same row
 //   - loadSeed reuses worker DBs cleanly across many seeds (zero row leakage, clean pre.*, FK check)
@@ -483,38 +483,14 @@ func TestSQLiteHarnessLoadSeedReuseNoLegalTimeoutAndWithoutRowID(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "zzplothole"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "zzplothole", "registry.go"), []byte(registrySrc), 0o644); err != nil {
+	regSrc, err := renderRegistryTemplate()
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	harnessHeader := `package run
-
-import (
-	"context"
-	"database/sql"
-	"database/sql/driver"
-	"encoding/json"
-	"fmt"
-	"io"
-	"log"
-	"log/slog"
-	"os"
-	"path/filepath"
-	"regexp"
-	"sort"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"testing"
-	"time"
-
-	zzplothole "sqliteruntime/zzplothole"
-	_ "modernc.org/sqlite"
-)
-
-var plotholePlanFile = ""
-`
-	if err := os.WriteFile(filepath.Join(dir, "harness.go"), []byte(harnessHeader+commonRuntimeSrc+runtimeSrc), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "zzplothole", "registry.go"), regSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeRuntimeFiles(dir, "sqliteruntime", "sqlite"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -534,6 +510,8 @@ import (
 
 	zzplothole "sqliteruntime/zzplothole"
 )
+
+var plotholePlanFile = ""
 
 func TestWithoutRowIDCorrelatedResolve(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
