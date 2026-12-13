@@ -111,7 +111,7 @@ func summarize(w io.Writer, target string, rep *plothole.Report, exp expectation
 			by = append(by, b.Entry)
 			for _, ex := range b.Examples {
 				if ex.Reachable == v.Reachable && (!found || len(ex.Trace) < len(best)) {
-					best, bestCall, found = ex.Trace, ex.Call+"("+ex.Args+")", true
+					best, bestCall, found = ex.Trace, plothole.FormatCall(ex.Call, ex.Args, ex.Ctx), true
 				}
 			}
 		}

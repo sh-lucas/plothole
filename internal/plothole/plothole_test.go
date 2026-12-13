@@ -8,8 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -810,7 +810,11 @@ func TestRegistryAssignUnmarshalers(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module regtest\n\ngo 1.27\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "registry.go"), []byte(registrySrc), 0o644); err != nil {
+	regSrc, err := renderRegistryTemplate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "registry.go"), regSrc, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	testSrc := `package zzplothole
@@ -1190,21 +1194,23 @@ func (s *Service) Run(ctx context.Context, id int64) error { return s.st.Do(ctx,
 		t.Fatalf("generate: %v", err)
 	}
 
-	// store.Store.Do MUST be wired via literal &Store{db: db}, NEVER calling Open(...)
-	var storeWired bool
+	// store.Store.Do MUST be wired via literal &Store{db: db}, NEVER calling Open(...).
+	// app.Service.Run MUST be wired via generated cross-package factory store.PlotholeWireStore(...),
+	// NEVER calling store.Open(...) or NewFromDSN(...).
+	var storeWired, appWired bool
 	for _, e := range h.entries {
 		if e.Key == "store.Store.Do" {
 			storeWired = true
 		}
 		if e.Key == "app.Service.Run" {
-			t.Fatalf("app.Service.Run must NOT be wired without DB handle")
+			appWired = true
 		}
 	}
 	if !storeWired {
 		t.Fatalf("expected store.Store.Do to be wired via literal fallback; unwired=%v", h.unwired)
 	}
-	if reason, ok := h.unwired["app.Service.Run"]; !ok || !strings.Contains(reason, "without database handle") {
-		t.Fatalf("expected app.Service.Run unwired due to missing DB handle, got %q (ok=%v)", reason, ok)
+	if !appWired {
+		t.Fatalf("expected app.Service.Run to be wired via cross-package PlotholeWireStore; unwired=%v", h.unwired)
 	}
 	genStoreFile := h.overlay[filepath.Join(dir, "store", "zz_plothole_gen.go")]
 	srcBytes, err := os.ReadFile(genStoreFile)
@@ -1213,10 +1219,25 @@ func (s *Service) Run(ctx context.Context, id int64) error { return s.st.Do(ctx,
 	}
 	src := string(srcBytes)
 	if strings.Contains(src, "Open(") {
-		t.Fatalf("generated code dangerously called Open():\n%s", src)
+		t.Fatalf("generated store code dangerously called Open():\n%s", src)
 	}
 	if !strings.Contains(src, "&Store{db: db}") {
 		t.Fatalf("expected literal fallback &Store{db: db}, got:\n%s", src)
+	}
+	if !strings.Contains(src, "func PlotholeWireStore(") {
+		t.Fatalf("expected cross-package factory PlotholeWireStore in store overlay, got:\n%s", src)
+	}
+	genAppFile := h.overlay[filepath.Join(dir, "app", "zz_plothole_gen.go")]
+	appBytes, err := os.ReadFile(genAppFile)
+	if err != nil {
+		t.Fatalf("read generated app wrapper: %v", err)
+	}
+	appSrc := string(appBytes)
+	if strings.Contains(appSrc, "NewFromDSN(") || strings.Contains(appSrc, "Open(") {
+		t.Fatalf("generated app code dangerously called DB-less constructor:\n%s", appSrc)
+	}
+	if !strings.Contains(appSrc, "PlotholeWireStore(ctx, db, pg)") {
+		t.Fatalf("expected app overlay to call PlotholeWireStore(ctx, db, pg), got:\n%s", appSrc)
 	}
 }
 
@@ -1424,7 +1445,7 @@ func TestCodegenWiresClockToContext(t *testing.T) {
 	}
 	var found bool
 	for _, localPath := range h.overlay {
-		if !strings.HasSuffix(localPath, ".go") || strings.HasSuffix(localPath, "registry.go") || strings.HasSuffix(localPath, "run_test.go") {
+		if !strings.HasSuffix(localPath, ".go") || strings.HasSuffix(localPath, "registry.go") || strings.HasSuffix(localPath, "_test.go") {
 			continue
 		}
 		b, err := os.ReadFile(localPath)
@@ -1894,48 +1915,19 @@ func TestHarnessCommonSQLAndOverlap(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module commontest\n\ngo 1.27\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	commonFile := `package commontest
-
-import (
-	"encoding/json"
-	"fmt"
-	"io"
-	"log"
-	"log/slog"
-	"os"
-	"regexp"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"testing"
-	"time"
-)
-
-const plotholePlanFile = ""
-
-type plotholeDumpData = []string
-type plotholeEnv struct {
-	clockBase time.Time
-	clockStep time.Duration
-}
-
-func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) { return &plotholeEnv{}, func() {} }
-func (env *plotholeEnv) defaultWorkers() int                                  { return 1 }
-func (env *plotholeEnv) maxYields() int                                       { return 1 }
-func (env *plotholeEnv) loadSeed(*testing.T, plotholeSeed) (plotholeSeedLoad, string) {
-	return plotholeSeedLoad{}, ""
-}
-func (env *plotholeEnv) run(int, plotholeJob, bool) plotholeJobResult            { return plotholeJobResult{} }
-func (env *plotholeEnv) runIdem(int, plotholeIdemJob) (plotholeOut, bool, bool)  { return plotholeOut{}, false, false }
-func (env *plotholeEnv) runPair(int, *plotholeNode, int, int, int) (plotholeOut, bool) {
-	return plotholeOut{}, false
-}
-` + commonRuntimeSrc
-
-	if err := os.WriteFile(filepath.Join(dir, "common.go"), []byte(commonFile), 0o644); err != nil {
+	for _, name := range []string{"types.go", "sqlutil.go"} {
+		src, err := renderTemplateFile("templates/runtime/"+name, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), src, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "dump.go"), []byte("package run\n\ntype plotholeDumpData = []string\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	testSrc := `package commontest
+	testSrc := `package run
 
 import "testing"
 
