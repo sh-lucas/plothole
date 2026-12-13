@@ -23,12 +23,13 @@ type Seed struct {
 
 // coneTable is a table referenced by the invariants, placed in the row tree.
 type coneTable struct {
-	T      *Table
-	Parent string  // structural parent table ("" for the root and singletons)
-	FKCol  *Column // column pointing to Parent
-	Depth  int     // 0 root/singleton, 1 child of root, 2 grandchild...
-	Vars   []*Column
-	Tuples [][]string // SQL literals, one per var
+	T          *Table
+	Parent     string   // structural parent table ("" for the root and singletons)
+	FKCol      *Column  // column pointing to Parent
+	ReqParents []string // all cone tables referenced by NOT NULL/PK FKs of T (excluding T)
+	Depth      int      // 0 root/singleton, 1 child of root, 2 grandchild...
+	Vars       []*Column
+	Tuples     [][]string // SQL literals, one per var
 }
 
 // SeedSpace describes the enumeration, for the report.
@@ -202,6 +203,55 @@ func CodePrefs(p *Project) map[string]map[string]int {
 }
 
 var reTimeCol = regexp.MustCompile(`(?i)(_em$|_at$|^data|_data$|date|^prazo|horario|^inicio|^fim|_ate$|validade|expira)`)
+var reTimeVal = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}`)
+
+func isTimeType(c *Column) bool {
+	if c == nil {
+		return false
+	}
+	return strings.Contains(c.Type, "TIMESTAMP") ||
+		strings.Contains(c.Type, "DATETIME") ||
+		c.Type == "DATE"
+}
+
+func isTimeCol(c *Column) bool {
+	if c == nil {
+		return false
+	}
+	if isTimeType(c) {
+		return true
+	}
+	if len(c.Domain) > 0 {
+		return false
+	}
+	return reTimeCol.MatchString(c.Name)
+}
+
+// isTemporalStateCol reports whether c should be tracked via the presence abstraction "set:<col>"
+// rather than raw values in abstract state keys. Real TIMESTAMP/DATETIME/DATE columns always use
+// "set:" (so now() drift never explodes states); name-matched text columns only do so when they do
+// not have an explicit enum domain or non-timestamp column_values override.
+func isTemporalStateCol(c *Column, colVals []string) bool {
+	if c == nil {
+		return false
+	}
+	if isTimeType(c) {
+		return true
+	}
+	if len(c.Domain) > 0 || !reTimeCol.MatchString(c.Name) {
+		return false
+	}
+	for _, v := range colVals {
+		v = strings.TrimSpace(v)
+		if v == "" || strings.EqualFold(v, "null") {
+			continue
+		}
+		if !reTimeVal.MatchString(v) {
+			return false
+		}
+	}
+	return true
+}
 
 func sqlLit(c *Column, v string) string {
 	return sqlLitDialect("sqlite", c, v)
@@ -498,6 +548,78 @@ func (g *SeedGen) cone() (root string, cts []*coneTable, err error) {
 			cts = append(cts, ct)
 		}
 	}
+	// Collect every NOT NULL/PK foreign key from each cone table to another cone table, and
+	// topologically order cts so every required parent precedes its child during DFS (needed for
+	// associative tables with 2+ NOT NULL FKs when the DB enforces FKs, e.g. Postgres).
+	origIdx := make(map[string]int, len(cts))
+	inDeg := make(map[string]int, len(cts))
+	children := map[string][]string{}
+	for i, ct := range cts {
+		origIdx[ct.T.Name] = i
+		seenP := map[string]bool{}
+		addReq := func(ref string) {
+			if ref == "" || ref == ct.T.Name || !inCone[ref] || seenP[ref] {
+				return
+			}
+			seenP[ref] = true
+			ct.ReqParents = append(ct.ReqParents, ref)
+			children[ref] = append(children[ref], ct.T.Name)
+			inDeg[ct.T.Name]++
+		}
+		for _, c := range ct.T.Columns {
+			if c.FKTable != "" && (c.NotNull || c.PK) {
+				addReq(c.FKTable)
+			}
+		}
+		for _, fk := range ct.T.FKs {
+			if fk.RefTable == "" || fk.RefTable == ct.T.Name || !inCone[fk.RefTable] {
+				continue
+			}
+			for _, cn := range fk.Cols {
+				if c := ct.T.ByName[cn]; c != nil && (c.NotNull || c.PK) {
+					addReq(fk.RefTable)
+					break
+				}
+			}
+		}
+	}
+	var ready []string
+	for _, ct := range cts {
+		if inDeg[ct.T.Name] == 0 {
+			ready = append(ready, ct.T.Name)
+		}
+	}
+	sortReady := func() {
+		sort.Slice(ready, func(i, j int) bool { return origIdx[ready[i]] < origIdx[ready[j]] })
+	}
+	sortReady()
+	topo := make([]*coneTable, 0, len(cts))
+	emitted := make(map[string]bool, len(cts))
+	for len(ready) > 0 {
+		cur := ready[0]
+		ready = ready[1:]
+		topo = append(topo, placed[cur])
+		emitted[cur] = true
+		added := false
+		for _, ch := range children[cur] {
+			inDeg[ch]--
+			if inDeg[ch] == 0 {
+				ready = append(ready, ch)
+				added = true
+			}
+		}
+		if added {
+			sortReady()
+		}
+	}
+	if len(topo) < len(cts) {
+		for _, ct := range cts {
+			if !emitted[ct.T.Name] {
+				topo = append(topo, ct)
+			}
+		}
+	}
+	cts = topo
 	// the root's lifecycle columns (text/enum CHECK/override domains with 3+ values) are always enumerated:
 	// rules rarely mention them, but they gate almost every entrypoint
 	for _, c := range g.S.Tables[root].Columns {
@@ -893,6 +1015,14 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 	var legal []legalState
 	idx := make([]int, len(cts))
 	parentRows := map[string]int{}
+	missingReqParent := func(i int, ct *coneTable) bool {
+		for _, p := range ct.ReqParents {
+			if lv, ok := level[p]; ok && lv < i && parentRows[p] == 0 {
+				return true
+			}
+		}
+		return false
+	}
 	var dfs func(i int, stmts []seedStmt) error
 	dfs = func(i int, stmts []seedStmt) error {
 		if i == len(cts) {
@@ -906,7 +1036,7 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 				return nil
 			}
 			n := len(dims[i][c].rows)
-			if ct.FKCol != nil && n > 0 && parentRows[ct.Parent] == 0 {
+			if n > 0 && missingReqParent(i, ct) {
 				continue
 			}
 			sp.Candidates++
@@ -1008,7 +1138,7 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 					break
 				}
 				n := len(dims[i][c].rows)
-				if ct.FKCol != nil && n > 0 && parentRows[ct.Parent] == 0 {
+				if n > 0 && missingReqParent(i, ct) {
 					continue
 				}
 				tries++
@@ -1061,10 +1191,11 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 			return false, nil
 		}
 		free := func(int) (int, bool) { return 0, false }
+		rootIdx := level[root]
 		// initial states first: every root choice with no dependent rows
-		for c := range dims[0] {
+		for c := range dims[rootIdx] {
 			if _, err := rdfs(0, nil, func(i int) (int, bool) {
-				if i == 0 {
+				if i == rootIdx {
 					return c, true
 				}
 				if cts[i].Depth >= 1 {
@@ -1084,13 +1215,15 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 	sp.Legal = len(legal)
 	// keep a pairwise cover: every pair of (table choice, table choice) seen in some legal state
 	// interleave by root choice so any prefix covers every root state
+	rootIdx := level[root]
 	byRoot := map[int][]legalState{}
 	var roots []int
 	for _, ls := range legal {
-		if _, ok := byRoot[ls.idx[0]]; !ok {
-			roots = append(roots, ls.idx[0])
+		r := ls.idx[rootIdx]
+		if _, ok := byRoot[r]; !ok {
+			roots = append(roots, r)
 		}
-		byRoot[ls.idx[0]] = append(byRoot[ls.idx[0]], ls)
+		byRoot[r] = append(byRoot[r], ls)
 	}
 	var mixed []legalState
 	for i := 0; len(mixed) < len(legal); i++ {

@@ -17,15 +17,29 @@ import (
 // codeGen writes Go source that lives inside one target package (pkg) and builds
 // receivers, context values and arguments for its entrypoints.
 type codeGen struct {
-	a       *Analysis
-	pkg     *types.Package
-	imports map[string]string // path -> alias
-	stack   map[string]bool
-	notes   []string
+	a              *Analysis
+	pkg            *types.Package
+	imports        map[string]string // path -> alias
+	stack          map[string]bool
+	notes          []string
+	helpers        map[string]string // exported helper name -> func decl
+	helperDB       map[string]bool   // helper returns a DB-wired value
+	helperOverride map[string]bool          // helper used a PlotholeNew<Type> hook
+	wirePkg        func(*types.Package) *codeGen
+	importsSelf    map[*types.Package]bool // memoized pkgImports(p, g.pkg)
 }
 
 func newCodeGen(a *Analysis, pkg *types.Package) *codeGen {
-	return &codeGen{a: a, pkg: pkg, imports: map[string]string{}, stack: map[string]bool{}}
+	return &codeGen{
+		a:              a,
+		pkg:            pkg,
+		imports:        map[string]string{},
+		stack:          map[string]bool{},
+		helpers:        map[string]string{},
+		helperDB:       map[string]bool{},
+		helperOverride: map[string]bool{},
+		importsSelf:    map[*types.Package]bool{},
+	}
 }
 
 func (g *codeGen) alias(path, name string) string {
@@ -65,8 +79,43 @@ func canImport(from, to string) bool {
 	return true
 }
 
+// pkgImports reports whether from directly or transitively imports target.
+func pkgImports(from, target *types.Package) bool {
+	if from == nil || target == nil {
+		return false
+	}
+	seen := map[*types.Package]bool{}
+	var walk func(*types.Package) bool
+	walk = func(p *types.Package) bool {
+		for _, imp := range p.Imports() {
+			if imp == target {
+				return true
+			}
+			if !seen[imp] {
+				seen[imp] = true
+				if walk(imp) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(from)
+}
+
 func (g *codeGen) pkgOK(p *types.Package) bool {
-	return p == nil || p == g.pkg || (p.Name() != "main" && canImport(g.pkg.Path(), p.Path()))
+	if p == nil || p == g.pkg {
+		return true
+	}
+	if p.Name() == "main" || !canImport(g.pkg.Path(), p.Path()) {
+		return false
+	}
+	if imp, ok := g.importsSelf[p]; ok {
+		return !imp
+	}
+	imp := pkgImports(p, g.pkg)
+	g.importsSelf[p] = imp
+	return !imp
 }
 
 func (g *codeGen) objOK(o types.Object) bool {
@@ -314,9 +363,18 @@ func (g *codeGen) resolve(t types.Type, depth int) (res, bool) {
 				if r, ok := g.construct(n, true, depth); ok {
 					return r, true
 				}
+				if g.hasUnexportedDBField(n) {
+					if r, ok := g.wireCrossPkg(n, true, depth); ok {
+						return r, true
+					}
+					return res{}, false
+				}
 				if r, ok := g.literal(n, depth); ok {
 					r.expr = "&" + r.expr
 					return r, true
+				}
+				if g.typeHasDB(n, map[string]bool{}) {
+					return res{}, false
 				}
 			}
 		}
@@ -325,6 +383,12 @@ func (g *codeGen) resolve(t types.Type, depth int) (res, bool) {
 		if n, ok := t.(*types.Named); ok {
 			if r, ok := g.construct(n, false, depth); ok {
 				return r, true
+			}
+			if g.hasUnexportedDBField(n) {
+				if r, ok := g.wireCrossPkg(n, false, depth); ok {
+					return r, true
+				}
+				return res{}, false
 			}
 			return g.literal(n, depth)
 		}
@@ -508,6 +572,98 @@ func (g *codeGen) construct(n *types.Named, wantPtr bool, depth int) (res, bool)
 
 func (g *codeGen) regPath() string { return g.a.P.ModulePath + "/zzplothole" }
 
+// fieldNeedsDB reports whether a struct field holds a required DB handle (excluding optional
+// per-call transaction handles like pgx.Tx that are legitimately nil at construction time).
+func (g *codeGen) fieldNeedsDB(t types.Type) bool {
+	u := types.Unalias(t)
+	if isNamedT(u, "github.com/jackc/pgx/v5", "Tx") {
+		return false
+	}
+	return g.typeHasDB(t, map[string]bool{})
+}
+
+func (g *codeGen) hasUnexportedDBField(n *types.Named) bool {
+	if n.Obj().Pkg() == nil || n.Obj().Pkg() == g.pkg {
+		return false
+	}
+	st, ok := n.Underlying().(*types.Struct)
+	if !ok {
+		return false
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if !f.Exported() && g.fieldNeedsDB(f.Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+// wireCrossPkg generates an exported factory PlotholeWire<Type>(ctx, db, pg) *<Type> in n's own
+// package (when n belongs to the target module) so unexported DB fields are wired cleanly from
+// inside n's package without creating an import cycle.
+func (g *codeGen) wireCrossPkg(n *types.Named, wantPtr bool, depth int) (res, bool) {
+	pkg := n.Obj().Pkg()
+	if pkg == nil || pkg == g.pkg || g.wirePkg == nil || n.TypeArgs() != nil || !g.objOK(n.Obj()) {
+		return res{}, false
+	}
+	tg := g.wirePkg(pkg)
+	if tg == nil {
+		return res{}, false
+	}
+	helperName := "PlotholeWire" + n.Obj().Name()
+	if pkg.Scope().Lookup(helperName) != nil {
+		for i := 1; ; i++ {
+			cand := fmt.Sprintf("PlotholeWire%s_%d", n.Obj().Name(), i)
+			if pkg.Scope().Lookup(cand) == nil {
+				helperName = cand
+				break
+			}
+		}
+	}
+	if _, ok := tg.helpers[helperName]; !ok {
+		key := types.TypeString(n, nil)
+		if tg.stack[key] {
+			return res{}, false
+		}
+		tg.stack[key] = true
+		defer delete(tg.stack, key)
+
+		save := map[string]string{}
+		for k, v := range tg.imports {
+			save[k] = v
+		}
+		tr, ok := tg.construct(n, true, depth+1)
+		if !ok {
+			if lr, lok := tg.literal(n, depth+1); lok {
+				lr.expr = "&" + lr.expr
+				tr, ok = lr, true
+			}
+		}
+		if !ok || (!tr.db && !tr.override) {
+			tg.imports = save
+			return res{}, false
+		}
+		ctxPkg := tg.alias("context", "context")
+		sqlPkg := tg.alias("database/sql", "sql")
+		decl := fmt.Sprintf("func %s(ctx %s.Context, db *%s.DB, pg any) *%s {\n\treturn %s\n}\n",
+			helperName, ctxPkg, sqlPkg, n.Obj().Name(), tr.expr)
+		tg.helpers[helperName] = decl
+		tg.helperDB[helperName] = tr.db
+		tg.helperOverride[helperName] = tr.override
+	}
+	call := fmt.Sprintf("%s.%s(ctx, db, pg)", g.qual(pkg), helperName)
+	if !wantPtr {
+		call = "*" + call
+	}
+	return res{
+		expr:     call,
+		db:       tg.helperDB[helperName],
+		nonzero:  true,
+		override: tg.helperOverride[helperName],
+	}, true
+}
+
 // literal builds n{...} filling the fields that matter for wiring.
 func (g *codeGen) literal(n *types.Named, depth int) (res, bool) {
 	st := n.Underlying().(*types.Struct)
@@ -515,6 +671,19 @@ func (g *codeGen) literal(n *types.Named, depth int) (res, bool) {
 	var fields []string
 	for i := 0; i < st.NumFields(); i++ {
 		f := st.Field(i)
+		if g.fieldNeedsDB(f.Type()) {
+			if !f.Exported() && n.Obj().Pkg() != g.pkg {
+				return res{}, false
+			}
+			fr, ok := g.resolve(f.Type(), depth+1)
+			if !ok || (!fr.db && !fr.override) {
+				return res{}, false
+			}
+			r.db = r.db || fr.db
+			r.override = r.override || fr.override
+			fields = append(fields, f.Name()+": "+fr.expr)
+			continue
+		}
 		if !f.Exported() && n.Obj().Pkg() != g.pkg {
 			continue
 		}
@@ -853,21 +1022,39 @@ func isPkgFuncDBParam(t types.Type, genNamed []*types.Named, sqlDBT, pgxPoolT ty
 }
 
 func (g *codeGen) file(body string) string {
+	var helperNames []string
+	for name := range g.helpers {
+		helperNames = append(helperNames, name)
+	}
+	sort.Strings(helperNames)
+	var allHelpers strings.Builder
+	for _, name := range helperNames {
+		allHelpers.WriteString("\n")
+		allHelpers.WriteString(g.helpers[name])
+	}
+	usedCode := body + allHelpers.String()
 	var b strings.Builder
-	fmt.Fprintf(&b, "// Code generated by plothole. DO NOT EDIT.\n\npackage %s\n\nimport (\n", g.pkg.Name())
+	fmt.Fprintf(&b, "// Code generated by plothole. DO NOT EDIT.\n\npackage %s\n\n", g.pkg.Name())
 	paths := make([]string, 0, len(g.imports))
 	for p := range g.imports {
-		paths = append(paths, p)
-	}
-	sort.Strings(paths)
-	for _, p := range paths {
-		if strings.Contains(body, g.imports[p]+".") {
-			fmt.Fprintf(&b, "\t%s %q\n", g.imports[p], p)
+		if strings.Contains(usedCode, g.imports[p]+".") {
+			paths = append(paths, p)
 		}
 	}
-	b.WriteString(")\n\nfunc init() {\n")
-	b.WriteString(body)
-	b.WriteString("}\n")
+	sort.Strings(paths)
+	if len(paths) > 0 {
+		b.WriteString("import (\n")
+		for _, p := range paths {
+			fmt.Fprintf(&b, "\t%s %q\n", g.imports[p], p)
+		}
+		b.WriteString(")\n")
+	}
+	if body != "" {
+		b.WriteString("\nfunc init() {\n")
+		b.WriteString(body)
+		b.WriteString("}\n")
+	}
+	b.WriteString(allHelpers.String())
 	return b.String()
 }
 

@@ -20,15 +20,21 @@ import (
 // So each key the entrypoint reads becomes one more input. Its variants are the
 // combinations of the fields that select behavior (enum constants, booleans, small ints),
 // covering every pair of field values (pairwise) within a small budget. They travel with
-// the action as a trailing {"$ctx": {name: value}} argument that the registry strips and
-// hands to the key's context function; actions without it get the default value.
+// the action in its explicit Ctx map, which the harness attaches to context.Context via
+// zzplothole.WithCtxArgs; actions without it get the default value.
 
 // ctxArg is a context key whose value the harness can vary.
 type ctxArg struct {
-	Name string          // stable name in $ctx payloads (pkg.Type, plus #n when a key is read as several types)
+	Name string          // stable name in action Ctx maps (pkg.Type, plus #n when a key is read as several types)
 	T    types.Type      // asserted type
 	Fns  []*ssa.Function // the functions that read it
 	Vars []any           // JSON values, the default first
+}
+
+// actionInput pairs an action's resolved-schema argument list with its optional context map.
+type actionInput struct {
+	Args []json.RawMessage
+	Ctx  map[string]json.RawMessage
 }
 
 // maxCtxVariants bounds the variants of one key; each adds an action per entrypoint that reads it.
@@ -198,9 +204,9 @@ func pairwise(dims [][]any, limit int) [][]int {
 	return rows
 }
 
-// ctxPayloads returns the $ctx arguments for entrypoint e: nil when it reads no varied key,
-// else the all-defaults payload first, then each key's other variants (the rest at default).
-func ctxPayloads(args []ctxArg, e *Entry) []json.RawMessage {
+// ctxPayloads returns the explicit context maps for entrypoint e: nil when it reads no varied key,
+// else the all-defaults map first, then each key's other variants (the rest at default).
+func ctxPayloads(args []ctxArg, e *Entry) []map[string]json.RawMessage {
 	reach := map[*ssa.Function]bool{}
 	for _, fn := range e.Reach {
 		reach[fn] = true
@@ -218,49 +224,67 @@ func ctxPayloads(args []ctxArg, e *Entry) []json.RawMessage {
 		return nil
 	}
 	sort.Slice(used, func(i, j int) bool { return used[i].Name < used[j].Name })
-	def := map[string]any{}
+	def := make(map[string]json.RawMessage, len(used))
 	for _, a := range used {
-		def[a.Name] = a.Vars[0]
+		b, _ := json.Marshal(a.Vars[0])
+		def[a.Name] = b
 	}
-	enc := func(m map[string]any) json.RawMessage {
-		b, _ := json.Marshal(map[string]any{"$ctx": m})
-		return b
+	clone := func(src map[string]json.RawMessage) map[string]json.RawMessage {
+		m := make(map[string]json.RawMessage, len(src))
+		for k, v := range src {
+			m[k] = v
+		}
+		return m
 	}
-	out := []json.RawMessage{enc(def)}
+	out := []map[string]json.RawMessage{clone(def)}
 	for _, a := range used {
 		for _, v := range a.Vars[1:] {
-			m := make(map[string]any, len(def))
-			for k, dv := range def {
-				m[k] = dv
-			}
-			m[a.Name] = v
-			out = append(out, enc(m))
+			m := clone(def)
+			b, _ := json.Marshal(v)
+			m[a.Name] = b
+			out = append(out, m)
 		}
 	}
 	return out
 }
 
-// withCtx appends the context payloads to the argument lists: every list gets the default
-// payload, and the first list (the default arguments, then its correlated variant) also runs
-// with each other payload.
-func withCtx(acts [][]json.RawMessage, payloads []json.RawMessage) [][]json.RawMessage {
-	if len(payloads) == 0 || len(acts) == 0 {
-		return acts
+// maxCtxBase bounds how many leading argument tuples (default + correlated variants) are paired
+// with every alternative context payload, keeping action counts bounded when an entrypoint touches
+// multiple link tables.
+const maxCtxBase = 4
+
+// withCtx pairs argument lists with explicit context payloads: every argument list runs with the
+// default context payload, and the leading baseCount lists (default plus correlated variants,
+// clamped to [2, maxCtxBase] when available) also run with every alternative context payload.
+func withCtx(acts [][]json.RawMessage, baseCount int, payloads []map[string]json.RawMessage) []actionInput {
+	if len(acts) == 0 {
+		return nil
 	}
-	add := func(args []json.RawMessage, p json.RawMessage) []json.RawMessage {
-		return append(append([]json.RawMessage(nil), args...), p)
+	if len(payloads) == 0 {
+		out := make([]actionInput, len(acts))
+		for i, a := range acts {
+			out[i] = actionInput{Args: a}
+		}
+		return out
 	}
-	out := make([][]json.RawMessage, 0, len(acts)+2*(len(payloads)-1))
+	nBase := baseCount
+	if nBase < 2 {
+		nBase = 2
+	}
+	if nBase > maxCtxBase {
+		nBase = maxCtxBase
+	}
+	if nBase > len(acts) {
+		nBase = len(acts)
+	}
+	base := acts[:nBase]
+	out := make([]actionInput, 0, len(acts)+len(base)*(len(payloads)-1))
 	for _, a := range acts {
-		out = append(out, add(a, payloads[0]))
-	}
-	base := acts
-	if len(base) > 2 {
-		base = base[:2]
+		out = append(out, actionInput{Args: a, Ctx: payloads[0]})
 	}
 	for _, p := range payloads[1:] {
 		for _, a := range base {
-			out = append(out, add(a, p))
+			out = append(out, actionInput{Args: a, Ctx: p})
 		}
 	}
 	return out

@@ -658,7 +658,7 @@ func plotholeBucket(v any, thresholds []float64) string {
 }
 
 // plotholeResolve replaces {"$id":"table","col":"id","i":n} and {"$now":true} placeholders.
-func plotholeResolve(db *sql.DB, raw json.RawMessage, nowStr string, cache map[string][]any) (json.RawMessage, bool) {
+func plotholeResolve(db *sql.DB, raw json.RawMessage, tablePKs map[string][]string, nowStr string, cache map[string][]any) (json.RawMessage, bool) {
 	var v any
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.UseNumber()
@@ -694,9 +694,25 @@ func plotholeResolve(db *sql.DB, raw json.RawMessage, nowStr string, cache map[s
 				}
 				if !cached {
 					rows, err := db.Query(fmt.Sprintf("SELECT %s FROM %q ORDER BY rowid", sel, tab))
-					if err != nil && sel != "rowid" {
-						// Fallback for WITHOUT ROWID tables.
-						rows, err = db.Query(fmt.Sprintf("SELECT %s FROM %q ORDER BY %s", sel, tab, sel))
+					if err != nil {
+						// Fallback for WITHOUT ROWID tables: order by the table's primary key
+						// (never the selected column) so multiple correlated columns at the same
+						// index always come from the same row.
+						pks := tablePKs[tab]
+						if len(pks) == 0 {
+							pks = tablePKs[strings.ToLower(tab)]
+						}
+						if len(pks) > 0 {
+							selCol := sel
+							if selCol == "rowid" {
+								selCol = fmt.Sprintf("%q", pks[0])
+							}
+							qs := make([]string, len(pks))
+							for i, pk := range pks {
+								qs[i] = fmt.Sprintf("%q", pk)
+							}
+							rows, err = db.Query(fmt.Sprintf("SELECT %s FROM %q ORDER BY %s", selCol, tab, strings.Join(qs, ", ")))
+						}
 					}
 					if err == nil {
 						for rows.Next() {
@@ -779,6 +795,10 @@ func (env *plotholeEnv) clockCtx(ctx context.Context, clockStep int) context.Con
 		return ctx
 	}
 	return zzplothole.WithClock(ctx, env.clockTime(clockStep))
+}
+
+func (env *plotholeEnv) actionCtx(ctx context.Context, clockStep int, actCtx map[string]json.RawMessage) context.Context {
+	return zzplothole.WithCtxArgs(env.clockCtx(ctx, clockStep), actCtx)
 }
 
 func (env *plotholeEnv) open(w int) (*sql.DB, string, *plotholeRec, error) {
@@ -888,6 +908,9 @@ func (env *plotholeEnv) reset(wk *plotholeWorker) error {
 	}
 	if env.hasSeq {
 		b.WriteString("DELETE FROM sqlite_sequence;")
+	}
+	for _, t := range plotholePreTables {
+		fmt.Fprintf(&b, "DELETE FROM pre.%q;", t)
 	}
 	passes := 1
 	if env.hasTriggers {
@@ -1099,10 +1122,11 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 	rec.mu.Unlock()
 
 	act := plan.Actions[j.action]
+	res.out.Ctx = act.Ctx
 	nowStr := env.clockTime(j.node.ClockStep).Format(time.RFC3339)
 	args := make([]json.RawMessage, len(act.Args))
 	for i, a := range act.Args {
-		r, ok := plotholeResolve(db, a, nowStr, wk.idCache)
+		r, ok := plotholeResolve(db, a, plan.TablePKs, nowStr, wk.idCache)
 		if !ok {
 			res.skipped = true
 			return
@@ -1120,7 +1144,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 		beforeKey, before = plotholeKey(db, plan)
 	}
 	rec.on.Store(true)
-	baseCtx := env.clockCtx(context.WithValue(context.Background(), plotholeAKey{}, true), j.node.ClockStep)
+	baseCtx := env.actionCtx(context.WithValue(context.Background(), plotholeAKey{}, true), j.node.ClockStep, act.Ctx)
 	ctx, cancel := context.WithTimeout(baseCtx, time.Duration(plan.TimeoutMS)*time.Millisecond)
 	func() {
 		defer func() {
@@ -1271,6 +1295,7 @@ func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, ch
 		return out, false, false
 	}
 	act := plan.Actions[job.action]
+	out.Ctx = act.Ctx
 	_, before := plotholeKey(db, plan)
 	beforeSnap, err := plotholeIdemSnap(db, env.tabs)
 	if err != nil {
@@ -1281,7 +1306,7 @@ func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, ch
 	rec.yieldN, rec.yieldAt = 0, 0
 	rec.mu.Unlock()
 	rec.on.Store(true)
-	ctx, cancel := context.WithTimeout(env.clockCtx(context.Background(), job.clockStep), time.Duration(plan.TimeoutMS)*time.Millisecond)
+	ctx, cancel := context.WithTimeout(env.actionCtx(context.Background(), job.clockStep, act.Ctx), time.Duration(plan.TimeoutMS)*time.Millisecond)
 	func() {
 		defer func() {
 			if p := recover(); p != nil {
@@ -1332,7 +1357,7 @@ func (env *plotholeEnv) call(db *sql.DB, ctx context.Context, act plotholeAction
 	var strs []string
 	nowStr := env.clockTime(clockStep).Format(time.RFC3339)
 	for _, a := range act.Args {
-		r, good := plotholeResolve(db, a, nowStr, nil)
+		r, good := plotholeResolve(db, a, env.plan.TablePKs, nowStr, nil)
 		if !good {
 			return "", "", false
 		}
@@ -1340,6 +1365,7 @@ func (env *plotholeEnv) call(db *sql.DB, ctx context.Context, act plotholeAction
 		strs = append(strs, string(r))
 	}
 	args = strings.Join(strs, ", ")
+	ctx = zzplothole.WithCtxArgs(ctx, act.Ctx)
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Sprint("panic: ", p)
@@ -1359,7 +1385,7 @@ func (env *plotholeEnv) call(db *sql.DB, ctx context.Context, act plotholeAction
 // end, then resumes a. k=0 runs a to the end and then b (sequential a;b).
 func (env *plotholeEnv) runPair(w int, node *plotholeNode, a, b, k int) (res plotholeOut, ok bool) {
 	plan := env.plan
-	res = plotholeOut{Type: "race", From: node.ID, Action: a, B: b, K: k}
+	res = plotholeOut{Type: "race", From: node.ID, Action: a, Ctx: plan.Actions[a].Ctx, B: b, CtxB: plan.Actions[b].Ctx, K: k}
 	wk, err := env.worker(w)
 	if err != nil {
 		return res, false
@@ -1479,11 +1505,12 @@ func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) {
 		plotholePreTables = plan.PreTables
 	}
 	{
-		db, dsn, _, err := env.open(0)
+		wk0, err := env.worker(0)
 		if err != nil {
 			os.RemoveAll(dir)
 			t.Fatal(err)
 		}
+		db := wk0.db
 		env.tabs = plotholeTables(db)
 		var trigN int
 		if db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'").Scan(&trigN) == nil && trigN > 0 {
@@ -1496,8 +1523,6 @@ func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) {
 		for _, tb := range env.tabs {
 			plotholeKnown[strings.ToLower(tb)] = true
 		}
-		db.Close()
-		plotholeRecs.Delete(dsn)
 	}
 	return env, func() {
 		env.close()
@@ -1508,20 +1533,20 @@ func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) {
 func (env *plotholeEnv) defaultWorkers() int { return 8 }
 func (env *plotholeEnv) maxYields() int      { return 8 }
 
-func (env *plotholeEnv) loadSeed(t *testing.T, s plotholeSeed) (plotholeSeedLoad, string) {
-	db, dsn, _, err := env.open(0)
+func (env *plotholeEnv) loadSeed(w int, s plotholeSeed) (plotholeSeedLoad, string, error) {
+	wk, err := env.worker(w)
 	if err != nil {
-		t.Fatal(err)
+		return plotholeSeedLoad{}, "", fmt.Errorf("seed worker %d: %w", w, err)
 	}
-	defer func() {
-		db.Close()
-		plotholeRecs.Delete(dsn)
-	}()
+	if err := env.prepare(wk); err != nil {
+		return plotholeSeedLoad{}, "", fmt.Errorf("seed reset %d: %w", w, err)
+	}
+	db := wk.db
 	if err := env.restore(db, s.Stmts); err != nil {
-		return plotholeSeedLoad{}, s.Name + ": " + err.Error()
+		return plotholeSeedLoad{}, s.Name + ": " + err.Error(), nil
 	}
 	if fkErr := plotholeFKCheck(db); fkErr != "" {
-		return plotholeSeedLoad{}, s.Name + ": foreign_key_check: " + fkErr
+		return plotholeSeedLoad{}, s.Name + ": foreign_key_check: " + fkErr, nil
 	}
 	dbKey, pretty := plotholeKey(db, env.plan)
 	rootKey, _ := plotholeKeyOf(db, env.plan, env.plan.RootTables, false)
@@ -1538,7 +1563,7 @@ func (env *plotholeEnv) loadSeed(t *testing.T, s plotholeSeed) (plotholeSeedLoad
 		root:   rootKey,
 		dump:   plotholeDump(db, env.tabs),
 		bad:    bad,
-	}, ""
+	}, "", nil
 }
 
 // plotholeTimeoutErr marks a call that hit the per-call deadline.

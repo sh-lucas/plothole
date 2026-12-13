@@ -798,13 +798,15 @@ func TestDispatch(t *testing.T) {
 	}
 	for _, want := range []string{
 		"VIOLATED (reachable)  one_accepted_offer_per_job",
-		`call:  jobs.Service.Accept({"JobID":1,"OfferID":2,"WorkerID":2})`,
+		"  by api.Handler.Accept",
+		"  by jobs.Service.Accept",
+		`api.Handler.Accept({"JobID":1,"OfferID":2}) as auth.ctxKey={"ID":2,"Kind":"worker"}`,
 		"VIOLATED (reachable)  only_staff_pays",
 		"  by api.Handler.Pay",
 		`api.Handler.Pay({"JobID":1}) as auth.ctxKey={"ID":`,
 		`"Kind":"worker"}`,
 		"HOLDS (in scope)  paid_after_done",
-		`varied over 4 values as $ctx "auth.ctxKey"`,
+		`varied over 4 values as ctx "auth.ctxKey"`,
 	} {
 		if !strings.Contains(rep, want) {
 			t.Errorf("report lacks %q", want)
@@ -882,6 +884,7 @@ func TestReachTracesReplay(t *testing.T) {
 	}{
 		// default budget; the deep workflow replays the longer traces of its large runs
 		{"marketplace", false, []string{"-workers", "4"}},
+		{"dispatch", false, []string{"-workers", "4"}},
 		{"pg_billing", true, nil},
 	} {
 		t.Run(tc.fixture, func(t *testing.T) {

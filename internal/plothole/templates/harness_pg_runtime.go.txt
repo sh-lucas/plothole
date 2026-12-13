@@ -798,6 +798,10 @@ func (env *plotholeEnv) clockCtx(ctx context.Context, clockStep int) context.Con
 	return zzplothole.WithClock(ctx, env.clockTime(clockStep))
 }
 
+func (env *plotholeEnv) actionCtx(ctx context.Context, clockStep int, actCtx map[string]json.RawMessage) context.Context {
+	return zzplothole.WithCtxArgs(env.clockCtx(ctx, clockStep), actCtx)
+}
+
 func (env *plotholeEnv) trackDB(dbName string) {
 	env.createdMu.Lock()
 	defer env.createdMu.Unlock()
@@ -1113,6 +1117,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 	rec.yieldN, rec.yieldAt = 0, 0
 	rec.mu.Unlock()
 	act := plan.Actions[j.action]
+	res.out.Ctx = act.Ctx
 	nowStr := env.clockTime(j.node.ClockStep).Format(time.RFC3339)
 	args := make([]json.RawMessage, len(act.Args))
 	for i, a := range act.Args {
@@ -1134,7 +1139,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool) (res plotholeJo
 		beforeKey, before = plotholeKey(bg, wk.inspectPool, plan)
 	}
 	rec.on.Store(true)
-	baseCtx := env.clockCtx(context.WithValue(bg, plotholeAKey{}, true), j.node.ClockStep)
+	baseCtx := env.actionCtx(context.WithValue(bg, plotholeAKey{}, true), j.node.ClockStep, act.Ctx)
 	ctx, cancel := context.WithTimeout(baseCtx, time.Duration(plan.TimeoutMS)*time.Millisecond)
 	func() {
 		defer func() {
@@ -1284,6 +1289,7 @@ func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, ch
 		return out, false, false
 	}
 	act := plan.Actions[job.action]
+	out.Ctx = act.Ctx
 	_, before := plotholeKey(bg, wk.inspectPool, plan)
 	beforeSnap, err := plotholePGIdemSnap(bg, wk.inspectPool, plan.TopoTables)
 	if err != nil {
@@ -1294,7 +1300,7 @@ func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, ch
 	rec.yieldN, rec.yieldAt = 0, 0
 	rec.mu.Unlock()
 	rec.on.Store(true)
-	ctx, cancel := context.WithTimeout(env.clockCtx(bg, job.clockStep), time.Duration(plan.TimeoutMS)*time.Millisecond)
+	ctx, cancel := context.WithTimeout(env.actionCtx(bg, job.clockStep, act.Ctx), time.Duration(plan.TimeoutMS)*time.Millisecond)
 	func() {
 		defer func() {
 			if p := recover(); p != nil {
@@ -1354,6 +1360,7 @@ func (env *plotholeEnv) call(wk *plotholeWorker, ctx context.Context, act plotho
 		strs = append(strs, string(r))
 	}
 	args = strings.Join(strs, ", ")
+	ctx = zzplothole.WithCtxArgs(ctx, act.Ctx)
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Sprint("panic: ", p)
@@ -1374,7 +1381,7 @@ func (env *plotholeEnv) call(wk *plotholeWorker, ctx context.Context, act plotho
 // that if b blocks on a's lock (e.g. SELECT ... FOR UPDATE), a is resumed immediately to release it.
 func (env *plotholeEnv) runPair(w int, node *plotholeNode, a, b, k int) (res plotholeOut, ok bool) {
 	plan := env.plan
-	res = plotholeOut{Type: "race", From: node.ID, Action: a, B: b, K: k}
+	res = plotholeOut{Type: "race", From: node.ID, Action: a, Ctx: plan.Actions[a].Ctx, B: b, CtxB: plan.Actions[b].Ctx, K: k}
 	wk, err := env.worker(w)
 	if err != nil {
 		return res, false
@@ -1548,43 +1555,43 @@ func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) {
 func (env *plotholeEnv) defaultWorkers() int { return 4 }
 func (env *plotholeEnv) maxYields() int      { return 12 }
 
-func (env *plotholeEnv) loadSeed(t *testing.T, s plotholeSeed) (plotholeSeedLoad, string) {
+func (env *plotholeEnv) loadSeed(w int, s plotholeSeed) (plotholeSeedLoad, string, error) {
 	bg := context.Background()
-	wk0, err := env.worker(0)
+	wk, err := env.worker(w)
 	if err != nil {
-		t.Fatalf("seed worker 0: %v", err)
+		return plotholeSeedLoad{}, "", fmt.Errorf("seed worker %d: %w", w, err)
 	}
-	if err := env.prepare(wk0); err != nil {
-		t.Fatalf("seed reset: %v", err)
+	if err := env.prepare(wk); err != nil {
+		return plotholeSeedLoad{}, "", fmt.Errorf("seed reset %d: %w", w, err)
 	}
 	for _, stmt := range s.Stmts {
-		if _, err := wk0.inspectPool.Exec(bg, stmt); err != nil {
-			return plotholeSeedLoad{}, s.Name + ": " + stmt + ": " + err.Error()
+		if _, err := wk.inspectPool.Exec(bg, stmt); err != nil {
+			return plotholeSeedLoad{}, s.Name + ": " + stmt + ": " + err.Error(), nil
 		}
 	}
-	if err := plotholePGAdvanceSeqs(bg, wk0.inspectPool, env.seqs, env.uuidCols); err != nil {
-		return plotholeSeedLoad{}, s.Name + ": seqs: " + err.Error()
+	if err := plotholePGAdvanceSeqs(bg, wk.inspectPool, env.seqs, env.uuidCols); err != nil {
+		return plotholeSeedLoad{}, s.Name + ": seqs: " + err.Error(), nil
 	}
-	dbKey, pretty := plotholeKey(bg, wk0.inspectPool, env.plan)
-	dmp, err := plotholePGDump(bg, wk0.inspectPool, env.plan.TopoTables)
+	dbKey, pretty := plotholeKey(bg, wk.inspectPool, env.plan)
+	dmp, err := plotholePGDump(bg, wk.inspectPool, env.plan.TopoTables)
 	if err != nil {
-		return plotholeSeedLoad{}, s.Name + ": dump: " + err.Error()
+		return plotholeSeedLoad{}, s.Name + ": dump: " + err.Error(), nil
 	}
-	rootKey, _ := plotholeKeyOf(bg, wk0.inspectPool, env.plan, env.plan.RootTables, false)
+	rootKey, _ := plotholeKeyOf(bg, wk.inspectPool, env.plan, env.plan.RootTables, false)
 	bad := map[string]bool{}
 	for _, inv := range env.plan.Invariants {
-		if len(plotholePGIDs(bg, wk0.inspectPool, inv.SQL)) > 0 {
+		if len(plotholePGIDs(bg, wk.inspectPool, inv.SQL)) > 0 {
 			bad[inv.Name] = true
 		}
 	}
 	return plotholeSeedLoad{
 		dbKey:  dbKey,
 		pretty: pretty,
-		focus:  plotholeFocus(bg, wk0.inspectPool, env.plan),
+		focus:  plotholeFocus(bg, wk.inspectPool, env.plan),
 		root:   rootKey,
 		dump:   dmp,
 		bad:    bad,
-	}, ""
+	}, "", nil
 }
 
 // plotholeTimeoutErr marks a call that hit the per-call deadline.

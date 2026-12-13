@@ -111,11 +111,12 @@ type planInv struct {
 }
 
 type planAction struct {
-	Entry       string            `json:"entry"`
-	Args        []json.RawMessage `json:"args"`
-	Idempotent  bool              `json:"idempotent,omitempty"`
-	WriteTables []string          `json:"write_tables,omitempty"`
-	ReadTables  []string          `json:"read_tables,omitempty"`
+	Entry       string                     `json:"entry"`
+	Args        []json.RawMessage          `json:"args"`
+	Ctx         map[string]json.RawMessage `json:"ctx,omitempty"`
+	Idempotent  bool                       `json:"idempotent,omitempty"`
+	WriteTables []string                   `json:"write_tables,omitempty"`
+	ReadTables  []string                   `json:"read_tables,omitempty"`
 }
 
 // harness is everything generated for one check.
@@ -125,7 +126,7 @@ type harness struct {
 	entries  []*Entry
 	unwired  map[string]string // entry key -> reason
 	ctxNotes []string
-	ctxArgs  []ctxArg // context values actions can set through a $ctx argument
+	ctxArgs  []ctxArg // context values actions can set through an explicit Ctx field
 	// unwiredEntries are the entries behind unwired, for the coverage verdicts
 	unwiredEntries []*Entry
 }
@@ -145,9 +146,21 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 	dirs := a.pkgDirs()
 	gens := map[*types.Package]*codeGen{}
 	bodies := map[*types.Package]*strings.Builder{}
-	genFor := func(p *types.Package) *codeGen {
+	var genFor func(*types.Package) *codeGen
+	wireFor := func(p *types.Package) *codeGen {
+		if p == nil || p.Name() == "main" || dirs[p.Path()] == "" {
+			return nil
+		}
+		if p.Path() != a.P.ModulePath && !strings.HasPrefix(p.Path(), a.P.ModulePath+"/") {
+			return nil
+		}
+		return genFor(p)
+	}
+	genFor = func(p *types.Package) *codeGen {
 		if gens[p] == nil {
-			gens[p] = newCodeGen(a, p)
+			g := newCodeGen(a, p)
+			g.wirePkg = wireFor
+			gens[p] = g
 			bodies[p] = &strings.Builder{}
 		}
 		return gens[p]
@@ -186,12 +199,12 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 		ctxPkg := g.alias("context", "context")
 		vars := ctxVariants(k.T)
 		if len(vars) < 2 {
-			fmt.Fprintf(bodies[k.Pkg], "\t%s.RegisterCtx(%q, func(ctx %s.Context, db *%s.DB, _ any) %s.Context {\n\t\treturn %s.WithValue(ctx, %s, %s)\n\t})\n",
+			fmt.Fprintf(bodies[k.Pkg], "\t%s.RegisterCtx(%q, func(ctx %s.Context, db *%s.DB, pg any) %s.Context {\n\t\t_, _ = db, pg\n\t\treturn %s.WithValue(ctx, %s, %s)\n\t})\n",
 				reg, types.TypeString(k.Key, nil)+"="+k.Pos, ctxPkg, g.alias("database/sql", "sql"), ctxPkg, ctxPkg, ke, ve)
 			h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("context %s = %s (read at %s)", types.TypeString(k.Key, nil), ve, k.Pos))
 			continue
 		}
-		// a varied key: the action's $ctx payload, when it names this key, replaces the default
+		// a varied key: the action's explicit Ctx map, when it names this key, replaces the default
 		name := types.TypeString(k.Key, func(p *types.Package) string { return p.Name() })
 		if n := keyNames[name]; n > 0 {
 			keyNames[name] = n + 1
@@ -200,11 +213,11 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 			keyNames[name] = 1
 		}
 		ts := g.typeStr(k.T)
-		fmt.Fprintf(bodies[k.Pkg], "\t%s.RegisterCtx(%q, func(ctx %s.Context, db *%s.DB, _ any) %s.Context {\n\t\tvar v %s = %s\n\t\tif raw, ok := %s.CtxArg(ctx, %q); ok {\n\t\t\tvar x %s\n\t\t\tif %s.Decode([]%s.RawMessage{raw}, 0, &x) == nil {\n\t\t\t\tv = x\n\t\t\t}\n\t\t}\n\t\treturn %s.WithValue(ctx, %s, v)\n\t})\n",
+		fmt.Fprintf(bodies[k.Pkg], "\t%s.RegisterCtx(%q, func(ctx %s.Context, db *%s.DB, pg any) %s.Context {\n\t\t_, _ = db, pg\n\t\tvar v %s = %s\n\t\tif raw, ok := %s.CtxArg(ctx, %q); ok {\n\t\t\tvar x %s\n\t\t\tif %s.Decode([]%s.RawMessage{raw}, 0, &x) == nil {\n\t\t\t\tv = x\n\t\t\t}\n\t\t}\n\t\treturn %s.WithValue(ctx, %s, v)\n\t})\n",
 			reg, types.TypeString(k.Key, nil)+"="+k.Pos, ctxPkg, g.alias("database/sql", "sql"), ctxPkg,
 			ts, ve, reg, name, ts, reg, g.alias("encoding/json", "json"), ctxPkg, ke)
 		h.ctxArgs = append(h.ctxArgs, ctxArg{Name: name, T: k.T, Fns: k.Fns, Vars: vars})
-		h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("context %s = %s (read at %s), varied over %d values as $ctx %q", types.TypeString(k.Key, nil), ve, k.Pos, len(vars), name))
+		h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("context %s = %s (read at %s), varied over %d values as ctx %q", types.TypeString(k.Key, nil), ve, k.Pos, len(vars), name))
 	}
 	for _, sp := range a.ModPkgs {
 		if sp.Pkg.Name() == "main" || dirs[sp.Pkg.Path()] == "" {
@@ -291,7 +304,7 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 	}
 	var pkgPaths []string
 	for p, g := range gens {
-		if bodies[p].Len() == 0 {
+		if bodies[p].Len() == 0 && len(g.helpers) == 0 {
 			continue
 		}
 		dir := dirs[p.Path()]
@@ -308,7 +321,9 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 			return nil, err
 		}
 		h.overlay[filepath.Join(dir, "zz_plothole_gen.go")] = local
-		pkgPaths = append(pkgPaths, p.Path())
+		if bodies[p].Len() > 0 {
+			pkgPaths = append(pkgPaths, p.Path())
+		}
 	}
 	sort.Strings(pkgPaths)
 	regDir := filepath.Join(a.P.Dir, "zzplothole")
@@ -503,38 +518,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			return nil, err
 		}
 	}
-	cone := map[string]bool{}
-	stateTables := map[string][]string{}
-	focusTables := map[string][]string{}
-	for _, ct := range space.Tables {
-		cone[ct.T.Name] = true
-		var cols []string
-		for _, c := range ct.Vars {
-			cols = append(cols, c.Name)
-		}
-		if ct.FKCol != nil {
-			cols = append(cols, ct.FKCol.Name)
-		}
-		focusTables[ct.T.Name] = append([]string(nil), cols...)
-		// the abstract state also tracks the other enumerated columns and whether
-		// timestamps/references are set, so stale fields survive deduplication
-		have := map[string]bool{}
-		for _, c := range cols {
-			have[c] = true
-		}
-		for _, c := range ct.T.Columns {
-			if have[c.Name] || c.PK {
-				continue
-			}
-			switch {
-			case len(c.Domain) > 0 || len(colValues[ct.T.Name+"."+c.Name]) > 0:
-				cols = append(cols, c.Name)
-			case !c.NotNull && (c.FKTable != "" || reTimeCol.MatchString(c.Name)):
-				cols = append(cols, "set:"+c.Name)
-			}
-		}
-		stateTables[ct.T.Name] = cols
-	}
+	cone, stateTables, focusTables := buildStateTables(space, colValues)
 	numBuckets := map[string]map[string][]float64{}
 	if len(o.NumericBuckets) > 0 {
 		bkeys := make([]string, 0, len(o.NumericBuckets))
@@ -686,15 +670,26 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		ig.fieldConsts = a.fieldConsts
 		ig.sqlDBT = sqlDBT
 		ig.pgxPoolT = pgxPoolT
-		for _, args := range withCtx(ig.actions(e, o.ArgVariants), ctxPayloads(h.ctxArgs, e)) {
+		rawActs := ig.actions(e, o.ArgVariants)
+		for _, act := range withCtx(rawActs, ig.corrBase, ctxPayloads(h.ctxArgs, e)) {
 			actions = append(actions, planAction{
 				Entry:       e.Key,
-				Args:        args,
+				Args:        act.Args,
+				Ctx:         act.Ctx,
 				Idempotent:  idem,
 				WriteTables: wTabs,
 				ReadTables:  rTabs,
 			})
 		}
+	}
+	if o.NoLegal {
+		var initSeeds []Seed
+		for _, s := range seeds {
+			if s.Initial {
+				initSeeds = append(initSeeds, s)
+			}
+		}
+		seeds = initSeeds
 	}
 	if len(seeds)*len(actions) > o.MaxRuns && len(actions) > 0 {
 		n := o.MaxRuns / len(actions)
@@ -737,8 +732,17 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			maxRows[ct.T.Name] = 4
 		}
 	}
+	tablePKs := map[string][]string{}
+	for _, tname := range schema.Order {
+		if tb := schema.Tables[tname]; tb != nil && !tb.View {
+			for _, pkc := range tb.PKCols() {
+				tablePKs[tname] = append(tablePKs[tname], pkc.Name)
+			}
+		}
+	}
 	pl := plan{
 		Engine:           engine,
+		TablePKs:         tablePKs,
 		DisableRacePrune: hasImplicitSideEffects(files),
 		MaxRows:          maxRows,
 		Schema:         files,
@@ -770,14 +774,6 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		pl.PGTemplateDB = pgEnv.TemplateDB
 		pl.PGPrefix = pgEnv.Prefix
 		pl.TopoTables = schema.TopoOrder()
-		pl.TablePKs = map[string][]string{}
-		for _, tname := range pl.TopoTables {
-			if tb := schema.Tables[tname]; tb != nil {
-				for _, pkc := range tb.PKCols() {
-					pl.TablePKs[tname] = append(pl.TablePKs[tname], pkc.Name)
-				}
-			}
-		}
 		intraTx := true
 		if o.Postgres.IntraTxRaces != nil {
 			intraTx = *o.Postgres.IntraTxRaces
@@ -861,6 +857,50 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	rep.RaceStats.IntraTx = pl.IntraTxRaces
 	rep.Warnings = append(rep.Warnings, validateOptsAgainstSchema(schema, a.Entries, o)...)
 	return rep, nil
+}
+
+func buildStateTables(space *SeedSpace, colValues map[string][]string) (map[string]bool, map[string][]string, map[string][]string) {
+	cone := map[string]bool{}
+	stateTables := map[string][]string{}
+	focusTables := map[string][]string{}
+	for _, ct := range space.Tables {
+		cone[ct.T.Name] = true
+		var cols []string
+		have := map[string]bool{}
+		for _, c := range ct.Vars {
+			have[c.Name] = true
+			if isTemporalStateCol(c, colValues[ct.T.Name+"."+c.Name]) {
+				cols = append(cols, "set:"+c.Name)
+			} else {
+				cols = append(cols, c.Name)
+			}
+		}
+		if ct.FKCol != nil {
+			have[ct.FKCol.Name] = true
+			cols = append(cols, ct.FKCol.Name)
+		}
+		focusTables[ct.T.Name] = append([]string(nil), cols...)
+		// the abstract state also tracks the other enumerated columns and whether
+		// timestamps/references are set, so stale fields survive deduplication
+		for _, c := range ct.T.Columns {
+			if have[c.Name] || c.PK {
+				continue
+			}
+			cv := colValues[ct.T.Name+"."+c.Name]
+			switch {
+			case isTemporalStateCol(c, cv):
+				if !c.NotNull {
+					cols = append(cols, "set:"+c.Name)
+				}
+			case len(c.Domain) > 0 || len(cv) > 0:
+				cols = append(cols, c.Name)
+			case !c.NotNull && c.FKTable != "":
+				cols = append(cols, "set:"+c.Name)
+			}
+		}
+		stateTables[ct.T.Name] = cols
+	}
+	return cone, stateTables, focusTables
 }
 
 func validateOptsAgainstSchema(schema *Schema, entries []*Entry, o CheckOpts) []string {

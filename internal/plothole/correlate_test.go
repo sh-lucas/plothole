@@ -192,7 +192,7 @@ func TestPairwiseCoversAllPairs(t *testing.T) {
 }
 
 // The caller type of the dispatch fixture varies over kind × id; only the entrypoints that read it
-// get a $ctx argument, and the default payload goes on every argument list.
+// get an explicit Ctx payload, and the default payload goes on every argument list.
 func TestCtxVariantsAndPayloads(t *testing.T) {
 	a, s, byKey := loadDispatch(t)
 	var args []ctxArg
@@ -222,30 +222,69 @@ func TestCtxVariantsAndPayloads(t *testing.T) {
 	}
 	pay := byKey["api.Handler.Pay"]
 	payloads := ctxPayloads(args, pay)
-	if len(payloads) != 4 || string(payloads[0]) != `{"$ctx":{"auth.ctxKey":{"ID":1,"Kind":"staff"}}}` {
-		t.Fatalf("api.Handler.Pay payloads = %s", payloads)
+	if len(payloads) != 4 || string(payloads[0]["auth.ctxKey"]) != `{"ID":1,"Kind":"staff"}` {
+		t.Fatalf("api.Handler.Pay payloads = %v", payloads)
 	}
-	base := newInputGen(s, pay, a.consts, nil, nil, "job").actions(pay, 16)
-	acts := withCtx(base, payloads)
+	igPay := newInputGen(s, pay, a.consts, nil, nil, "job")
+	base := igPay.actions(pay, 16)
+	acts := withCtx(base, igPay.corrBase, payloads)
 	if want := len(base) + 3*min(len(base), 2); len(acts) != want {
 		t.Errorf("actions with ctx = %d, want %d", len(acts), want)
 	}
-	for _, args := range acts {
-		if last := string(args[len(args)-1]); !strings.HasPrefix(last, `{"$ctx":`) {
-			t.Errorf("action without $ctx payload: %s", args)
+	for _, act := range acts {
+		if len(act.Ctx) == 0 {
+			t.Errorf("action without explicit Ctx: %+v", act)
 		}
+		for _, a := range act.Args {
+			if strings.Contains(string(a), `"$ctx"`) {
+				t.Errorf("action Args leaked $ctx: %s", a)
+			}
+		}
+	}
+
+	// api.Handler.Accept has correlated first (i=0) and last (i=-1) offer variants: every
+	// alternative caller (e.g. worker) must receive BOTH correlated variants, not just i=0.
+	accept := byKey["api.Handler.Accept"]
+	acceptPayloads := ctxPayloads(args, accept)
+	igAcc := newInputGen(s, accept, a.consts, nil, nil, "job")
+	accBase := igAcc.actions(accept, 16)
+	if igAcc.corrBase < 3 {
+		t.Fatalf("api.Handler.Accept corrBase = %d, want >= 3 (default + row 0 + row -1)", igAcc.corrBase)
+	}
+	accActs := withCtx(accBase, igAcc.corrBase, acceptPayloads)
+	var workerHasFirst, workerHasLast bool
+	for _, act := range accActs {
+		if !strings.Contains(string(act.Ctx["auth.ctxKey"]), `"Kind":"worker"`) {
+			continue
+		}
+		m := decodeArgs(t, act.Args)[0].(map[string]any)
+		if idRef(m["OfferID"]) == "offer.id@0" && idRef(m["JobID"]) == "offer.job_id@0" {
+			workerHasFirst = true
+		}
+		if idRef(m["OfferID"]) == "offer.id@-1" && idRef(m["JobID"]) == "offer.job_id@-1" {
+			workerHasLast = true
+		}
+	}
+	if !workerHasFirst || !workerHasLast {
+		t.Errorf("worker caller missing correlated offer variants: first=%v last=%v", workerHasFirst, workerHasLast)
 	}
 }
 
 func TestCallStringRendersCtx(t *testing.T) {
-	for _, c := range []struct{ args, want string }{
-		{`1, "x"`, `E(1, "x")`},
-		{`{"JobID":1}, {"$ctx":{"b.k":2,"a.k":{"Kind":"worker"}}}`, `E({"JobID":1}) as a.k={"Kind":"worker"} b.k=2`},
-		{`{"$ctx":{"a.k":1}}`, `E() as a.k=1`},
-		{``, `E()`},
+	for _, c := range []struct {
+		args string
+		ctx  map[string]json.RawMessage
+		want string
+	}{
+		{`1, "x"`, nil, `E(1, "x")`},
+		{`{"JobID":1}`, map[string]json.RawMessage{"b.k": json.RawMessage(`2`), "a.k": json.RawMessage(`{"Kind":"worker"}`)}, `E({"JobID":1}) as a.k={"Kind":"worker"} b.k=2`},
+		{``, map[string]json.RawMessage{"a.k": json.RawMessage(`1`)}, `E() as a.k=1`},
+		{``, nil, `E()`},
+		// User argument literally containing {"$ctx":...} must never be stripped.
+		{`{"$ctx":{"user":1}}`, nil, `E({"$ctx":{"user":1}})`},
 	} {
-		if got := callString("E", c.args); got != c.want {
-			t.Errorf("callString(%q) = %q, want %q", c.args, got, c.want)
+		if got := callString("E", c.args, c.ctx); got != c.want {
+			t.Errorf("callString(%q, %v) = %q, want %q", c.args, c.ctx, got, c.want)
 		}
 	}
 }

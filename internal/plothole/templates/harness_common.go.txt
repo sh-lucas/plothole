@@ -7,11 +7,12 @@ type plotholeInv struct {
 }
 
 type plotholeAction struct {
-	Entry       string            `json:"entry"`
-	Args        []json.RawMessage `json:"args"`
-	Idempotent  bool              `json:"idempotent,omitempty"`
-	WriteTables []string          `json:"write_tables,omitempty"`
-	ReadTables  []string          `json:"read_tables,omitempty"`
+	Entry       string                     `json:"entry"`
+	Args        []json.RawMessage          `json:"args"`
+	Ctx         map[string]json.RawMessage `json:"ctx,omitempty"`
+	Idempotent  bool                       `json:"idempotent,omitempty"`
+	WriteTables []string                   `json:"write_tables,omitempty"`
+	ReadTables  []string                   `json:"read_tables,omitempty"`
 }
 
 func plotholeActionsOverlap(a, b plotholeAction) bool {
@@ -92,15 +93,16 @@ type plotholeViolation struct {
 }
 
 type plotholeNode struct {
-	ID        int    `json:"id"`
-	Parent    int    `json:"parent"`
-	Action    int    `json:"action"`
-	Args      string `json:"args"`
-	Depth     int    `json:"depth"`
-	Key       string `json:"key"`
-	Seed      string `json:"seed,omitempty"`
-	Reach     bool   `json:"reach,omitempty"`
-	ClockStep int    `json:"clock_step,omitempty"`
+	ID        int                        `json:"id"`
+	Parent    int                        `json:"parent"`
+	Action    int                        `json:"action"`
+	Args      string                     `json:"args"`
+	Ctx       map[string]json.RawMessage `json:"ctx,omitempty"`
+	Depth     int                        `json:"depth"`
+	Key       string                     `json:"key"`
+	Seed      string                     `json:"seed,omitempty"`
+	Reach     bool                       `json:"reach,omitempty"`
+	ClockStep int                        `json:"clock_step,omitempty"`
 	dbKey     string
 	pretty    []string
 	focus     string
@@ -112,24 +114,26 @@ type plotholeNode struct {
 }
 
 type plotholeOut struct {
-	Type     string              `json:"type"`
-	Node     *plotholeNode       `json:"node,omitempty"`
-	From     int                 `json:"from,omitempty"`
-	Action   int                 `json:"action"`
-	Args     string              `json:"args,omitempty"`
-	Viol     []plotholeViolation `json:"viol,omitempty"`
-	Log      []string            `json:"log,omitempty"`
-	Before   []string            `json:"before,omitempty"`
-	After    []string            `json:"after,omitempty"`
-	Err      string              `json:"err,omitempty"`
-	InfraErr string              `json:"infra_err,omitempty"`
-	Panic    string              `json:"panic,omitempty"`
-	Stats    map[string]any      `json:"stats,omitempty"`
-	B        int                 `json:"b,omitempty"`
-	ArgsB    string              `json:"args_b,omitempty"`
-	K        int                 `json:"k,omitempty"`
-	Seq      bool                `json:"seq,omitempty"`
-	Changed  bool                `json:"changed,omitempty"`
+	Type     string                     `json:"type"`
+	Node     *plotholeNode              `json:"node,omitempty"`
+	From     int                        `json:"from,omitempty"`
+	Action   int                        `json:"action"`
+	Args     string                     `json:"args,omitempty"`
+	Ctx      map[string]json.RawMessage `json:"ctx,omitempty"`
+	Viol     []plotholeViolation        `json:"viol,omitempty"`
+	Log      []string                   `json:"log,omitempty"`
+	Before   []string                   `json:"before,omitempty"`
+	After    []string                   `json:"after,omitempty"`
+	Err      string                     `json:"err,omitempty"`
+	InfraErr string                     `json:"infra_err,omitempty"`
+	Panic    string                     `json:"panic,omitempty"`
+	Stats    map[string]any             `json:"stats,omitempty"`
+	B        int                        `json:"b,omitempty"`
+	ArgsB    string                     `json:"args_b,omitempty"`
+	CtxB     map[string]json.RawMessage `json:"ctx_b,omitempty"`
+	K        int                        `json:"k,omitempty"`
+	Seq      bool                       `json:"seq,omitempty"`
+	Changed  bool                       `json:"changed,omitempty"`
 }
 
 type plotholeJob struct {
@@ -628,12 +632,79 @@ func TestPlothole(t *testing.T) {
 	}
 	nodeKey := map[*plotholeNode]string{}
 
+	var toLoad []plotholeSeed
 	for _, s := range plan.Seeds {
-		sl, seedErr := env.loadSeed(t, s)
-		if seedErr != "" {
-			enc.Encode(plotholeOut{Type: "seed_error", Err: seedErr})
+		if plan.NoLegal && !s.Initial {
 			continue
 		}
+		toLoad = append(toLoad, s)
+	}
+	type plotholeSeedRes struct {
+		sl      plotholeSeedLoad
+		seedErr string
+		err     error
+		skipped bool
+	}
+	seedResults := make([]plotholeSeedRes, len(toLoad))
+	if len(toLoad) > 0 {
+		nw := workers
+		if nw > len(toLoad) {
+			nw = len(toLoad)
+		}
+		if nw <= 1 {
+			for i, s := range toLoad {
+				if plotholeLate(&plan) {
+					for j := i; j < len(toLoad); j++ {
+						seedResults[j].skipped = true
+					}
+					break
+				}
+				sl, se, err := env.loadSeed(0, s)
+				seedResults[i] = plotholeSeedRes{sl: sl, seedErr: se, err: err}
+			}
+		} else {
+			next := make(chan int)
+			var wg sync.WaitGroup
+			for w := 0; w < nw; w++ {
+				wg.Add(1)
+				go func(w int) {
+					defer wg.Done()
+					for i := range next {
+						if plotholeLate(&plan) {
+							seedResults[i].skipped = true
+							continue
+						}
+						sl, se, err := env.loadSeed(w, toLoad[i])
+						seedResults[i] = plotholeSeedRes{sl: sl, seedErr: se, err: err}
+					}
+				}(w)
+			}
+			for i := range toLoad {
+				if plotholeLate(&plan) {
+					for j := i; j < len(toLoad); j++ {
+						seedResults[j].skipped = true
+					}
+					break
+				}
+				next <- i
+			}
+			close(next)
+			wg.Wait()
+		}
+	}
+	for i, sr := range seedResults {
+		if sr.skipped {
+			break
+		}
+		if sr.err != nil {
+			t.Fatal(sr.err)
+		}
+		s := toLoad[i]
+		if sr.seedErr != "" {
+			enc.Encode(plotholeOut{Type: "seed_error", Err: sr.seedErr})
+			continue
+		}
+		sl := sr.sl
 		key := stateKey(sl.dbKey, 0)
 		if seen[key] != nil {
 			continue
@@ -836,7 +907,7 @@ func TestPlothole(t *testing.T) {
 			var afterNode *plotholeNode
 			if grow && r.changed && r.newKey != "" && !r.tooBig {
 				if ex := seen[r.newKey]; ex != nil && !ex.Reach && !expanded[r.newKey] {
-					ex.Parent, ex.Action, ex.Args, ex.Depth, ex.Reach, ex.ClockStep = j.node.ID, j.action, r.out.Args, j.node.Depth+1, true, j.node.ClockStep
+					ex.Parent, ex.Action, ex.Args, ex.Ctx, ex.Depth, ex.Reach, ex.ClockStep = j.node.ID, j.action, r.out.Args, r.out.Ctx, j.node.Depth+1, true, j.node.ClockStep
 					// The legal pre-state only shares the abstract key: its concrete rows (ids,
 					// timestamps, untracked columns) differ from what this run produced. Keep the
 					// reached rows, so later steps continue from the state the trace really leads to
@@ -851,7 +922,7 @@ func TestPlothole(t *testing.T) {
 					enc.Encode(plotholeOut{Type: "node", Node: ex})
 				} else if ex == nil && len(nodes) < plan.MaxStates {
 					n := &plotholeNode{
-						ID: len(nodes), Parent: j.node.ID, Action: j.action, Args: r.out.Args,
+						ID: len(nodes), Parent: j.node.ID, Action: j.action, Args: r.out.Args, Ctx: r.out.Ctx,
 						Depth: j.node.Depth + 1, Key: strings.Join(r.pretty, " "), Reach: j.node.Reach, ClockStep: j.node.ClockStep,
 						dbKey: r.newDBKey, pretty: r.pretty, focus: r.focus, root: r.root, novel: !seenFocus[r.focus], dump: r.newDump, bad: r.bad,
 					}
@@ -877,7 +948,7 @@ func TestPlothole(t *testing.T) {
 			if grow && j.node.Reach && plan.Actions[j.action].Idempotent &&
 				r.changed && r.out.InfraErr == "" && r.out.Err == "" && r.out.Panic == "" && len(r.out.Viol) == 0 && len(r.newDump) > 0 {
 				entry := plan.Actions[j.action].Entry
-				ck := fmt.Sprintf("%s|%s|%s", entry, r.newKey, r.out.Args)
+				ck := fmt.Sprintf("%s|%d|%s|%s", entry, j.action, r.newKey, r.out.Args)
 				if !idemCandSeen[ck] && idemCandPerEntry[entry] < 16 {
 					idemCandSeen[ck] = true
 					idemCandPerEntry[entry]++
@@ -1045,6 +1116,7 @@ func TestPlothole(t *testing.T) {
 					Parent:    job.fromNode.ID,
 					Action:    job.action,
 					Args:      job.firstArgs,
+					Ctx:       plan.Actions[job.action].Ctx,
 					Depth:     job.fromNode.Depth + 1,
 					Key:       strings.Join(job.pretty, " "),
 					Reach:     job.fromNode.Reach,
