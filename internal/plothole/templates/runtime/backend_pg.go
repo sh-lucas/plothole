@@ -6,8 +6,10 @@ package run
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -32,6 +34,14 @@ type plotholeTableDump struct {
 }
 
 type plotholeDumpData = []plotholeTableDump
+
+func plotholeDumpSum(d plotholeDumpData) string {
+	h := sha256.New()
+	for _, t := range d {
+		fmt.Fprintf(h, "%v\n", t)
+	}
+	return string(h.Sum(nil))
+}
 
 type plotholePGSeq struct {
 	Table string
@@ -71,6 +81,8 @@ type plotholeRec struct {
 	dirty        map[string]bool
 	wrote        bool
 	effect       bool // a write statement changed at least one row
+	faultAt      int  // the statement of this run that loses its connection, 1-based
+	faulted      bool
 	uncounted    bool // a write statement did not say how many rows it changed
 	inTx         map[uint32]bool
 	pidsA        map[uint32]bool
@@ -182,7 +194,8 @@ func (t *plotholePGTracer) yield(ctx context.Context, pid uint32, kind string) {
 }
 
 func (t *plotholePGTracer) noteSQL(sqlText string) string {
-	kind, label, mayWrite := plotholeStmtKind(sqlText, true)
+	info := plotholeStmt(sqlText, true)
+	kind, label, mayWrite := info.kind, info.label, info.mayWrite
 	r := t.rec
 	if r == nil {
 		return kind
@@ -192,10 +205,8 @@ func (t *plotholePGTracer) noteSQL(sqlText string) string {
 		r.wrote = true
 	}
 	if kind == "write" {
-		for _, m := range plotholeWriteRe.FindAllStringSubmatch(sqlText, -1) {
-			if tb := strings.ToLower(m[1]); plotholeKnown[tb] {
-				r.dirty[tb] = true
-			}
+		for _, tb := range info.writes {
+			r.dirty[tb] = true
 		}
 	}
 	if r.on.Load() {
@@ -203,6 +214,22 @@ func (t *plotholePGTracer) noteSQL(sqlText string) string {
 	}
 	r.mu.Unlock()
 	return kind
+}
+
+// fault drops the connection when the statement just noted is the one chosen to fail: a server
+// error inside a transaction would already undo it, a lost connection also fails outside of one.
+func (t *plotholePGTracer) fault(conn *pgx.Conn, pid uint32) {
+	r := t.rec
+	r.mu.Lock()
+	hit := r.faultAt > 0 && !r.faulted && len(r.log) == r.faultAt
+	if hit {
+		r.faulted = true
+		r.inTx[pid] = false
+	}
+	r.mu.Unlock()
+	if hit && conn != nil && conn.PgConn() != nil {
+		conn.PgConn().Conn().Close()
+	}
 }
 
 func (t *plotholePGTracer) check() {
@@ -247,9 +274,10 @@ func (t *plotholePGTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, 
 		pid = conn.PgConn().PID()
 	}
 	t.trackPID(ctx, pid)
-	kind, _, _ := plotholeStmtKind(data.SQL, true)
+	kind := plotholeStmt(data.SQL, true).kind
 	t.yield(ctx, pid, kind)
 	t.noteSQL(data.SQL)
+	t.fault(conn, pid)
 	return context.WithValue(ctx, plotholeQueryMetaKey{}, plotholeQueryMeta{kind: kind, pid: pid})
 }
 
@@ -341,6 +369,7 @@ func (t *plotholePGTracer) TraceCopyFromStart(ctx context.Context, conn *pgx.Con
 		t.rec.log = append(t.rec.log, "COPY "+tbl)
 	}
 	t.rec.mu.Unlock()
+	t.fault(conn, pid)
 	return context.WithValue(ctx, plotholeCopyMetaKey{}, pid)
 }
 
@@ -1054,6 +1083,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	}
 	rec.dirty = map[string]bool{}
 	rec.wrote, rec.effect, rec.uncounted = false, false, false
+	rec.faultAt, rec.faulted = j.fault, false
 	rec.yieldN, rec.yieldAt = 0, 0
 	rec.mu.Unlock()
 	act := plan.Actions[j.action]
@@ -1061,7 +1091,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	nowStr := env.clockTime(j.node.ClockStep).Format(time.RFC3339)
 	args, argStr, ok := plotholeResolveArgs(act.Args, nowStr, plotholePGFetcher(bg, wk.inspectPool, plan.TablePKs, wk.idCache))
 	if !ok {
-		res.skipped = true
+		res.skipped, res.missing = true, argStr
 		return
 	}
 	res.resolvedArgs = args
@@ -1074,6 +1104,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	baseCtx := env.actionCtx(context.WithValue(bg, plotholeAKey{}, true), j.node.ClockStep, act.Ctx)
 	outcome := plotholeInvokeEntry(baseCtx, plan.TimeoutMS, act.Entry, wk.sqlDB, wk.appPool, args)
 	res.out.Err, res.out.InfraErr, res.out.Panic = outcome.err, outcome.infraErr, outcome.panicMsg
+	res.fired = outcome.fired
 	rec.on.Store(false)
 	rec.mu.Lock()
 	res.yields = rec.yieldN
@@ -1081,9 +1112,10 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	res.effect = rec.effect
 	uncounted := rec.uncounted
 	res.stmts = len(rec.log)
+	res.faulted, rec.faultAt = rec.faulted, 0
 	inTx := len(rec.inTx) > 0
 	res.out.Viol = append([]plotholeViolation(nil), rec.viol...)
-	if len(res.out.Viol) > 0 {
+	if len(res.out.Viol) > 0 || j.fault != 0 {
 		res.out.Log = append([]string(nil), rec.log...)
 	}
 	rec.mu.Unlock()
@@ -1098,7 +1130,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	afterKey, after := plotholeKey(bg, wk.inspectPool, plan)
 	res.changed = afterKey != beforeKey
 	res.effect = res.effect || uncounted && res.changed
-	if len(res.out.Viol) > 0 {
+	if len(res.out.Viol) > 0 || j.fault != 0 {
 		res.out.Before = before
 		res.out.After = after
 	}
@@ -1431,6 +1463,9 @@ func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) {
 			t.Fatalf("list triggers: %v", err)
 		}
 		env.triggers = env.trigOn != ""
+		if strings.Contains(env.trigOn, " ENABLE ALWAYS TRIGGER ") {
+			env.replica = false // such a trigger fires for a replica too
+		}
 	}
 	seqs, err := plotholePGDiscoverSeqs(bg, wk0.inspectPool)
 	if err != nil {
@@ -1528,7 +1563,8 @@ func (env *plotholeEnv) loadSeed(w int, s plotholeSeed, pendingCovers []plothole
 		msg := s.Name + ": " + failed + err.Error()
 		// a generated state may hold the very rows a trigger creates: then it is taken verbatim,
 		// foreign keys included, since the generator's own database already judged those
-		if s.fromFile() || !env.triggers || env.prepare(wk) != nil || env.exactTx(bg, wk, insert) != nil {
+		var pgErr *pgconn.PgError
+		if s.fromFile() || !env.triggers || !errors.As(err, &pgErr) || pgErr.Code != "23505" || env.prepare(wk) != nil || env.exactTx(bg, wk, insert) != nil {
 			return plotholeSeedLoad{}, msg, nil
 		}
 	}

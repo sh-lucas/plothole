@@ -60,12 +60,14 @@ type entryRunStats struct {
 	reachOK      map[string]int
 	reachAll     map[string]int
 	okWrote      map[string]int
+	okBroken     map[string]map[string]int // entry -> invariant -> reachOK runs from states that already broke it
 	idemTimeouts map[string]int
 }
 
 func collectEntryRunStats(actions []planAction, stats map[int]map[string]any) entryRunStats {
 	es := entryRunStats{
 		okRuns:       map[string]int{},
+		okBroken:     map[string]map[string]int{},
 		allRuns:      map[string]int{},
 		reachOK:      map[string]int{},
 		reachAll:     map[string]int{},
@@ -81,6 +83,16 @@ func collectEntryRunStats(actions []planAction, stats map[int]map[string]any) en
 		es.reachOK[e] += num(st, "reach_ok")
 		es.reachAll[e] += num(st, "reach_runs")
 		es.okWrote[e] += num(st, "ok_wrote")
+		if m, ok := st["ok_broken"].(map[string]any); ok {
+			if es.okBroken[e] == nil {
+				es.okBroken[e] = map[string]int{}
+			}
+			for inv, n := range m {
+				if f, ok := n.(float64); ok {
+					es.okBroken[e][inv] += int(f)
+				}
+			}
+		}
 		es.idemTimeouts[e] += num(st, "idem_timeouts")
 		bad := sumStatMap(st, "errs") + sumStatMap(st, "infra_errs")
 		es.okRuns[e] += num(st, "runs") - bad
@@ -177,13 +189,25 @@ func evaluateHold(inv *Invariant, covers []*Cover, rcByName map[string]ReportCov
 		UnwiredEntries:      append([]string(nil), unwiredKeys...),
 	}
 	reads := invariantReadTables(inv)
+	broken := 0
 	for _, e := range h.entries {
 		if !entryWritesAny(e, reads) {
 			continue
 		}
 		hd.WriterEntries++
-		if s := uniqueStrings(h.standIns[e.Key]); len(s) > 0 {
-			hd.StandIns = append(hd.StandIns, e.Key+" with "+strings.Join(s, ", "))
+		var stubs []string
+		for _, s := range uniqueStrings(h.standIns[e.Key]) {
+			if name, isNil := strings.CutPrefix(s, "nil "); isNil {
+				hd.Reasons = append(hd.Reasons, e.Key+" ran with "+name+" left nil")
+			} else {
+				stubs = append(stubs, s)
+			}
+		}
+		if len(stubs) > 0 {
+			hd.StandIns = append(hd.StandIns, e.Key+" with "+strings.Join(stubs, ", "))
+		}
+		if n := es.reachOK[e.Key]; n > 0 && es.okBroken[e.Key][inv.Name] >= n {
+			broken++
 		}
 		switch {
 		case es.reachOK[e.Key] > 0:
@@ -202,6 +226,9 @@ func evaluateHold(inv *Invariant, covers []*Cover, rcByName map[string]ReportCov
 	if n := len(hd.LegalOnlyEntries); n > 0 {
 		hd.Reasons = append(hd.Reasons, fmt.Sprintf("%d of %d entrypoints writing its tables wrote only from synthetic pre-states, never from a reachable one", n, hd.WriterEntries))
 	}
+	if broken > 0 {
+		hd.Reasons = append(hd.Reasons, fmt.Sprintf("%d of %d entrypoints writing its tables only ran from states that already broke it: start from a seed that satisfies it", broken, hd.WriterEntries))
+	}
 	unwiredW := 0
 	for _, e := range h.unwiredEntries {
 		if entryWritesAny(e, reads) {
@@ -216,6 +243,9 @@ func evaluateHold(inv *Invariant, covers []*Cover, rcByName map[string]ReportCov
 	// reachability line reports it; here only gaps in what the entrypoints did count.
 	if partial {
 		hd.Reasons = append(hd.Reasons, "the run stopped at its time budget")
+	}
+	if h.learnCut != "" {
+		hd.Reasons = append(hd.Reasons, h.learnCut)
 	}
 	for _, c := range covers {
 		rc := rcByName[c.Name]

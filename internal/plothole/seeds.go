@@ -1301,10 +1301,16 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 			}
 			return false, nil
 		}
+		// a wide schema whose rows never fit together by chance: more chances will not help, and
+		// the caller has another way to start (bootstrap.go)
+		hopeless := func() bool { return len(legal) == 0 && sp.Candidates > 20000 }
 		free := func(int) (int, bool) { return 0, false }
 		rootIdx := level[root]
 		// initial states first: every root choice with no dependent rows
 		for c := range dims[rootIdx] {
+			if hopeless() {
+				break
+			}
 			if _, err := rdfs(0, nil, func(i int) (int, bool) {
 				if i == rootIdx {
 					return c, true
@@ -1317,7 +1323,7 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 				return nil, nil, err
 			}
 		}
-		for sp.Candidates < g.MaxCand/10 && stale < 3000 && len(legal) < 4*g.MaxSeeds {
+		for sp.Candidates < g.MaxCand/10 && !hopeless() && stale < 3000 && len(legal) < 4*g.MaxSeeds {
 			if _, err := rdfs(0, nil, free); err != nil {
 				return nil, nil, err
 			}

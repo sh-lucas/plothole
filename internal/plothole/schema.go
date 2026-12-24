@@ -31,6 +31,7 @@ type FK struct {
 	ID       int
 	Name     string // constraint name (Postgres)
 	OnDelete string // NO ACTION, CASCADE, SET NULL...
+	OnUpdate string
 	Cols     []string
 	RefTable string
 	RefCols  []string
@@ -167,6 +168,7 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 				from     string
 				to       string
 				onDelete string
+				onUpdate string
 			}
 			byID := map[int][]fkPart{}
 			for fr.Next() {
@@ -184,6 +186,7 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 					from:     strings.ToLower(from),
 					to:       strings.ToLower(to.String),
 					onDelete: strings.ToUpper(b),
+					onUpdate: strings.ToUpper(a),
 				})
 			}
 			fr.Close()
@@ -195,7 +198,7 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 			for _, id := range ids {
 				parts := byID[id]
 				sort.Slice(parts, func(i, j int) bool { return parts[i].seq < parts[j].seq })
-				fk := &FK{ID: id, RefTable: parts[0].refTable, OnDelete: parts[0].onDelete}
+				fk := &FK{ID: id, RefTable: parts[0].refTable, OnDelete: parts[0].onDelete, OnUpdate: parts[0].onUpdate}
 				for _, p := range parts {
 					fk.Cols = append(fk.Cols, p.from)
 					fk.RefCols = append(fk.RefCols, p.to)

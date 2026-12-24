@@ -457,7 +457,7 @@ func (s *Service) Do(ctx context.Context, id int64) error {
 	if err != nil {
 		t.Fatalf("Analyze(2): %v", err)
 	}
-	h2, err := a2.generate(t.TempDir(), a2.Entries, "postgres")
+	h2, err := a2.generate(t.TempDir(), a2.Entries, "postgres", false)
 	if err != nil {
 		t.Fatalf("generate(2): %v", err)
 	}

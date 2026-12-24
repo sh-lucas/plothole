@@ -11,19 +11,20 @@ type triggerDef struct {
 	Body  string
 }
 
-var reTriggerWrite = regexp.MustCompile(`(?i)\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:ONLY\s+)?(?:"?\w+"?\s*\.\s*)?"?(\w+)"?`)
+var reTriggerWrite = regexp.MustCompile(`(?i)\b(?:(?:INSERT|REPLACE)(?:\s+OR\s+\w+)?\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+(?:ONLY\s+)?(?:"?\w+"?\s*\.\s*)?"?(\w+)"?`)
 
 // sideWrites returns the tables the database itself may write when table is written: by a trigger
-// or, for a DELETE, by a foreign key that cascades. Statically read from the trigger's own text:
+// or by a foreign key that follows the change. Statically read from the trigger's own text:
 // a function it calls is not followed.
 func (s *Schema) sideWrites(kind, table string) map[string]bool {
 	out := map[string]bool{}
 	type step struct{ kind, table string }
 	queue := []step{{kind, table}}
+	done := map[step]bool{}
 	add := func(k, t string) {
-		if s.Tables[t] != nil && !s.Tables[t].View && !out[t] {
-			out[t] = true
-			queue = append(queue, step{k, t})
+		if st := (step{k, t}); s.Tables[t] != nil && !s.Tables[t].View && !done[st] {
+			out[t], done[st] = true, true
+			queue = append(queue, st)
 		}
 	}
 	for len(queue) > 0 {
@@ -38,13 +39,15 @@ func (s *Schema) sideWrites(kind, table string) map[string]bool {
 				add(k, strings.ToLower(m[1]))
 			}
 		}
-		if cur.kind != "DELETE" {
-			continue
-		}
 		for _, name := range s.Order {
 			for _, fk := range s.Tables[name].FKs {
 				switch {
 				case fk.RefTable != cur.table:
+				case cur.kind == "UPDATE":
+					if fk.OnUpdate == "CASCADE" || strings.HasPrefix(fk.OnUpdate, "SET") {
+						add("UPDATE", name)
+					}
+				case cur.kind != "DELETE":
 				case fk.OnDelete == "CASCADE":
 					add("DELETE", name)
 				case strings.HasPrefix(fk.OnDelete, "SET"):

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/constant"
 	"go/types"
+	"math"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -30,6 +31,7 @@ type argShape struct {
 	targets  []liveCol // id: other tables it may point at
 	minItems int
 	unsigned bool
+	top      float64 // the largest value of a narrow integer type, 0 for the wide ones
 }
 
 type liveCol struct {
@@ -99,6 +101,16 @@ func (ig *inputGen) shape(field *types.Var, name, tag string, t types.Type, json
 		case u.Info()&(types.IsInteger|types.IsFloat) != 0:
 			sh.kind = "int"
 			sh.unsigned = u.Info()&types.IsUnsigned != 0
+			switch u.Kind() {
+			case types.Int8:
+				sh.top = math.MaxInt8
+			case types.Uint8:
+				sh.top = math.MaxUint8
+			case types.Int16:
+				sh.top = math.MaxInt16
+			case types.Uint16:
+				sh.top = math.MaxUint16
+			}
 		case u.Info()&types.IsString != 0:
 			sh.kind = "string"
 		}
@@ -288,6 +300,9 @@ func (sh *argShape) applyTag(tag string) {
 		num, numErr := strconv.ParseFloat(arg, 64)
 		switch key {
 		case "oneof":
+			if strings.TrimSpace(arg) == "" {
+				continue
+			}
 			sh.kind, sh.vals = "enum", nil
 			for _, v := range strings.Fields(arg) {
 				v = strings.Trim(v, "'")
@@ -490,10 +505,17 @@ func (sh *argShape) steps(ig *inputGen, cur any, words []string) []variant {
 			if sh.hint.Max != nil {
 				add(true, num(*sh.hint.Max), "=%s", formatNum(*sh.hint.Max))
 			}
-			add(true, num(1_000_000_000), " huge")
+			if sh.top > 0 {
+				add(true, num(sh.top), "=%s", formatNum(sh.top))
+			} else {
+				add(true, num(1_000_000_000), " huge")
+			}
 		case "string":
 			for _, v := range sh.like {
 				add(false, v, "=%q", v)
+			}
+			if v, ok := cur.(string); ok && v != "" {
+				add(false, another(v), "=%q", another(v)) // storing what is already there changes nothing
 			}
 			for _, w := range words {
 				add(false, w, "=%q", w)
@@ -585,4 +607,18 @@ func refText(m map[string]any) string {
 		return "the second " + s
 	}
 	return fmt.Sprintf("%s #%v", s, m["i"])
+}
+
+// another returns a different text of the same form: another mailbox, the next number.
+func another(v string) string {
+	last := len(v) - 1
+	switch at := strings.IndexByte(v, '@'); {
+	case at > 0:
+		return v[:at] + "2" + v[at:]
+	case v[last] == '9':
+		return v[:last] + "8"
+	case v[last] >= '0' && v[last] < '9':
+		return v[:last] + string(v[last]+1)
+	}
+	return v + " 2"
 }

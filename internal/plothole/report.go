@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -53,6 +54,10 @@ type rOut struct {
 	Changed bool                       `json:"changed"`
 	Cover   string                     `json:"cover"`
 	Rows    []string                   `json:"rows"`
+	Fault   string                     `json:"fault"`
+	Cond    string                     `json:"cond"`
+	Then    string                     `json:"then"`
+	Expect  []string                   `json:"expect"`
 }
 
 type results struct {
@@ -66,6 +71,9 @@ type results struct {
 	reachCut  int // reachable states not expanded because they were at the depth limit
 	races     []*rOut
 	idems     []*rOut
+	faults    []*rOut
+	guards    []*rOut
+	faultRuns int
 	covers    map[string]*rOut
 	coverErrs map[string]string
 	raceRuns  int
@@ -84,6 +92,10 @@ type Report struct {
 	RaceStats     ReportRaceStats      `json:"race_stats"`
 	Races         []ReportRace         `json:"races"`
 	Idempotency   []ReportIdempotency  `json:"idempotency,omitempty"`
+	Faults        []ReportFault        `json:"faults,omitempty"`
+	FaultRuns     int                  `json:"fault_runs,omitempty"`
+	Guards        []ReportGuard        `json:"guards,omitempty"`
+	Entrypoints   int                  `json:"entrypoints,omitempty"` // checked, in the guards report
 	Holds         []ReportHold         `json:"holds"`
 	Covers        []ReportCover        `json:"covers,omitempty"`
 	Coverage      []ReportCoverage     `json:"coverage"`
@@ -192,6 +204,28 @@ type ReportRace struct {
 	Rows       []string                   `json:"rows"`
 }
 
+// ReportFault is a call that works, repeated with one statement failing.
+type ReportFault struct {
+	Entry string `json:"entry"`
+	// Kind: invariant (a rule is broken only then), partial (returns an error, but part of the
+	// writes stayed), saved (returns an error although everything was saved), swallowed (returns
+	// success although the result is not the one it reaches when nothing fails)
+	Kind       string                     `json:"kind"`
+	Violations []string                   `json:"violations,omitempty"`
+	Statement  string                     `json:"statement"`
+	Also       []string                   `json:"also,omitempty"` // other statements whose failure ends the same way
+	At         int                        `json:"at"`
+	Seed       string                     `json:"seed"`
+	Trace      []string                   `json:"trace,omitempty"`
+	Args       string                     `json:"args"`
+	Ctx        map[string]json.RawMessage `json:"ctx,omitempty"`
+	Ran        []string                   `json:"ran,omitempty"`
+	Err        string                     `json:"err,omitempty"`
+	Pre        string                     `json:"pre"`
+	Post       string                     `json:"post"`
+	Missing    []string                   `json:"missing,omitempty"` // rows the call leaves when nothing fails
+}
+
 type ReportIdempotency struct {
 	Entry        string                     `json:"entry"`
 	Seed         string                     `json:"seed"`
@@ -275,6 +309,13 @@ func (r *Report) EvaluatePolicy(p PolicyCfg) {
 			addReason("race: " + rc.Invariant)
 		}
 	}
+	for _, f := range r.Faults {
+		for _, v := range f.Violations {
+			if want["fault"] && !ignored[v] {
+				addReason("violation when a statement fails: " + v)
+			}
+		}
+	}
 	if len(r.Idempotency) > 0 && want["idempotency"] {
 		for _, id := range r.Idempotency {
 			if !id.StateChanged && len(id.Violations) > 0 {
@@ -346,6 +387,12 @@ func loadResults(path string) (*results, error) {
 		case "race":
 			oo := o
 			r.races = append(r.races, &oo)
+		case "guard":
+			oo := o
+			r.guards = append(r.guards, &oo)
+		case "fault":
+			oo := o
+			r.faults = append(r.faults, &oo)
 		case "idempotency":
 			oo := o
 			r.idems = append(r.idems, &oo)
@@ -374,6 +421,7 @@ func loadResults(path string) (*results, error) {
 			r.reachExp = num(o.Stats, "reach_expanded")
 			r.reachQ = num(o.Stats, "reach_queued")
 			r.reachCut = num(o.Stats, "reach_depth_cut")
+			r.faultRuns = num(o.Stats, "fault_runs")
 			r.raceRuns = num(o.Stats, "race_runs")
 			r.raceSt = num(o.Stats, "race_states")
 			r.partial, _ = o.Stats["partial"].(bool)
@@ -600,22 +648,7 @@ func buildReportWithCovers(invs []*Invariant, covers []*Cover, sp *SeedSpace, se
 		}
 	}
 
-	focus := map[string]map[string]bool{}
-	for _, ct := range sp.Tables {
-		f := map[string]bool{}
-		for _, c := range ct.Vars {
-			if isTimeCol(c) {
-				f[c.Name+"?"] = true
-			} else {
-				f[c.Name] = true
-			}
-		}
-		if ct.FKCol != nil {
-			f[ct.FKCol.Name] = true
-		}
-		focus[ct.T.Name] = f
-	}
-
+	focus := focusColumns(sp)
 	isReach := func(o *rOut) bool { n := r.nodes[o.From]; return n != nil && n.Reach }
 	for _, v := range r.viols {
 		for _, vv := range v.Viol {
@@ -851,6 +884,8 @@ func buildReportWithCovers(invs []*Invariant, covers []*Cover, sp *SeedSpace, se
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("idempotency: %d retries of %s hit the per-call timeout and were not judged", es.idemTimeouts[e], e))
 	}
 
+	rep.Faults = r.reportFaults(actions, focus)
+	rep.FaultRuns = r.faultRuns
 	if len(r.idems) > 0 {
 		for _, x := range r.idems {
 			if x.Action < 0 || x.Action >= len(actions) {
@@ -902,6 +937,15 @@ func buildReportWithCovers(invs []*Invariant, covers []*Cover, sp *SeedSpace, se
 	uk := rep.addUnwired(h)
 
 	rep.Holds = evaluateHolds(preserved, covers, rep.Covers, h, uk, es, r.partial)
+	for i := range rep.Holds {
+		for _, f := range rep.Faults {
+			if hd := &rep.Holds[i]; slices.Contains(f.Violations, hd.Invariant) {
+				hd.Strength = "weak"
+				hd.Reasons = append(hd.Reasons, "it breaks when a statement fails (see above)")
+				break
+			}
+		}
+	}
 	rep.Coverage = buildCoverage(h.entries, actions, r.stats, es)
 
 	for _, ig := range policy.Ignore {
@@ -1052,6 +1096,8 @@ func FormatText(w io.Writer, r *Report) error {
 		fmt.Fprintln(w)
 	}
 
+	formatFaults(w, r)
+
 	if len(r.Idempotency) > 0 {
 		for _, id := range r.Idempotency {
 			var reasons []string
@@ -1112,12 +1158,33 @@ func parseViewRow(s string) viewRow {
 	return r
 }
 
+// focusColumns are the columns the search tells states apart by, per table.
+func focusColumns(sp *SeedSpace) map[string]map[string]bool {
+	focus := map[string]map[string]bool{}
+	for _, ct := range sp.Tables {
+		f := map[string]bool{}
+		for _, c := range ct.Vars {
+			if isTimeCol(c) {
+				f[c.Name+"?"] = true
+			} else {
+				f[c.Name] = true
+			}
+		}
+		if ct.FKCol != nil {
+			f[ct.FKCol.Name] = true
+		}
+		focus[ct.T.Name] = f
+	}
+	return focus
+}
+
 // stateView prints the focus columns (those the invariants enumerate) of pre, and of post the
 // focus columns plus every column that differs from the matching pre row (marked *).
 func stateView(pre, post []string, focus map[string]map[string]bool) (string, string) {
 	if len(pre) == 0 && len(post) == 0 {
 		return "(empty)", "(empty)"
 	}
+	pre, post, same := dropUntouched(pre, post)
 	byTable := map[string][]viewRow{}
 	var preOut []string
 	for _, s := range pre {
@@ -1159,7 +1226,46 @@ func stateView(pre, post []string, focus map[string]map[string]bool) (string, st
 		}
 		postOut = append(postOut, r.table+"("+strings.Join(kv, " ")+r.mult+")")
 	}
+	if same != "" {
+		preOut = append(preOut, same)
+	}
 	return strings.Join(preOut, " "), strings.Join(postOut, " ")
+}
+
+// dropUntouched leaves out, of a state with many rows, the tables that are the same on both sides,
+// and returns their names. In a large schema they would hide what happened.
+func dropUntouched(pre, post []string) ([]string, []string, string) {
+	if len(pre) <= 6 || len(post) == 0 {
+		return pre, post, ""
+	}
+	rows := map[string][2][]string{}
+	for i, side := range [][]string{pre, post} {
+		for _, s := range side {
+			t := parseViewRow(s).table
+			r := rows[t]
+			r[i] = append(r[i], s)
+			rows[t] = r
+		}
+	}
+	var same []string
+	for t, r := range rows {
+		if slices.Equal(r[0], r[1]) {
+			same = append(same, t)
+		}
+	}
+	if len(same) == 0 || len(same) == len(rows) {
+		return pre, post, ""
+	}
+	sort.Strings(same)
+	keep := func(side []string) (out []string) {
+		for _, s := range side {
+			if !slices.Contains(same, parseViewRow(s).table) {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return keep(pre), keep(post), "[the same before and after: " + strings.Join(same, ", ") + "]"
 }
 
 // probeResults turns the per-action statistics of a probe run into what synthesis learns from.
@@ -1194,6 +1300,16 @@ func (r *results) probeResults(n int) []probeRes {
 		})
 		out[i] = probeRes{runs: num(st, "runs"), wrote: num(st, "ok_wrote"), noSQL: num(st, "no_sql"), maxRan: num(st, "max_ran"), slow: num(st, "slow") > 0}
 		out[i].ok = out[i].runs - bad
+		out[i].deepErr, _ = st["deep_err"].(string)
+		ids, _ := st["deep"].([]any)
+		for _, id := range ids {
+			if f, ok := id.(float64); ok {
+				out[i].deep = append(out[i].deep, int(f))
+			}
+		}
+		if m, ok := st["missing"].(map[string]any); ok && out[i].runs == 0 {
+			out[i].missing = m
+		}
 		for _, e := range errs {
 			out[i].errs = append(out[i].errs, e.msg)
 		}

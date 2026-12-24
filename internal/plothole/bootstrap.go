@@ -9,13 +9,16 @@ import (
 )
 
 // Bootstrap builds the smallest useful start when no hand-shaped pre-state exists: two rows in
-// every reference table, those no checked entrypoint inserts into (tenants, users, catalogs), and
-// nothing else, so everything the entrypoints create still has to be created by them.
+// every reference table (tenants, users, catalogs), and nothing else. A reference table is one no
+// invariant looks at, or one no checked entrypoint inserts into: the rows the invariants judge
+// still have to be created by the code.
 //
 // It goes parent tables first and lets the database judge each row. A row it refuses is retried
 // with other shapes (dates and numbers in ascending order, optional columns filled); a table that
-// takes none stays empty, and so do the tables that need it.
-func (g *SeedGen) Bootstrap(db *sql.DB, inserted map[string]bool) (Seed, []string, error) {
+// takes none stays empty, and so do the tables that need it. The first row of each table is as
+// complete as the database and the invariants allow, the second as bare: "an approved installer"
+// and "one who just signed up" are different customers of the same code.
+func (g *SeedGen) Bootstrap(db *sql.DB, created map[string]bool) (Seed, []string, error) {
 	seed := Seed{Name: "reference rows", Initial: true}
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
@@ -24,6 +27,15 @@ func (g *SeedGen) Bootstrap(db *sql.DB, inserted map[string]bool) (Seed, []strin
 	}
 	defer conn.Close()
 	if !g.isPG() {
+		// Generate leaves the rows it hung its candidates on; they would vouch for rows that then
+		// reach the harness without them
+		for _, name := range g.S.Order {
+			if !g.S.Tables[name].View {
+				if _, err := conn.ExecContext(ctx, fmt.Sprintf("DELETE FROM main.%q", name)); err != nil {
+					return seed, nil, err
+				}
+			}
+		}
 		if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
 			return seed, nil, err
 		}
@@ -32,6 +44,25 @@ func (g *SeedGen) Bootstrap(db *sql.DB, inserted map[string]bool) (Seed, []strin
 		return seed, nil, err
 	}
 	defer conn.ExecContext(ctx, "ROLLBACK")
+	// broken lists the invariants the rows so far violate, for the ones that can be asked
+	broken := func() map[string]bool {
+		out := map[string]bool{}
+		for _, inv := range g.Invs {
+			if _, err := conn.ExecContext(ctx, "SAVEPOINT inv"); err != nil {
+				return out
+			}
+			if rows, err := conn.QueryContext(ctx, inv.SQL); err == nil {
+				if rows.Next() {
+					out[inv.Name] = true
+				}
+				rows.Close()
+			}
+			conn.ExecContext(ctx, "ROLLBACK TO SAVEPOINT inv")
+			conn.ExecContext(ctx, "RELEASE SAVEPOINT inv")
+		}
+		return out
+	}
+	was, strict := broken(), true
 	accepts := func(stmt string) error {
 		if _, err := conn.ExecContext(ctx, "SAVEPOINT boot"); err != nil {
 			return err
@@ -39,6 +70,13 @@ func (g *SeedGen) Bootstrap(db *sql.DB, inserted map[string]bool) (Seed, []strin
 		_, err := conn.ExecContext(ctx, stmt)
 		if err == nil && g.isPG() {
 			_, err = conn.ExecContext(ctx, "SET CONSTRAINTS ALL IMMEDIATE")
+		}
+		if err == nil && strict {
+			for name := range broken() {
+				if !was[name] {
+					err = fmt.Errorf("breaks %s", name)
+				}
+			}
 		}
 		if err != nil {
 			conn.ExecContext(ctx, "ROLLBACK TO SAVEPOINT boot")
@@ -50,22 +88,50 @@ func (g *SeedGen) Bootstrap(db *sql.DB, inserted map[string]bool) (Seed, []strin
 	var filled []string
 	for _, name := range g.S.TopoOrder() {
 		t := g.S.Tables[name]
-		if inserted[name] {
+		if created[name] {
 			continue
 		}
 		ok := false
-		for k := 1; k <= 2; k++ {
-			for _, vals := range g.rowShapes(t, k) {
-				stmt := rb.insert(t, k, k, vals)
-				if accepts(stmt) == nil {
-					seed.Stmts = append(seed.Stmts, stmt)
-					ok = true
-					break
+		fill := func() {
+			for k := 1; k <= 2; k++ {
+				for _, vals := range g.rowShapes(t, k) {
+					stmt := rb.insert(t, k, k, vals)
+					if accepts(stmt) == nil {
+						seed.Stmts = append(seed.Stmts, stmt)
+						ok = true
+						break
+					}
 				}
 			}
 		}
+		if fill(); !ok && strict {
+			// "a tenant has three members" refuses every first tenant. The other invariants still
+			// need one; this one is reported as broken from the start.
+			strict = false
+			fill()
+			strict, was = true, broken()
+		}
 		if ok {
 			filled = append(filled, name)
+		}
+	}
+	// tables that point at each other: the first row gets its optional references now that the
+	// rows they need exist
+	for _, name := range filled {
+		t := g.S.Tables[name]
+		pks := t.PKCols()
+		if len(pks) != 1 {
+			continue
+		}
+		for _, c := range t.Columns {
+			if c.FKTable == "" || c.NotNull || c.PK || c.FKTable == name {
+				continue
+			}
+			stmt := fmt.Sprintf("UPDATE %s SET %s = %s WHERE %s = %s AND %s IS NULL", pgQuoteIdent(name), pgQuoteIdent(c.Name),
+				rb.refValue(c.FKTable, c.FKColumn, 1, 0), pgQuoteIdent(pks[0].Name), g.colPKValue(t, pks[0], 1), pgQuoteIdent(c.Name))
+			if accepts(stmt) == nil {
+				seed.Stmts = append(seed.Stmts, stmt)
+			}
 		}
 	}
 	return seed, filled, nil
@@ -126,6 +192,15 @@ func (g *SeedGen) rowShapes(t *Table, k int) []map[string]string {
 		}
 	}
 	shapes := []map[string]string{nil, ascending}
+	if k == 1 {
+		var own []*Column
+		for _, c := range optional {
+			if c.FKTable == "" {
+				own = append(own, c)
+			}
+		}
+		shapes = []map[string]string{with(optional...), with(own...), nil, ascending}
+	}
 	for i, c := range optional {
 		if i < 6 {
 			shapes = append(shapes, with(c)) // "exactly one of these is set"
@@ -145,7 +220,11 @@ func (g *SeedGen) rowShapes(t *Table, k int) []map[string]string {
 
 // addBootstrap puts the bootstrap state first when Generate found no initial state.
 func (g *SeedGen) addBootstrap(db *sql.DB, seeds []Seed, sp *SeedSpace) ([]Seed, error) {
-	seed, filled, err := g.Bootstrap(db, g.Inserted)
+	created := map[string]bool{}
+	for _, ct := range sp.Tables {
+		created[ct.T.Name] = g.Inserted[ct.T.Name]
+	}
+	seed, filled, err := g.Bootstrap(db, created)
 	if err != nil {
 		return nil, fmt.Errorf("reference rows: %w", err)
 	}
@@ -163,7 +242,7 @@ func (g *SeedGen) addBootstrap(db *sql.DB, seeds []Seed, sp *SeedSpace) ([]Seed,
 func (sp *SeedSpace) bootstrapNote() string {
 	from := "an empty database"
 	if len(sp.Bootstrap) > 0 {
-		from = "two rows in each table no checked entrypoint inserts into (" + strings.Join(sp.Bootstrap, ", ") + ")"
+		from = "two rows in each table the invariants do not judge or no checked entrypoint inserts into (" + strings.Join(sp.Bootstrap, ", ") + ")"
 	}
 	why := "no combination of synthetic rows satisfied the schema and the invariants"
 	if sp.Refused != "" {

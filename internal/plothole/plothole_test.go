@@ -1190,7 +1190,7 @@ func (s *Service) Run(ctx context.Context, id int64) error { return s.st.Do(ctx,
 		t.Fatalf("Analyze: %v", err)
 	}
 	work := t.TempDir()
-	h, err := a.generate(work, a.Entries, "sqlite")
+	h, err := a.generate(work, a.Entries, "sqlite", false)
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -1275,7 +1275,7 @@ func TestConfigPhase4Checks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig(def): %v", err)
 	}
-	wantFailOn := []string{"reachable", "race", "partial", "idempotency"}
+	wantFailOn := []string{"reachable", "race", "partial", "idempotency", "fault"}
 	if !reflect.DeepEqual(defCfg.Policy.FailOn, wantFailOn) {
 		t.Fatalf("default FailOn = %v, want %v", defCfg.Policy.FailOn, wantFailOn)
 	}
@@ -1440,7 +1440,7 @@ func TestCodegenWiresClockToContext(t *testing.T) {
 		t.Fatalf("Analyze: %v", err)
 	}
 	work := t.TempDir()
-	h, err := a.generate(work, a.Entries, "sqlite")
+	h, err := a.generate(work, a.Entries, "sqlite", false)
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -1557,7 +1557,7 @@ func (s *Service) Close(ctx context.Context, id int64) error {
 	if !found.WritesTable("item") {
 		t.Fatalf("expected svc.Service.Close to write table item, writes=%v", found.Writes)
 	}
-	h, err := a.generate(t.TempDir(), []*Entry{found}, "sqlite")
+	h, err := a.generate(t.TempDir(), []*Entry{found}, "sqlite", false)
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -1649,7 +1649,7 @@ func Expire(ctx context.Context, conn *sql.DB, now time.Time) (int, error) {
 	if !found.WritesTable("policy") {
 		t.Fatalf("expected jobs.Expire to write policy")
 	}
-	h, err := a.generate(t.TempDir(), []*Entry{found}, "sqlite")
+	h, err := a.generate(t.TempDir(), []*Entry{found}, "sqlite", false)
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -1797,7 +1797,7 @@ func (s *Store) ExpireTx(ctx context.Context, id int64, reason string) error {
 	if !slices.Contains(consts, "reasonManual") || slices.Contains(consts, "markExpired") {
 		t.Fatalf("consts = %v, want the hand-written reasonManual and not the generated markExpired", consts)
 	}
-	h, err := a.generate(t.TempDir(), []*Entry{found}, "sqlite")
+	h, err := a.generate(t.TempDir(), []*Entry{found}, "sqlite", false)
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -2078,7 +2078,7 @@ func TestAnalyzeAndCodegenHTTPHandlers(t *testing.T) {
 	if upd.HTTP.BodyType == nil {
 		t.Fatalf("expected anonymous JSON body struct to be inferred for updateContacts through decode()")
 	}
-	h, err := a.generate(t.TempDir(), a.Entries, "sqlite")
+	h, err := a.generate(t.TempDir(), a.Entries, "sqlite", false)
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}

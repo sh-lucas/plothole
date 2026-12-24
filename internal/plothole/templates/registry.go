@@ -16,8 +16,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"runtime"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
@@ -320,8 +325,22 @@ type InputError struct{ err error }
 
 func (e InputError) Error() string { return "plothole input: " + e.err.Error() }
 
-func First[T any](v T, _ ...any) T { return v }
-func Ptr[T any](v T) *T            { return &v }
+// Refused holds, by constructor, why it could not build what an entrypoint needs.
+var Refused sync.Map
+
+// First builds a value with the first of the calls that does not fail.
+func First[T any](name string, calls ...func() (T, error)) (v T) {
+	for _, call := range calls {
+		var err error
+		if v, err = call(); err == nil {
+			Refused.Delete(name)
+			return v
+		}
+		Refused.Store(name, err.Error())
+	}
+	return v
+}
+func Ptr[T any](v T) *T { return &v }
 
 // ---- input decoding (by Go field name, unexported fields included) ----
 
@@ -446,4 +465,71 @@ func Assign(dst reflect.Value, src any) error {
 		dst.SetFloat(f)
 	}
 	return nil
+}
+
+// ---- rules that can be switched off (plothole guards) ----
+
+type offRule struct {
+	id       int
+	from, to string
+}
+
+var switchedOff atomic.Pointer[offRule]
+
+// Tracking makes Guard and SQL remember, by goroutine, what a call tripped.
+var Tracking atomic.Bool
+var tracks sync.Map // goroutine id -> *[]string
+
+// SwitchOff disables one rule for every call: the guard with that id, or a query by its text.
+func SwitchOff(id int, from, to string) { switchedOff.Store(&offRule{id, from, to}) }
+
+// Guard is the condition of an if that stops a call.
+func Guard(id int, cond bool) bool {
+	if !cond {
+		return false
+	}
+	if Tracking.Load() {
+		tripped("guard:" + strconv.Itoa(id))
+	}
+	off := switchedOff.Load()
+	return off == nil || off.id != id
+}
+
+// SQL is the text of a query.
+func SQL(q string) string {
+	if Tracking.Load() {
+		tripped("query:" + q)
+	}
+	if off := switchedOff.Load(); off != nil && off.from != "" && off.from == q {
+		return off.to
+	}
+	return q
+}
+
+func tripped(what string) {
+	if v, ok := tracks.Load(goid()); ok {
+		l := v.(*[]string)
+		if !slices.Contains(*l, what) {
+			*l = append(*l, what)
+		}
+	}
+}
+
+// Track runs f and returns what it tripped in this goroutine.
+func Track(f func()) []string {
+	var l []string
+	id := goid()
+	tracks.Store(id, &l)
+	defer tracks.Delete(id)
+	f()
+	return l
+}
+
+func goid() string {
+	var buf [40]byte
+	f := strings.Fields(string(buf[:runtime.Stack(buf[:], false)]))
+	if len(f) < 2 {
+		return ""
+	}
+	return f[1]
 }

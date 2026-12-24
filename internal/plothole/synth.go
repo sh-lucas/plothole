@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"go/types"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"reflect"
@@ -37,7 +38,8 @@ type candidate struct {
 	ctx   map[string]json.RawMessage
 	label string // the change that made it, for the report
 	risky bool
-	base  bool // comes from the static generator or the config
+	base  bool  // comes from the static generator or the config
+	near  []int // states where the arguments it was made from got the furthest
 }
 
 func (c *candidate) key() string {
@@ -54,7 +56,10 @@ type probeRes struct {
 	noSQL   int // failed before running any statement, so the database cannot matter
 	maxRan  int // most statements a failing run got through
 	slow    bool
-	errs    []string // most frequent first
+	errs    []string       // most frequent first
+	deep    []int          // states where it got the furthest
+	deepErr string         // and what it answered there
+	missing map[string]any // when nothing ran: the references no row answered, as table.column.index
 	repeats bool
 }
 
@@ -76,6 +81,7 @@ type synthEntry struct {
 	extras   []*candidate
 	grown    map[*candidate]bool // accepted arguments already used to build states
 	stuck    bool                // times out or panics on everything
+	given    bool                // the config lists its arguments
 }
 
 func (s *synthEntry) add(c *candidate) *candidate {
@@ -87,16 +93,19 @@ func (s *synthEntry) add(c *candidate) *candidate {
 	return c
 }
 
-// probeFunc runs actions from up to that many states and returns a result per action. grow holds
-// newly accepted arguments, which first build more states.
-type probeFunc func(grow, actions []planAction, states int, budget time.Duration) ([]probeRes, int, error)
+// probeFunc runs each action from the states in near and from width others, and returns a result
+// per action, cumulative over the calls. grow holds newly accepted arguments, which first build
+// more states.
+type probeFunc func(grow, actions []planAction, near [][]int, width []int, spread int, budget time.Duration) ([]probeRes, int, error)
 
 type synthesizer struct {
 	entries []*synthEntry
 	probe   probeFunc
-	limit   int // boundary variants kept per entrypoint
-	perSec  int // rough speed of the engine, to size the probes
+	limit   int    // boundary variants kept per entrypoint
+	slow    bool   // an engine that restores states over the network: fewer states per question
+	cut     string // why learning stopped early
 	until   time.Time
+	keep    time.Duration // of the time until then, what the boundary step may need
 	log     func(format string, args ...any)
 }
 
@@ -388,6 +397,50 @@ func (s *synthEntry) mutations(c *candidate, risky bool, errText string, limit i
 	return out
 }
 
+// withoutRefs replaces the references no row answers: with nothing, then with a made-up value.
+// What creates the first row of a table often mentions that table (an order's own number, an
+// optional parent), and would wait forever for a row only it can create.
+func (s *synthEntry) withoutRefs(c *candidate, missing map[string]any) []*candidate {
+	if len(missing) == 0 {
+		return nil
+	}
+	empty, made := c.args, c.args
+	var labels []string
+	for i, sp := range spots(s.shapes, c.args) {
+		m, ok := sp.v.(map[string]any)
+		if !ok || missing[fmt.Sprintf("%v.%v.%v", m["$id"], m["col"], m["i"])] == nil {
+			continue
+		}
+		var zero, some any = "", fmt.Sprintf("new%d", i+1)
+		if t := s.ig.schema.Tables[fmt.Sprint(m["$id"])]; t != nil {
+			if col := t.ByName[fmt.Sprint(m["col"])]; col != nil && col.IsNumeric() {
+				zero, some = json.Number("0"), json.Number("1")
+			} else if col != nil && col.IsUUID() {
+				some = fmt.Sprintf("00000000-9999-4000-8000-%012d", i+1)
+			}
+		}
+		if sp.sh.optional {
+			zero = nil
+		} else if sp.sh.wrap != "" {
+			zero = sp.sh.wrappedNil()
+		}
+		empty, made = withPath(empty, sp.path, zero), withPath(made, sp.path, sp.sh.wrapped(some))
+		labels = append(labels, sp.label)
+	}
+	var out []*candidate
+	if len(labels) > 0 {
+		for _, v := range []*candidate{
+			{args: empty, ctx: c.ctx, label: joinLabel(c, "no "+strings.Join(labels, ", "))},
+			{args: made, ctx: c.ctx, label: joinLabel(c, "made-up "+strings.Join(labels, ", "))},
+		} {
+			if s.add(v) != nil {
+				out = append(out, v)
+			}
+		}
+	}
+	return out
+}
+
 func joinLabel(c *candidate, l string) string {
 	if c.label == "" || c.label == "typed default" {
 		return strings.TrimSpace(l)
@@ -442,6 +495,9 @@ func errorWords(msg string) []string {
 	for _, m := range reQuoted.FindAllStringSubmatch(msg, -1) {
 		add(m[1])
 	}
+	for _, w := range rePathLike.FindAllString(msg, -1) { // "must be uploads/7/<file>"
+		add(rePlaceholder.ReplaceAllString(w, "a"))
+	}
 	if m := reOneOf.FindStringSubmatch(msg); m != nil {
 		for _, w := range reWord.FindAllString(m[1], -1) {
 			if w != "or" && w != "ou" {
@@ -487,8 +543,9 @@ func (s *synthEntry) action(c *candidate) planAction {
 }
 
 type probeJob struct {
-	s *synthEntry
-	c *candidate
+	s    *synthEntry
+	c    *candidate
+	wide bool // from many states even if it has near ones
 }
 
 // runProbe asks the harness about jobs. Arguments accepted since the last probe go along to build
@@ -507,18 +564,34 @@ func (y *synthesizer) runProbe(name string, jobs []probeJob) error {
 		return nil
 	}
 	left := time.Until(y.until)
-	budget := min(left, max(left/3, 4*time.Second))
-	most := 32
-	if name == "boundary" { // these start from arguments that already work: few states tell
-		most = 12
+	if name != "boundary" {
+		left -= y.keep
 	}
-	states := min(most, max(6, int(budget.Seconds()*float64(y.perSec)/2)/len(jobs)))
+	budget := left
+	// The best arguments so far are asked in many states: an order that can be paid is one state in
+	// hundreds. The counts do not depend on the clock, so the same code learns the same arguments;
+	// time only cuts the learning short, and then the report says so.
+	wide, few, extra, spread := 40, 8, 3, 120
+	if y.slow {
+		wide, few, extra, spread = 24, 6, 2, 48
+	}
+	if name == "boundary" { // these start from arguments that already work: few states tell
+		wide, few = 12, 12
+	}
+	width := make([]int, len(jobs))
+	near := make([][]int, len(jobs))
 	actions := make([]planAction, len(jobs))
 	for i, j := range jobs {
-		actions[i] = j.s.action(j.c)
+		actions[i], near[i], width[i] = j.s.action(j.c), []int{}, few
+		switch {
+		case j.wide:
+			width[i] = wide
+		case j.c.near != nil:
+			near[i], width[i] = j.c.near, extra
+		}
 	}
 	t0 := time.Now()
-	res, known, err := y.probe(grow, actions, states, budget)
+	res, known, err := y.probe(grow, actions, near, width, spread, budget)
 	if err != nil {
 		return err
 	}
@@ -527,16 +600,13 @@ func (y *synthesizer) runProbe(name string, jobs []probeJob) error {
 		j.s.learn(j.c, res[i])
 		runs += res[i].runs
 	}
-	if sec := time.Since(t0).Seconds(); sec > 0.3 && runs > 50 {
-		y.perSec = max(20, int(float64(runs)/sec))
-	}
 	ok := 0
 	for _, s := range y.entries {
 		if len(s.accepted) > 0 {
 			ok++
 		}
 	}
-	y.log("arguments: %s: %d candidates, %d runs from %d of %d states in %s; %d of %d entrypoints accept some", name, len(jobs), runs, states, known, time.Since(t0).Round(100*time.Millisecond), ok, len(y.entries))
+	y.log("arguments: %s: %d candidates, %d runs so far, %d states known, %s; %d of %d entrypoints accept some", name, len(jobs), runs, known, time.Since(t0).Round(100*time.Millisecond), ok, len(y.entries))
 	return nil
 }
 
@@ -576,8 +646,8 @@ func startSession(newRun func(plan, time.Duration) (*exec.Cmd, context.CancelFun
 	return &session{cmd: cmd, cancel: cancel, in: in, enc: json.NewEncoder(in), dec: json.NewDecoder(rd), out: rd}, nil
 }
 
-func (s *session) ask(grow, actions []planAction, states int, budget time.Duration) ([]probeRes, int, error) {
-	if err := s.enc.Encode(map[string]any{"grow": grow, "actions": actions, "states": states, "budget_ms": budget.Milliseconds()}); err != nil {
+func (s *session) ask(grow, actions []planAction, near [][]int, width []int, spread int, budget time.Duration) ([]probeRes, int, error) {
+	if err := s.enc.Encode(map[string]any{"grow": grow, "actions": actions, "near": near, "width": width, "spread": spread, "budget_ms": budget.Milliseconds()}); err != nil {
 		return nil, 0, s.died(err)
 	}
 	var ans struct {
@@ -631,7 +701,7 @@ func (s *synthEntry) learn(c *candidate, r probeRes) {
 		s.quiet = c
 	}
 	for _, msg := range r.errs {
-		sig := errSig(msg)
+		sig := c.errSig(msg)
 		if !s.sigs[sig] {
 			s.sigs[sig] = true
 			s.beam = append([]*candidate{c}, s.beam...)
@@ -646,19 +716,54 @@ func (s *synthEntry) learn(c *candidate, r probeRes) {
 
 var reDigits = regexp.MustCompile(`\d+`)
 
-// errSig is an error without what varies from call to call: numbers, ids and quoted values.
-func errSig(msg string) string {
+// errSig is an error without what varies from call to call: numbers, ids and the values that were
+// passed. "kind a needs an item" and "kind b needs an item" are the same refusal.
+func (c *candidate) errSig(msg string) string {
+	var vals []string
+	var walk func(v any)
+	walk = func(v any) {
+		switch v := v.(type) {
+		case string:
+			if len(v) > 2 {
+				vals = append(vals, v)
+			}
+		case []any:
+			for _, x := range v {
+				walk(x)
+			}
+		case map[string]any:
+			if v["$id"] == nil {
+				for _, x := range v {
+					walk(x)
+				}
+			}
+		}
+	}
+	walk(c.args)
+	sort.Slice(vals, func(i, j int) bool {
+		return len(vals[i]) > len(vals[j]) || len(vals[i]) == len(vals[j]) && vals[i] < vals[j]
+	})
+	for _, v := range vals {
+		msg = strings.ReplaceAll(msg, v, "#")
+	}
 	msg = reUUIDText.ReplaceAllString(msg, "#")
 	return reDigits.ReplaceAllString(msg, "#")
 }
 
+var rePathLike = regexp.MustCompile(`[\w.-]+(?:/(?:[\w.-]+|<\w+>|\{\w+\}))+`)
+var rePlaceholder = regexp.MustCompile(`<\w+>|\{\w+\}`)
 var reUUIDText = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
 
 // trimBeam keeps the candidates that got furthest into the code, newest first.
 func (s *synthEntry) trimBeam() {
-	sort.SliceStable(s.beam, func(i, j int) bool {
-		return s.res[s.beam[i].key()].maxRan > s.res[s.beam[j].key()].maxRan
-	})
+	reached := func(c *candidate) int {
+		r := s.res[c.key()]
+		if r.ok > 0 { // it completed: only what it stores is not new
+			return math.MaxInt
+		}
+		return r.maxRan
+	}
+	sort.SliceStable(s.beam, func(i, j int) bool { return reached(s.beam[i]) > reached(s.beam[j]) })
 	if len(s.beam) > synthBeam {
 		s.beam = s.beam[:synthBeam]
 	}
@@ -679,14 +784,18 @@ func (y *synthesizer) run() error {
 	var jobs []probeJob
 	for _, s := range y.entries {
 		for _, c := range s.static {
-			jobs = append(jobs, probeJob{s, c})
+			jobs = append(jobs, probeJob{s: s, c: c})
 		}
 	}
 	if err := y.runProbe("first guess", jobs); err != nil {
 		return err
 	}
 	idle := 0
-	for round := 1; round <= synthRounds && idle < 2 && !y.late(); round++ {
+	for round := 1; round <= synthRounds && idle < 2; round++ {
+		if y.until.Add(-y.keep).Before(time.Now()) {
+			y.cut = "learning arguments ran out of time while some entrypoints still refused everything"
+			break
+		}
 		jobs = nil
 		before := y.progress()
 		open := 0
@@ -695,11 +804,16 @@ func (y *synthesizer) run() error {
 				continue
 			}
 			open++
-			s.trimBeam()
-			if len(s.beam) == 0 { // nothing ran: the rows it refers to may exist by now
-				for _, c := range s.static {
-					jobs = append(jobs, probeJob{s, c})
+			for _, c := range s.static { // the rows these refer to may exist by now
+				if r := s.res[c.key()]; r.runs == 0 {
+					jobs = append(jobs, probeJob{s: s, c: c})
+					for _, m := range s.withoutRefs(c, r.missing) {
+						jobs = append(jobs, probeJob{s: s, c: m})
+					}
 				}
+			}
+			s.trimBeam()
+			if len(s.beam) == 0 {
 				continue
 			}
 			if s.allSlow() {
@@ -707,16 +821,18 @@ func (y *synthesizer) run() error {
 				continue
 			}
 			for _, c := range s.beam {
-				jobs = append(jobs, probeJob{s, c}) // states grow between rounds: ask again
+				jobs = append(jobs, probeJob{s: s, c: c, wide: true}) // states grow between rounds: ask again
 			}
 			per := synthPerEnt / len(s.beam)
 			for _, c := range s.beam {
-				msg := ""
-				if e := s.res[c.key()].errs; len(e) > 0 {
-					msg = e[0]
+				r := s.res[c.key()]
+				msg := r.deepErr
+				if msg == "" && len(r.errs) > 0 {
+					msg = r.errs[0]
 				}
 				for _, m := range s.mutations(c, false, msg, per) {
-					jobs = append(jobs, probeJob{s, m})
+					m.near = r.deep
+					jobs = append(jobs, probeJob{s: s, c: m})
 				}
 			}
 		}
@@ -740,12 +856,14 @@ func (y *synthesizer) run() error {
 				break
 			}
 			for _, m := range s.mutations(c, true, "", 3*y.limit/(i+1)) {
-				jobs = append(jobs, probeJob{s, m})
+				jobs = append(jobs, probeJob{s: s, c: m})
 				bound[s] = append(bound[s], m)
 			}
 		}
 	}
-	if len(jobs) > 0 && !y.late() {
+	if len(jobs) > 0 && y.late() {
+		y.cut = "learning arguments ran out of time before the boundary values were tried"
+	} else if len(jobs) > 0 {
 		if err := y.runProbe("boundary", jobs); err != nil {
 			return err
 		}
@@ -817,17 +935,24 @@ func (s *synthEntry) choose(bound []*candidate, limit int) {
 func (s *synthEntry) actions() []planAction {
 	var out []planAction
 	seen := map[string]bool{}
+	lead := map[string]bool{}
+	for i, c := range s.accepted {
+		if i < 3 {
+			lead[c.key()] = true
+		}
+	}
 	add := func(c *candidate, extra bool) {
 		if k := c.key(); !seen[k] {
 			seen[k] = true
 			a := s.action(c)
+			a.Lead = lead[k]
 			a.Extra = extra
 			out = append(out, a)
 		}
 	}
 	for _, c := range s.static {
 		r := s.res[c.key()]
-		if len(s.accepted) > 0 && r.runs > 0 && r.noSQL == r.runs {
+		if !s.given && !s.ig.clockEnabled && len(s.accepted) > 0 && r.runs > 0 && r.noSQL == r.runs && !r.slow {
 			continue
 		}
 		if !c.base && !r.accepted() {
@@ -895,8 +1020,8 @@ func (s *synthEntry) report() ReportArguments {
 	seen := map[string]bool{}
 	for _, c := range s.beam {
 		for _, e := range s.res[c.key()].errs {
-			if len(r.Errors) < 4 && !seen[errSig(e)] {
-				seen[errSig(e)] = true
+			if len(r.Errors) < 4 && !seen[c.errSig(e)] {
+				seen[c.errSig(e)] = true
 				r.Errors = append(r.Errors, e)
 			}
 		}

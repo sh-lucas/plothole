@@ -21,6 +21,7 @@ usage:
   plothole writers   [-c FILE] TABLE[.COLUMN]   who writes a table/column, with value and call site
   plothole seeds     [-c FILE]                  inspect the generated pre-state space
   plothole args      [-c FILE] [-entries RE]    which arguments each entrypoint accepts, and why it refuses the rest
+  plothole guards    [-c FILE] [-entries RE]    which rules of the code no invariant would miss
   plothole check     [-c FILE] [overrides]      check invariants by running the real code
 
 config:
@@ -49,7 +50,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	cmd := args[0]
 	switch cmd {
-	case "init", "entries", "writers", "seeds", "args", "check":
+	case "init", "entries", "writers", "seeds", "args", "guards", "check":
 	case "-h", "--help", "help":
 		fmt.Fprint(stderr, usage)
 		return 0
@@ -108,12 +109,17 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		work        *string
 		entriesRe   *string
 	)
-	if cmd == "args" || cmd == "check" {
+	if cmd == "args" || cmd == "guards" || cmd == "check" {
 		entriesRe = fs.String("entries", "", "override: regexp of entrypoints to include")
 	}
 	if cmd == "args" {
 		format = fs.String("format", "text", "output format (text or json)")
 		timeout = fs.Duration("timeout", time.Minute, "time budget for learning arguments")
+	}
+	if cmd == "guards" {
+		format = fs.String("format", "text", "output format (text or json)")
+		timeout = fs.Duration("timeout", 3*time.Minute, "time budget")
+		keep = fs.Bool("keep", false, "keep generated harness directory")
 	}
 	if cmd == "check" {
 		only = fs.String("only", "", "override: comma-separated invariant names to check")
@@ -147,7 +153,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return failErr(err)
 	}
 
-	if (cmd == "seeds" || cmd == "args" || cmd == "check") && cfg.Invariants == "" {
+	if (cmd == "seeds" || cmd == "args" || cmd == "guards" || cmd == "check") && cfg.Invariants == "" {
 		return failErr(fmt.Errorf("%s requires `invariants` in %s", cmd, cfg.Path))
 	}
 
@@ -186,6 +192,25 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if err := plothole.InspectSeedsWithOpts(stdout, a, cfg.CheckOpts()); err != nil {
 			return failErr(err)
 		}
+		return 0
+	case "guards":
+		opts := cfg.CheckOpts()
+		opts.Guards, opts.Verbose, opts.Stderr, opts.Timeout, opts.Keep = true, *verbose, stderr, *timeout, *keep
+		opts.NoLegal, opts.Faults = true, false
+		if *entriesRe != "" {
+			opts.Entries = *entriesRe
+		}
+		rep, err := plothole.RunCheck(a, opts)
+		if err != nil {
+			return failErr(err)
+		}
+		if *format == "json" {
+			if err := plothole.FormatJSON(stdout, rep); err != nil {
+				return failErr(err)
+			}
+			return 0
+		}
+		plothole.FormatGuards(stdout, rep, *verbose)
 		return 0
 	case "args":
 		opts := cfg.CheckOpts()

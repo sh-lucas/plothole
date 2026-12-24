@@ -623,13 +623,49 @@ func plotholeResolveJSON(raw json.RawMessage, nowStr string, fetch func(tab, col
 	return b, ok
 }
 
+// plotholeMissingRefs lists the $id references of args that no row answers, as table.column.index.
+func plotholeMissingRefs(rawArgs []json.RawMessage, fetch func(tab, col string) []any) []string {
+	var out []string
+	var walk func(any)
+	walk = func(x any) {
+		switch t := x.(type) {
+		case map[string]any:
+			if t["$id"] != nil {
+				one, _ := json.Marshal(t)
+				if _, ok := plotholeResolveJSON(one, "", fetch); !ok {
+					out = append(out, fmt.Sprintf("%v.%v.%v", t["$id"], t["col"], t["i"]))
+				}
+				return
+			}
+			for _, e := range t {
+				walk(e)
+			}
+		case []any:
+			for _, e := range t {
+				walk(e)
+			}
+		}
+	}
+	for _, raw := range rawArgs {
+		var v any
+		dec := json.NewDecoder(strings.NewReader(string(raw)))
+		dec.UseNumber()
+		if dec.Decode(&v) == nil {
+			walk(v)
+		}
+	}
+	return out
+}
+
+// plotholeResolveArgs resolves an action's arguments; when a reference has no row it returns
+// ok=false and which ones.
 func plotholeResolveArgs(rawArgs []json.RawMessage, nowStr string, fetch func(tab, col string) []any) ([]json.RawMessage, string, bool) {
 	args := make([]json.RawMessage, len(rawArgs))
 	argStr := make([]string, len(rawArgs))
 	for i, a := range rawArgs {
 		r, ok := plotholeResolveJSON(a, nowStr, fetch)
 		if !ok {
-			return nil, "", false
+			return nil, strings.Join(plotholeMissingRefs(rawArgs, fetch), " "), false
 		}
 		args[i] = r
 		argStr[i] = string(r)

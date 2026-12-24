@@ -33,6 +33,7 @@ type codeGen struct {
 	stubs          map[string]string       // interface -> its generated stub
 	standIns       map[string][]string     // entry key -> stubs behind its receiver
 	provides       map[string]string       // provider key -> helper that builds it in this package
+	full           bool                    // settings get plausible values instead of zero ones
 }
 
 func newCodeGen(a *Analysis, pkg *types.Package) *codeGen {
@@ -345,13 +346,16 @@ func (g *codeGen) resolve(t types.Type, depth int) (res, bool) {
 	}
 	g.stack[key] = true
 	defer delete(g.stack, key)
+	if s := g.setting(t); g.full && s != "" {
+		return res{expr: s, nonzero: true}, true
+	}
 	switch u := t.Underlying().(type) {
 	case *types.Interface:
 		if isError(t) {
 			return res{expr: "nil"}, true
 		}
-		if isNamedT(t, "io", "Reader") { // a source of random bytes: one that never ends
-			return res{expr: g.alias("crypto/rand", "rand") + ".Reader", nonzero: true}, true
+		if isNamedT(t, "io", "Reader") { // a source of random bytes, or a body to read to its end
+			return res{expr: g.alias("io", "io") + ".LimitReader(" + g.alias("crypto/rand", "rand") + ".Reader, 1<<16)", nonzero: true}, true
 		}
 		if dbT := g.sqlDBType(); dbT != nil && types.Implements(dbT, u) && u.NumMethods() > 0 {
 			return res{expr: "db", db: true, nonzero: true}, true
@@ -379,8 +383,12 @@ func (g *codeGen) resolve(t types.Type, depth int) (res, bool) {
 		}
 		if other := g.beingBuilt(u); other != "" {
 			// two services that hold each other are joined after construction in production
-			g.notes = append(g.notes, fmt.Sprintf("%s is nil inside %s: the two need each other (define PlotholeNew%s to join them)", types.TypeString(t, func(p *types.Package) string { return p.Name() }), other, other))
-			return res{expr: "nil"}, true
+			short := types.TypeString(t, func(p *types.Package) string { return p.Name() })
+			note := fmt.Sprintf("while building %s, a dependency that needs it back gets a nil %s (define PlotholeNew%s to join them)", other, short, other)
+			if !slices.Contains(g.notes, note) {
+				g.notes = append(g.notes, note)
+			}
+			return res{expr: "nil", standIns: []string{"nil " + short}}, true
 		}
 		if g.implementedWithDB(u) {
 			return res{expr: "nil", nils: []string{types.TypeString(t, func(p *types.Package) string { return p.Name() })}}, true
@@ -431,6 +439,52 @@ func (g *codeGen) resolve(t types.Type, depth int) (res, bool) {
 		return res{expr: g.typeStr(t) + "{}"}, true
 	}
 	return res{expr: "*new(" + g.typeStr(t) + ")"}, true
+}
+
+// setting is a plausible value for something a constructor may insist on: a secret long enough, a
+// limit above zero. Empty when t is not that kind of thing.
+func (g *codeGen) setting(t types.Type) string {
+	if isNamedT(t, "time", "Duration") {
+		return g.alias("time", "time") + ".Hour"
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		switch {
+		case u.Info()&types.IsString != 0:
+			return g.typeStr(t) + `("plothole-plothole-plothole-plothole")`
+		case u.Info()&types.IsNumeric != 0 && u.Info()&types.IsComplex == 0:
+			return g.typeStr(t) + "(100)"
+		}
+	case *types.Slice:
+		if b, ok := u.Elem().Underlying().(*types.Basic); ok && b.Kind() == types.Byte {
+			return g.typeStr(t) + `("plothole-plothole-plothole-plothole")`
+		}
+	}
+	return ""
+}
+
+// built is a component of the module made by its own constructor, for a field the literal of its
+// owner would leave nil: a rate limiter, a clock, a cache.
+func (g *codeGen) built(t types.Type, depth int) (res, bool) {
+	p, ok := types.Unalias(t).(*types.Pointer)
+	if !ok {
+		return res{}, false
+	}
+	n, ok := types.Unalias(p.Elem()).(*types.Named)
+	if !ok || n.Obj().Pkg() == nil || !strings.HasPrefix(n.Obj().Pkg().Path()+"/", g.a.P.ModulePath+"/") {
+		return res{}, false
+	}
+	key := types.TypeString(t, nil)
+	if g.stack[key] {
+		return res{}, false
+	}
+	g.stack[key] = true
+	defer delete(g.stack, key)
+	was := g.full
+	g.full = true
+	defer func() { g.full = was }()
+	r, ok := g.construct(n, true, depth)
+	return r, ok && len(r.nils) == 0
 }
 
 // implementers lists module and sqlc-generated types (value or pointer) implementing iface, safest first.
@@ -595,13 +649,35 @@ func (g *codeGen) construct(n *types.Named, wantPtr bool, depth int) (res, bool)
 		if !c.isOverride && !r.db && needsDB {
 			continue
 		}
-		call := g.qual(pkg)
-		if call != "" {
-			call += "."
+		name := g.qual(pkg)
+		if name != "" {
+			name += "."
 		}
-		call += c.f.Name() + "(" + strings.Join(args, ", ") + ")"
+		name += c.f.Name()
+		call := name + "(" + strings.Join(args, ", ") + ")"
 		if c.hasErr {
-			call = g.alias(g.regPath(), "plothole") + ".First(" + call + ")"
+			// it may refuse empty settings: offer it plausible ones then
+			tries := []string{call}
+			if !g.full {
+				g.full = true
+				var again []string
+				for i := range args {
+					pr, pok := g.resolve(sig.Params().At(i).Type(), depth+1)
+					if !pok {
+						break
+					}
+					again = append(again, pr.expr)
+				}
+				g.full = false
+				if full := name + "(" + strings.Join(again, ", ") + ")"; len(again) == len(args) && full != call {
+					tries = append(tries, full)
+				}
+			}
+			rt := g.typeStr(sig.Results().At(0).Type())
+			for i, t := range tries {
+				tries[i] = "func() (" + rt + ", error) { return " + t + " }"
+			}
+			call = fmt.Sprintf("%s.First(%q, %s)", g.alias(g.regPath(), "plothole"), pkg.Name()+"."+c.f.Name(), strings.Join(tries, ", "))
 		}
 		if wantPtr && !c.ptr {
 			call = g.alias(g.regPath(), "plothole") + ".Ptr(" + call + ")"
@@ -900,7 +976,11 @@ func (g *codeGen) literal(n *types.Named, depth int) (res, bool) {
 		if f.Embedded() && !f.Exported() && n.Obj().Pkg() != g.pkg {
 			continue
 		}
-		fr, ok := g.resolve(f.Type(), depth+1)
+		made, isMade := g.built(f.Type(), depth+1)
+		fr, ok := made, isMade
+		if !isMade {
+			fr, ok = g.resolve(f.Type(), depth+1)
+		}
 		if ok {
 			r.nils = append(r.nils, fr.nils...)
 			r.standIns = append(r.standIns, fr.standIns...)
@@ -909,7 +989,7 @@ func (g *codeGen) literal(n *types.Named, depth int) (res, bool) {
 			continue
 		}
 		ft := types.Unalias(f.Type())
-		fill := fr.db
+		fill := fr.db || isMade || g.full
 		switch ft.Underlying().(type) {
 		case *types.Interface, *types.Signature, *types.Map:
 			fill = true

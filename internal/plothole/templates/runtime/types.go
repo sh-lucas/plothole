@@ -24,6 +24,7 @@ type plotholeCover struct {
 
 type plotholeAction struct {
 	Extra       bool                       `json:"extra,omitempty"` // learned arguments: dropped once they prove redundant
+	Lead        bool                       `json:"lead,omitempty"`  // known to work: what a large search tries first
 	Entry       string                     `json:"entry"`
 	Args        []json.RawMessage          `json:"args"`
 	Ctx         map[string]json.RawMessage `json:"ctx,omitempty"`
@@ -46,6 +47,7 @@ type plotholePlan struct {
 	PGTemplateDB     string                          `json:"pg_template_db,omitempty"`
 	PGPrefix         string                          `json:"pg_prefix,omitempty"`
 	TopoTables       []string                        `json:"topo_tables,omitempty"`
+	Guards           bool                            `json:"guards,omitempty"` // switch off the rules of the code one by one instead of checking
 	TablePKs         map[string][]string             `json:"table_pks,omitempty"`
 	IntraTxRaces     bool                            `json:"intra_tx_races,omitempty"`
 	DisableRacePrune bool                            `json:"disable_race_prune,omitempty"`
@@ -60,6 +62,7 @@ type plotholePlan struct {
 	LogTables        []string                        `json:"log_tables"`
 	NumericBuckets   map[string]map[string][]float64 `json:"numeric_buckets,omitempty"`
 	Seeds            []plotholeSeed                  `json:"seeds"`
+	Faults           bool                            `json:"faults,omitempty"`
 	Session          bool                            `json:"session,omitempty"` // answer probe commands instead of checking
 	Actions          []plotholeAction                `json:"actions"`
 	Depth            int                             `json:"depth"`
@@ -107,6 +110,8 @@ type plotholeNode struct {
 	prio      int
 	dump      plotholeDumpData
 	bad       map[string]bool
+	facts     []int        // see plotholeRunner.factsOf
+	led       map[int]bool // actions the lead pass already ran from here
 }
 
 type plotholeOut struct {
@@ -132,25 +137,36 @@ type plotholeOut struct {
 	Changed  bool                       `json:"changed,omitempty"`
 	Cover    string                     `json:"cover,omitempty"`
 	Rows     []string                   `json:"rows,omitempty"`
+	Cond     string                     `json:"cond,omitempty"`   // guard: the condition of a query that was switched off
+	Then     string                     `json:"then,omitempty"`   // guard: the later call that broke the invariant
+	Fault    string                     `json:"fault,omitempty"`  // what a failing statement (the K-th) led to
+	Expect   []string                   `json:"expect,omitempty"` // the state the call reaches when nothing fails
 }
+
+func (o plotholeOut) done() bool { return o.Err == "" && o.Panic == "" && o.InfraErr == "" }
 
 type plotholeJob struct {
 	node   *plotholeNode
 	action int
+	fault  int // 1-based statement that fails; 0 for none
 }
 
 type plotholeJobResult struct {
 	out          plotholeOut
 	resolvedArgs []json.RawMessage
 	newDump      plotholeDumpData
+	sum          string // of newDump
 	newKey       string
 	newDBKey     string
 	pretty       []string
 	bad          map[string]bool
 	changed      bool
-	effect       bool // the call wrote at least one row
-	stmts        int  // statements it ran
+	effect       bool     // the call wrote at least one row
+	fired        []string // guards it tripped and queries it ran, when plan.Guards is on
+	stmts        int      // statements it ran
 	skipped      bool
+	missing      string // skipped because these references have no row
+	faulted      bool   // the statement chosen to fail was reached
 	yields       int
 	focus        string
 	root         string
@@ -198,6 +214,10 @@ type plotholeActStat struct {
 	IdemTimeouts                int // idempotency retries that hit the per-call deadline
 	Errs                        map[string]int
 	InfraErrs                   map[string]int
+	Missing                     map[string]int // references no row answered, in runs that could not start
+	Deep                        []int          // states where the failing runs got the furthest
+	DeepErr                     string         // and what one of them answered
+	OKBroken                    map[string]int // invariant -> runs of ReachOK from a state that already broke it
 }
 
 type plotholeAKey struct{}

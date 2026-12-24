@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -277,6 +278,13 @@ func (e *pgRunEnv) Cleanup() {
 		return
 	}
 	defer conn.Close(ctx)
+	// a CREATE DATABASE that was running when the harness was interrupted ends after it: look twice
+	e.dropAll(ctx, conn)
+	time.Sleep(200 * time.Millisecond)
+	e.dropAll(ctx, conn)
+}
+
+func (e *pgRunEnv) dropAll(ctx context.Context, conn *pgx.Conn) {
 	escaped := strings.ReplaceAll(e.Prefix, "_", `\_`) + `\_%`
 	rows, err := conn.Query(ctx, `SELECT datname FROM pg_catalog.pg_database WHERE datname LIKE $1 ESCAPE '\'`, escaped)
 	var dbs []string
@@ -470,6 +478,7 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 				SELECT con.oid,
 				       con.conname::text,
 				       CASE con.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END,
+				       CASE con.confupdtype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END,
 				       refc.relname,
 				       array_agg(a.attname::text ORDER BY u.ord),
 				       array_agg(ra.attname::text ORDER BY u.ord)
@@ -479,7 +488,7 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 				JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum
 				JOIN pg_catalog.pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = u.refattnum
 				WHERE con.conrelid = $1 AND con.contype = 'f'
-				GROUP BY con.oid, con.conname, con.confdeltype, refc.relname
+				GROUP BY con.oid, con.conname, con.confdeltype, con.confupdtype, refc.relname
 				ORDER BY con.oid`, d.oid)
 			if err != nil {
 				return nil, fmt.Errorf("introspect FKs of %s: %w", d.name, err)
@@ -487,13 +496,13 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 			fkIdx := 0
 			for fkr.Next() {
 				var conOID uint32
-				var conName, onDelete, refTable string
+				var conName, onDelete, onUpdate, refTable string
 				var cols, refCols []string
-				if err := fkr.Scan(&conOID, &conName, &onDelete, &refTable, &cols, &refCols); err != nil {
+				if err := fkr.Scan(&conOID, &conName, &onDelete, &onUpdate, &refTable, &cols, &refCols); err != nil {
 					fkr.Close()
 					return nil, err
 				}
-				fk := &FK{ID: fkIdx, Name: conName, OnDelete: onDelete, RefTable: strings.ToLower(refTable)}
+				fk := &FK{ID: fkIdx, Name: conName, OnDelete: onDelete, OnUpdate: onUpdate, RefTable: strings.ToLower(refTable)}
 				fkIdx++
 				for i := range cols {
 					fk.Cols = append(fk.Cols, strings.ToLower(cols[i]))

@@ -23,6 +23,8 @@ var commonRuntimeFiles = []string{
 	"probe.go",
 	"idem.go",
 	"race.go",
+	"faults.go",
+	"guards.go",
 }
 
 func backendRuntimeFile(engine string) string {

@@ -1,0 +1,4 @@
+version: 1
+module: .
+invariants: invariants.sql
+search: { reach_depth: 3, reach_states: 20, race_states: 0 }

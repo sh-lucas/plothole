@@ -11,14 +11,17 @@ import (
 	"log"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	zzplothole "__PLOTHOLE_MODULE__/zzplothole"
 )
 
 type plotholeRunner struct {
+	faultRuns        int
 	twins            map[int]int // extra action -> runs that ended like another action of its entrypoint, -1 once one did not
 	plan             *plotholePlan
 	env              *plotholeEnv
@@ -45,6 +48,10 @@ type plotholeRunner struct {
 	idemCandPerEntry map[string]int
 	covered          map[string]bool
 	coverErrs        map[string]string
+	factID           map[string]int
+	fired            map[string][]plotholeJob               // guard or query -> calls that got to it
+	leading          bool                                   // expand only runs Lead actions, and the states stay to be expanded
+	only             func(action int, n *plotholeNode) bool // restricts what expand runs
 }
 
 func newPlotholeStats(n int) []plotholeActStat {
@@ -52,6 +59,8 @@ func newPlotholeStats(n int) []plotholeActStat {
 	for i := range stats {
 		stats[i].Errs = map[string]int{}
 		stats[i].InfraErrs = map[string]int{}
+		stats[i].Missing = map[string]int{}
+		stats[i].OKBroken = map[string]int{}
 	}
 	return stats
 }
@@ -122,9 +131,17 @@ func TestPlothole(t *testing.T) {
 		r.runSession(t)
 		return
 	}
+	zzplothole.Tracking.Store(plan.Guards)
 	reachExpanded, reachQueued, reachDepthCut := r.runReachability()
+	if plan.Guards {
+		zzplothole.Tracking.Store(false)
+		r.runGuards()
+		r.emitSummary(reachExpanded, reachQueued, reachDepthCut, 0, 0)
+		return
+	}
 	r.emitCoverErrors()
 	r.runIdempotency()
+	r.faultRuns = r.runFaults()
 	r.runLegalPreStates()
 	raceRuns, raceStates := r.runRaces()
 	r.emitSummary(reachExpanded, reachQueued, reachDepthCut, raceRuns, raceStates)
@@ -356,6 +373,10 @@ func (r *plotholeRunner) loadSeeds(t *testing.T) {
 // arguments of the same entrypoint before the search stops spending runs on them.
 const plotholeTwinRuns = 40
 
+// noteTwins counts how often a learned argument ends exactly like an earlier one of its entrypoint
+// from the same state: same rows, down to the columns the search does not track. After
+// plotholeTwinRuns times it stops running. A refusal says nothing: another state may tell the two
+// apart.
 func (r *plotholeRunner) noteTwins(jobs []plotholeJob, results []plotholeJobResult) {
 	type at struct {
 		node  int
@@ -364,24 +385,25 @@ func (r *plotholeRunner) noteTwins(jobs []plotholeJob, results []plotholeJobResu
 	}
 	seen := map[at]bool{}
 	for i, res := range results {
-		a := r.plan.Actions[jobs[i].action]
-		if res.skipped || r.twins[jobs[i].action] < 0 {
+		act := jobs[i].action
+		a := r.plan.Actions[act]
+		if res.skipped || r.twins[act] < 0 || res.out.Err != "" || res.out.Panic != "" || res.out.InfraErr != "" {
 			continue
 		}
-		end := res.out.Err + res.out.Panic
-		if res.changed {
+		end := ""
+		if res.changed || res.effect {
 			if res.newKey == "" {
 				continue // the state was not measured
 			}
-			end += "|" + res.newKey
+			end = res.sum
 		}
 		k := at{jobs[i].node.ID, a.Entry, end}
 		switch {
 		case !a.Extra:
 		case len(res.out.Viol) > 0 || !seen[k]:
-			r.twins[jobs[i].action] = -1
+			r.twins[act] = -1
 		default:
-			r.twins[jobs[i].action]++
+			r.twins[act]++
 		}
 		seen[k] = true
 	}
@@ -393,14 +415,22 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 	var jobs []plotholeJob
 	var spans []jobSpan
 	for _, n := range frontier {
-		r.expanded[r.nodeKey[n]] = true
+		if !r.leading {
+			r.expanded[r.nodeKey[n]] = true
+		}
 		start := len(jobs)
 		for a := range r.plan.Actions {
 			if (r.plan.ClockActionIdx >= 0 && a == r.plan.ClockActionIdx) || r.plan.Actions[a].Entry == "plothole.AdvanceClock" {
 				continue
 			}
-			if r.twins[a] >= plotholeTwinRuns {
+			if r.twins[a] >= plotholeTwinRuns || r.only != nil && !r.only(a, n) || n.led[a] || r.leading && !r.plan.Actions[a].Lead {
 				continue
+			}
+			if r.leading {
+				if n.led == nil {
+					n.led = map[int]bool{}
+				}
+				n.led[a] = true
 			}
 			jobs = append(jobs, plotholeJob{node: n, action: a})
 		}
@@ -440,6 +470,9 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 						continue
 					}
 					results[i] = r.env.run(w+1, jobs[i], grow, pendingCovers)
+					if len(results[i].newDump) > 0 && len(r.plan.Actions[jobs[i].action].Args) > 0 {
+						results[i].sum = plotholeDumpSum(results[i].newDump)
+					}
 				}
 			}
 		}(w)
@@ -455,9 +488,15 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 	progress := map[int]bool{} // node ids whose runs failed in a new way
 	for i, res := range results {
 		if res.skipped {
+			for _, ref := range strings.Fields(res.missing) {
+				r.stats[jobs[i].action].Missing[ref]++
+			}
 			continue
 		}
 		j := jobs[i]
+		if len(res.fired) > 0 && j.node.Reach && len(j.node.bad) == 0 {
+			r.noteFired(j, res)
+		}
 		st := &r.stats[j.action]
 		st.Runs++
 		if res.out.InfraErr == "" && res.out.Panic == "" && res.out.Err == "" && res.effect {
@@ -468,6 +507,9 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 			// a call that succeeds without writing (an empty batch, a no-op) exercised nothing
 			if res.out.InfraErr == "" && res.out.Panic == "" && res.out.Err == "" && res.effect {
 				st.ReachOK++
+				for inv := range j.node.bad {
+					st.OKBroken[inv]++
+				}
 			}
 		}
 		if res.out.InfraErr != "" {
@@ -494,8 +536,11 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 			if res.stmts == 0 {
 				st.NoSQL++
 			}
-			if res.stmts > st.MaxRan {
-				st.MaxRan = res.stmts
+			if res.stmts > st.MaxRan || len(st.Deep) == 0 {
+				st.MaxRan, st.Deep, st.DeepErr = res.stmts, nil, res.out.Err
+			}
+			if res.stmts == st.MaxRan && len(st.Deep) < 3 {
+				st.Deep = append(st.Deep, j.node.ID)
 			}
 			if strings.HasPrefix(res.out.Err, "plothole: timeout:") {
 				st.Slow++
@@ -679,6 +724,9 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 // reachShare is phase 1's part of the time budget: what the later phases of this plan need stays
 // reserved, and a plan without them gives its share back to the search.
 func (r *plotholeRunner) reachShare() float64 {
+	if r.plan.Guards {
+		return 0.6
+	}
 	share := 1.0
 	if r.plan.RaceStates > 0 {
 		share -= 0.2
@@ -695,43 +743,91 @@ func (r *plotholeRunner) reachShare() float64 {
 	return share
 }
 
-// runReachability executes Phase 1: priority BFS from initial states.
+// runReachability executes Phase 1. Small spaces are searched breadth first until nothing is left.
+// When that cannot end in time, half of it goes to a lead pass: from each state only the calls
+// known to work, so the search gets deep (an order placed, matched, done, paid) before it gets
+// thorough. Either way the states that show something new come first.
 func (r *plotholeRunner) runReachability() (reachExpanded, reachQueued, reachDepthCut int) {
 	reachCap := r.plan.ReachStates
 	if reachCap <= 0 {
 		reachCap = 1000
 	}
-	var queues [3][]*plotholeNode
+	var queue, toLead []*plotholeNode
 	if r.plan.ReachDepth > 0 {
-		queues[0] = append(queues[0], r.initial...)
+		queue = append(queue, r.initial...)
 		for _, n := range r.initial {
 			r.seenRoot[n.root] = true
 		}
 	}
+	leads := 0
+	for _, a := range r.plan.Actions {
+		if a.Lead {
+			leads++
+		}
+	}
 	plotholePhase(r.plan, r.reachShare())
-	for reachExpanded < reachCap && !plotholeLate(r.plan) {
-		q := 0
-		for q < 3 && len(queues[q]) == 0 {
-			q++
-		}
-		if q == 3 {
-			break
-		}
-		n := min(len(queues[q]), 48, reachCap-reachExpanded)
-		batch := queues[q][:n]
-		queues[q] = queues[q][n:]
-		reachExpanded += len(batch)
-		fmt.Fprintf(os.Stderr, "plothole: reach: expanding %d states of priority %d (%d/%d expanded, %d known, queued %d/%d/%d)\n", len(batch), q, reachExpanded, reachCap, len(r.nodes), len(queues[0]), len(queues[1]), len(queues[2]))
-		for _, nn := range r.expand(batch, 0, true) {
-			if nn.Depth >= r.plan.ReachDepth {
+	begin := time.Now()
+	end := time.UnixMilli(plotholePhaseEnd.Load())
+	var shown, led []int
+	add := func(found []*plotholeNode) {
+		for _, n := range found {
+			if n.Depth >= r.plan.ReachDepth {
 				reachDepthCut++
 				continue
 			}
-			queues[nn.prio] = append(queues[nn.prio], nn)
+			queue = append(queue, n)
+			toLead = append(toLead, n)
 		}
 	}
-	reachQueued = len(queues[0]) + len(queues[1]) + len(queues[2])
-	return reachExpanded, reachQueued, reachDepthCut
+	var perState time.Duration
+	lead := func() {
+		stop := begin.Add(end.Sub(begin) / 2)
+		n0, steps := len(r.nodes), 0
+		for leads > 0 && len(toLead) > 0 && time.Now().Before(stop) && !plotholeLate(r.plan) && len(r.nodes) < 20000 {
+			batch := r.diverse(toLead, 2*r.workers, &led)
+			in := map[*plotholeNode]bool{}
+			for _, n := range batch {
+				in[n] = true
+			}
+			toLead = slices.DeleteFunc(toLead, func(n *plotholeNode) bool { return in[n] })
+			r.leading = true
+			add(r.expand(batch, 0, true))
+			r.leading = false
+			steps += len(batch)
+		}
+		if steps > 0 {
+			fmt.Fprintf(os.Stderr, "plothole: reach: lead pass from %d states with %d calls found %d states, %d different facts\n", steps, leads, len(r.nodes)-n0, len(r.factID))
+		}
+	}
+	for reachExpanded < reachCap && len(queue) > 0 && !plotholeLate(r.plan) {
+		most := 48
+		if perState > 0 && r.plan.DeadlineMS > 0 && time.Duration(len(queue))*perState > time.Until(end) {
+			lead()
+			most = max(r.workers, min(most, int(time.Until(end)/perState/4)))
+		}
+		low := queue[0].prio
+		for _, n := range queue {
+			low = min(low, n.prio)
+		}
+		var first []*plotholeNode
+		for _, n := range queue {
+			if n.prio == low {
+				first = append(first, n)
+			}
+		}
+		batch := r.diverse(first, min(most, reachCap-reachExpanded), &shown)
+		in := map[*plotholeNode]bool{}
+		for _, n := range batch {
+			in[n] = true
+		}
+		queue = slices.DeleteFunc(queue, func(n *plotholeNode) bool { return in[n] })
+		fmt.Fprintf(os.Stderr, "plothole: reach: expanding %d states of priority %d (%d/%d expanded, %d known, %d queued)\n", len(batch), low, reachExpanded, reachCap, len(r.nodes), len(queue))
+		reachExpanded += len(batch)
+		t0 := time.Now()
+		add(r.expand(batch, 0, true))
+		perState = time.Since(t0) / time.Duration(len(batch))
+	}
+	return reachExpanded, len(queue), reachDepthCut
 }
 
 // runLegalPreStates executes Phase 2: one step from every legal pre-state not already expanded.
@@ -753,12 +849,12 @@ func (r *plotholeRunner) runLegalPreStates() {
 }
 
 func (st *plotholeActStat) summary() map[string]any {
-	return map[string]any{"runs": st.Runs, "reach_runs": st.ReachRuns, "reach_ok": st.ReachOK, "ok_wrote": st.OKWrote, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "idem_timeouts": st.IdemTimeouts, "no_sql": st.NoSQL, "max_ran": st.MaxRan, "slow": st.Slow, "errs": st.Errs, "infra_errs": st.InfraErrs}
+	return map[string]any{"runs": st.Runs, "reach_runs": st.ReachRuns, "reach_ok": st.ReachOK, "ok_wrote": st.OKWrote, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "idem_timeouts": st.IdemTimeouts, "no_sql": st.NoSQL, "max_ran": st.MaxRan, "deep": st.Deep, "deep_err": st.DeepErr, "ok_broken": st.OKBroken, "slow": st.Slow, "errs": st.Errs, "infra_errs": st.InfraErrs, "missing": st.Missing}
 }
 
 func (r *plotholeRunner) emitSummary(reachExpanded, reachQueued, reachDepthCut, raceRuns, raceStates int) {
 	for i, st := range r.stats {
 		r.enc.Encode(plotholeOut{Type: "stat", Action: i, Stats: st.summary()})
 	}
-	r.enc.Encode(plotholeOut{Type: "done", Stats: map[string]any{"states": len(r.nodes), "viol_count": r.violCount, "reach_viol_count": r.reachViol, "reach_expanded": reachExpanded, "reach_queued": reachQueued, "reach_depth_cut": reachDepthCut, "race_runs": raceRuns, "race_states": raceStates, "partial": plotholePartial.Load()}})
+	r.enc.Encode(plotholeOut{Type: "done", Stats: map[string]any{"states": len(r.nodes), "viol_count": r.violCount, "reach_viol_count": r.reachViol, "reach_expanded": reachExpanded, "reach_queued": reachQueued, "reach_depth_cut": reachDepthCut, "fault_runs": r.faultRuns, "race_runs": raceRuns, "race_states": raceStates, "partial": plotholePartial.Load()}})
 }

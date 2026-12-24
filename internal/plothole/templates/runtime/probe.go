@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,8 +18,16 @@ import (
 type plotholeCmd struct {
 	Grow     []plotholeAction `json:"grow"`    // arguments accepted since the last command: they build states
 	Actions  []plotholeAction `json:"actions"` // arguments to try
-	States   int              `json:"states"`  // from how many states
+	Near     [][]int          `json:"near"`    // for each action, states to try it from first
+	Width    []int            `json:"width"`   // and from how many others
+	Spread   int              `json:"spread"`  // how many states grow
 	BudgetMS int64            `json:"budget_ms"`
+}
+
+// plotholeAsked is what an action answered so far, over all commands of a session.
+type plotholeAsked struct {
+	stat plotholeActStat
+	ran  map[int]bool // states it ran from
 }
 
 // runSession answers commands from stdin on file descriptor 3 until stdin closes. States live
@@ -34,7 +42,8 @@ func (r *plotholeRunner) runSession(t *testing.T) {
 	dec := json.NewDecoder(os.Stdin)
 	var anchors []plotholeAction
 	grown := map[int]int{} // node id -> how many anchors ran from it
-	sigGrown := map[string]int{}
+	var grownFacts []int   // fact -> grown states that show it
+	asked := map[string]*plotholeAsked{}
 	for {
 		var cmd plotholeCmd
 		if err := dec.Decode(&cmd); err != nil {
@@ -47,7 +56,7 @@ func (r *plotholeRunner) runSession(t *testing.T) {
 		plotholePhaseEnd.Store(0)
 		anchors = append(anchors, cmd.Grow...)
 		r.plan.DeadlineMS = start.UnixMilli() + cmd.BudgetMS/2
-		for len(anchors) > 0 && len(r.nodes) < 3000 && !plotholeLate(r.plan) {
+		for spread := 0; len(anchors) > 0 && len(r.nodes) < 6000 && spread < cmd.Spread && !plotholeLate(r.plan); {
 			var todo []*plotholeNode
 			for _, n := range r.nodes {
 				if n.Reach && len(n.bad) == 0 && grown[n.ID] < len(anchors) {
@@ -57,34 +66,21 @@ func (r *plotholeRunner) runSession(t *testing.T) {
 			if len(todo) == 0 {
 				break
 			}
-			sort.SliceStable(todo, func(i, j int) bool {
-				a, b := todo[i].shape(), todo[j].shape()
-				if sigGrown[a] != sigGrown[b] {
-					return sigGrown[a] < sigGrown[b]
-				}
-				return strings.Count(a, ":") > strings.Count(b, ":")
-			})
-			from := grown[todo[0].ID]
-			var batch []*plotholeNode
-			seen := map[string]bool{}
-			for _, n := range todo {
-				if s := n.shape(); grown[n.ID] == from && !seen[s] && len(batch) < 2*r.workers {
-					seen[s] = true
-					batch = append(batch, n)
-				}
-			}
+			batch := r.diverse(todo, 24, &grownFacts)
+			spread += len(batch)
+			from := grown[batch[0].ID]
+			same := batch[:0]
 			for _, n := range batch {
-				grown[n.ID] = len(anchors)
-				sigGrown[n.shape()]++
+				if grown[n.ID] == from {
+					same = append(same, n)
+					grown[n.ID] = len(anchors)
+				}
 			}
+			batch = same
 			r.probe(batch, anchors[from:])
 		}
 		r.plan.DeadlineMS = start.UnixMilli() + cmd.BudgetMS
-		r.probe(r.pickStates(cmd.States), cmd.Actions)
-		stats := make([]map[string]any, len(r.stats))
-		for i, st := range r.stats {
-			stats[i] = st.summary()
-		}
+		stats := r.ask(cmd, asked)
 		if err := reply.Encode(map[string]any{"stats": stats, "states": len(r.nodes)}); err != nil {
 			t.Fatal(err)
 		}
@@ -97,64 +93,128 @@ func (r *plotholeRunner) probe(from []*plotholeNode, actions []plotholeAction) {
 	r.expand(from, 0, true)
 }
 
-// shape is which tables of a state have rows and whether there is more than one: the part of a
-// state that decides which arguments can be resolved at all.
-func (n *plotholeNode) shape() string {
-	count := map[string]int{}
-	for _, row := range n.pretty {
-		t, rest, _ := strings.Cut(row, "(")
-		count[t]++
-		if strings.Contains(rest, "×2") {
-			count[t]++
+// ask runs each action of the command from the states it has not seen yet.
+func (r *plotholeRunner) ask(cmd plotholeCmd, asked map[string]*plotholeAsked) []map[string]any {
+	most := 0
+	for _, w := range cmd.Width {
+		most = max(most, w)
+	}
+	var live []*plotholeNode
+	for _, n := range r.nodes {
+		if n.Reach && len(n.bad) == 0 {
+			live = append(live, n)
 		}
 	}
-	keys := make([]string, 0, len(count))
-	for t, c := range count {
-		if c > 1 {
-			t += ":many"
-		} else {
-			t += ":one"
+	var seen []int
+	picked := r.diverse(live, most, &seen)
+	want := make([]map[int]bool, len(cmd.Actions))
+	mine := make([]*plotholeAsked, len(cmd.Actions))
+	used := map[int]bool{}
+	r.stats = newPlotholeStats(len(cmd.Actions))
+	for i, a := range cmd.Actions {
+		key, _ := json.Marshal(a)
+		if mine[i] = asked[string(key)]; mine[i] == nil {
+			mine[i] = &plotholeAsked{stat: r.stats[i], ran: map[int]bool{}}
+			asked[string(key)] = mine[i]
 		}
-		keys = append(keys, t)
-	}
-	sort.Strings(keys)
-	return strings.Join(keys, " ")
-}
-
-// pickStates returns up to n reachable states, as different from each other as possible: one per
-// shape, the ones with rows in most tables first, then a second one of each.
-func (r *plotholeRunner) pickStates(n int) []*plotholeNode {
-	groups := map[string][]*plotholeNode{}
-	var shapes []string
-	for _, nd := range r.nodes {
-		if !nd.Reach || len(nd.bad) > 0 {
-			continue
+		r.stats[i] = mine[i].stat
+		want[i] = map[int]bool{}
+		for _, id := range cmd.Near[i] {
+			want[i][id] = true
 		}
-		s := nd.shape()
-		if groups[s] == nil {
-			shapes = append(shapes, s)
+		for _, n := range picked[:min(len(picked), cmd.Width[i])] {
+			want[i][n.ID] = true
 		}
-		groups[s] = append(groups[s], nd)
+		for id := range want[i] {
+			if mine[i].ran[id] {
+				delete(want[i], id)
+			}
+			used[id] = true
+		}
 	}
-	sort.SliceStable(shapes, func(i, j int) bool {
-		return strings.Count(shapes[i], ":") > strings.Count(shapes[j], ":")
-	})
-	var out []*plotholeNode
-	if len(r.initial) > 0 && n > 1 {
-		out = append(out, r.initial[0])
+	var from []*plotholeNode
+	for _, n := range live {
+		if used[n.ID] {
+			from = append(from, n)
+		}
 	}
-	for round := 0; len(out) < n; round++ {
-		more := false
-		for _, s := range shapes {
-			if round < len(groups[s]) {
-				more = true
-				if nd := groups[s][round]; len(out) < n && (len(out) == 0 || nd != out[0]) {
-					out = append(out, nd)
-				}
+	r.plan.Actions = cmd.Actions
+	r.only = func(a int, n *plotholeNode) bool { return want[a][n.ID] }
+	r.expand(from, 0, true)
+	r.only = nil
+	stats := make([]map[string]any, len(r.stats))
+	for i := range r.stats {
+		mine[i].stat = r.stats[i]
+		if !plotholeLate(r.plan) {
+			for id := range want[i] {
+				mine[i].ran[id] = true
 			}
 		}
-		if !more {
-			break
+		stats[i] = r.stats[i].summary()
+	}
+	return stats
+}
+
+// factsOf numbers what a state shows: a table has rows, a column has a value, a whole row.
+func (r *plotholeRunner) factsOf(n *plotholeNode) []int {
+	if n.facts != nil || len(n.pretty) == 0 {
+		return n.facts
+	}
+	if r.factID == nil {
+		r.factID = map[string]int{}
+	}
+	add := func(s string) {
+		id, ok := r.factID[s]
+		if !ok {
+			id = len(r.factID)
+			r.factID[s] = id
+		}
+		if !slices.Contains(n.facts, id) {
+			n.facts = append(n.facts, id)
+		}
+	}
+	for _, row := range n.pretty {
+		t, rest, _ := strings.Cut(row, "(")
+		add(t)
+		add(row)
+		for _, kv := range strings.Fields(rest) {
+			add(t + "." + kv)
+		}
+	}
+	return n.facts
+}
+
+// diverse picks up to k states that together show as many different facts as possible: an order
+// that was paid comes before the tenth order that was not. seen counts, by fact, the states
+// already picked; pass the same one again to continue where the last pick stopped.
+func (r *plotholeRunner) diverse(from []*plotholeNode, k int, seen *[]int) []*plotholeNode {
+	taken := make([]bool, len(from))
+	var out []*plotholeNode
+	for _, n := range from {
+		r.factsOf(n)
+	}
+	for len(*seen) < len(r.factID) {
+		*seen = append(*seen, 0)
+	}
+	for len(out) < k && len(out) < len(from) {
+		best, score := -1, -1.0
+		for i, n := range from {
+			if taken[i] {
+				continue
+			}
+			s := 0.0
+			for _, f := range n.facts {
+				c := float64((*seen)[f] + 1)
+				s += 1 / (c * c)
+			}
+			if s > score {
+				best, score = i, s
+			}
+		}
+		taken[best] = true
+		out = append(out, from[best])
+		for _, f := range from[best].facts {
+			(*seen)[f]++
 		}
 	}
 	return out
