@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-//go:embed templates/registry.go templates/runtime/*.go
+//go:embed templates/registry.go templates/validate.go templates/runtime/*.go
 var harnessTemplatesFS embed.FS
 
 const harnessModulePlaceholder = "__PLOTHOLE_MODULE__"
@@ -61,6 +61,11 @@ func renderTemplateFile(embedPath, modulePath string) ([]byte, error) {
 
 func renderRegistryTemplate() ([]byte, error) {
 	return renderTemplateFile("templates/registry.go", "")
+}
+
+// renderValidateTemplate is the part of the registry that needs the target's validator module.
+func renderValidateTemplate() ([]byte, error) {
+	return renderTemplateFile("templates/validate.go", "")
 }
 
 func renderPlanGenFile(planFile string, pkgPaths []string) []byte {

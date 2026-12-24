@@ -142,7 +142,7 @@ type plotholeJobResult struct {
 	pretty       []string
 	bad          map[string]bool
 	changed      bool
-	wrote        bool // the call executed a write statement
+	effect       bool // the call wrote at least one row
 	skipped      bool
 	yields       int
 	focus        string

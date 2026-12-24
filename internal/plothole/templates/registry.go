@@ -30,6 +30,33 @@ var Entries = map[string]Entry{}
 // Register adds an entrypoint.
 func Register(key string, fn Entry) { Entries[key] = fn }
 
+// ProvideFn builds an implementation inside its own package.
+type ProvideFn func(ctx context.Context, db *sql.DB, pg any) any
+
+var providers = map[string]ProvideFn{}
+
+// RegisterProvider makes a type available to packages that cannot import it.
+func RegisterProvider(key string, fn ProvideFn) { providers[key] = fn }
+
+// Provide returns the implementation registered under key as a T.
+func Provide[T any](ctx context.Context, db *sql.DB, pg any, key string) T {
+	fn := providers[key]
+	if fn == nil {
+		panic("plothole: no provider registered for " + key)
+	}
+	return fn(ctx, db, pg).(T)
+}
+
+var validateFn func(v any) error
+
+// Validate applies the target's struct validation tags, when it uses a known validator.
+func Validate(v any) error {
+	if validateFn == nil {
+		return nil
+	}
+	return validateFn(v)
+}
+
 type ctxArgsKey struct{}
 
 // WithCtxArgs attaches action-level context values to ctx (read by generated RegisterCtx hooks

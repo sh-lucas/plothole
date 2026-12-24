@@ -366,13 +366,20 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 			ByName: map[string]*Column{},
 			View:   d.relkind == "v" || d.relkind == "m",
 		}
+		if t.View {
+			if err := conn.QueryRow(ctx, `SELECT pg_catalog.pg_get_viewdef($1::oid)`, d.oid).Scan(&t.ViewSQL); err != nil {
+				return nil, fmt.Errorf("introspect view %s: %w", d.name, err)
+			}
+		}
 		cr, err := conn.Query(ctx, `
 			SELECT a.attname,
 			       pg_catalog.format_type(a.atttypid, a.atttypmod),
 			       a.attnotnull,
 			       pg_catalog.pg_get_expr(ad.adbin, ad.adrelid),
 			       ty.typtype::text,
-			       a.atttypid
+			       a.atttypid,
+			       a.attidentity = 'a',
+			       a.attgenerated <> ''
 			FROM pg_catalog.pg_attribute a
 			JOIN pg_catalog.pg_type ty ON ty.oid = a.atttypid
 			LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
@@ -388,11 +395,13 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 			dflt    sql.NullString
 			typType string
 			typOID  uint32
+			always  bool
+			comp    bool
 		}
 		var craws []colRaw
 		for cr.Next() {
 			var r colRaw
-			if err := cr.Scan(&r.name, &r.fmtType, &r.notNull, &r.dflt, &r.typType, &r.typOID); err != nil {
+			if err := cr.Scan(&r.name, &r.fmtType, &r.notNull, &r.dflt, &r.typType, &r.typOID, &r.always, &r.comp); err != nil {
 				cr.Close()
 				return nil, err
 			}
@@ -409,6 +418,9 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 				Type:    strings.ToUpper(r.fmtType),
 				NotNull: r.notNull,
 				Default: r.dflt,
+
+				Always:   r.always,
+				Computed: r.comp,
 			}
 			if r.typType == "e" {
 				c.IsEnum = true
@@ -507,6 +519,7 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 					ckr.Close()
 					return nil, err
 				}
+				t.addCheckHints(def)
 				for _, cd := range parseCheckDomains(def) {
 					if c := t.ByName[cd.col]; c != nil && !c.IsEnum {
 						seen := map[string]bool{}

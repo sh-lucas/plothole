@@ -410,13 +410,13 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 		j := jobs[i]
 		st := &r.stats[j.action]
 		st.Runs++
-		if res.out.InfraErr == "" && res.out.Panic == "" && res.out.Err == "" && res.wrote {
+		if res.out.InfraErr == "" && res.out.Panic == "" && res.out.Err == "" && res.effect {
 			st.OKWrote++
 		}
 		if j.node.Reach {
 			st.ReachRuns++
 			// a call that succeeds without writing (an empty batch, a no-op) exercised nothing
-			if res.out.InfraErr == "" && res.out.Panic == "" && res.out.Err == "" && res.wrote {
+			if res.out.InfraErr == "" && res.out.Panic == "" && res.out.Err == "" && res.effect {
 				st.ReachOK++
 			}
 		}
@@ -615,6 +615,25 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 	return newFrontier
 }
 
+// reachShare is phase 1's part of the time budget: what the later phases of this plan need stays
+// reserved, and a plan without them gives its share back to the search.
+func (r *plotholeRunner) reachShare() float64 {
+	share := 1.0
+	if r.plan.RaceStates > 0 {
+		share -= 0.2
+	}
+	if len(r.legal) > 0 && !r.plan.NoLegal {
+		share -= 0.3
+	}
+	for _, a := range r.plan.Actions {
+		if a.Idempotent {
+			share -= 0.1
+			break
+		}
+	}
+	return share
+}
+
 // runReachability executes Phase 1: priority BFS from initial states.
 func (r *plotholeRunner) runReachability() (reachExpanded, reachQueued, reachDepthCut int) {
 	reachCap := r.plan.ReachStates
@@ -628,7 +647,7 @@ func (r *plotholeRunner) runReachability() (reachExpanded, reachQueued, reachDep
 			r.seenRoot[n.root] = true
 		}
 	}
-	plotholePhase(r.plan, 0.4)
+	plotholePhase(r.plan, r.reachShare())
 	for reachExpanded < reachCap && !plotholeLate(r.plan) {
 		q := 0
 		for q < 3 && len(queues[q]) == 0 {

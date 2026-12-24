@@ -38,6 +38,7 @@ type plotholeRec struct {
 	pre    map[string]bool
 	dirty  map[string]bool
 	wrote  bool
+	effect bool // a write statement changed at least one row (or its count is unknown)
 	openTx int
 	// interleaving: statements started outside a transaction by the marked (A) context are
 	// yield points; at the yieldAt-th one A pauses (closes paused) until resume is closed.
@@ -168,6 +169,22 @@ func (c *plotholeConn) note(q string) string {
 	return kind
 }
 
+// noteRows records whether a write statement touched any row: an UPDATE that matches nothing ran,
+// but exercised nothing.
+func (c *plotholeConn) noteRows(kind string, res driver.Result) {
+	if c.rec == nil || kind != "write" {
+		return
+	}
+	if res != nil {
+		if n, err := res.RowsAffected(); err == nil && n == 0 {
+			return
+		}
+	}
+	c.rec.mu.Lock()
+	c.rec.effect = true
+	c.rec.mu.Unlock()
+}
+
 func (c *plotholeConn) after(kind string) {
 	switch kind {
 	case "begin":
@@ -286,6 +303,7 @@ func (c *plotholeConn) ExecContext(ctx context.Context, q string, args []driver.
 	kind := c.note(q)
 	res, err := e.ExecContext(ctx, q, args)
 	if err == nil {
+		c.noteRows(kind, res)
 		c.after(kind)
 	}
 	return res, err
@@ -343,6 +361,14 @@ type plotholeRows struct {
 	done bool
 }
 
+func (r *plotholeRows) Next(dest []driver.Value) error {
+	err := r.Rows.Next(dest)
+	if err == nil {
+		r.c.noteRows(r.kind, nil) // a RETURNING row: something was written
+	}
+	return err
+}
+
 func (r *plotholeRows) Close() error {
 	err := r.Rows.Close()
 	if !r.done {
@@ -387,6 +413,7 @@ func (s *plotholeStmt) Exec(args []driver.Value) (driver.Result, error) {
 	kind := s.c.note(s.q)
 	r, err := s.s.Exec(args) //nolint
 	if err == nil {
+		s.c.noteRows(kind, r)
 		s.c.after(kind)
 	}
 	return r, err
@@ -416,6 +443,7 @@ func (s *plotholeStmt) ExecContext(ctx context.Context, args []driver.NamedValue
 		r, err = s.s.Exec(vals) //nolint
 	}
 	if err == nil {
+		s.c.noteRows(kind, r)
 		s.c.after(kind)
 	}
 	return r, err
@@ -704,14 +732,15 @@ func plotholeResolve(db *sql.DB, raw json.RawMessage, tablePKs map[string][]stri
 
 type plotholeEnv struct {
 	plotholeClock
-	mu          sync.Mutex
-	workers     map[int]*plotholeWorker
-	plan        *plotholePlan
-	dir         string
-	tmpl        []byte
-	tabs        []string
-	hasTriggers bool
-	hasSeq      bool
+	mu         sync.Mutex
+	workers    map[int]*plotholeWorker
+	plan       *plotholePlan
+	dir        string
+	tmpl       []byte
+	tabs       []string
+	trigDrop   string // drops every trigger
+	trigCreate string // and creates them again
+	hasSeq     bool
 }
 
 func (env *plotholeEnv) open(w int) (*sql.DB, string, *plotholeRec, error) {
@@ -801,7 +830,7 @@ func (env *plotholeEnv) reset(wk *plotholeWorker) error {
 	r.pre = map[string]bool{}
 	r.yieldN, r.yieldAt, r.paused, r.resume = 0, 0, nil, nil
 	r.dirty = map[string]bool{}
-	r.wrote = false
+	r.wrote, r.effect = false, false
 	r.openTx = 0
 	r.mu.Unlock()
 	if len(env.tabs) == 0 {
@@ -825,46 +854,36 @@ func (env *plotholeEnv) reset(wk *plotholeWorker) error {
 	for _, t := range plotholePreTables {
 		fmt.Fprintf(&b, "DELETE FROM pre.%q;", t)
 	}
-	passes := 1
-	if env.hasTriggers {
-		passes = 4
+	if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
+		return err
 	}
-	for pass := 0; pass < passes; pass++ {
-		if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(ctx, b.String()); err != nil {
-			conn.ExecContext(ctx, "ROLLBACK")
-			return err
-		}
-		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-			conn.ExecContext(ctx, "ROLLBACK")
-			return err
-		}
-		if !env.hasTriggers {
-			break
-		}
-		anyLeft := false
-		for _, t := range env.tabs {
-			var n int
-			if conn.QueryRowContext(ctx, fmt.Sprintf("SELECT EXISTS(SELECT 1 FROM %q)", t)).Scan(&n) == nil && n > 0 {
-				anyLeft = true
-				break
-			}
-		}
-		if !anyLeft {
-			break
-		}
+	if _, err := conn.ExecContext(ctx, env.withoutTriggers(b.String())); err != nil {
+		conn.ExecContext(ctx, "ROLLBACK")
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		conn.ExecContext(ctx, "ROLLBACK")
+		return err
 	}
 	r.mu.Lock()
 	r.dirty = map[string]bool{}
-	r.wrote = false
+	r.wrote, r.effect = false, false
 	r.openTx = 0
 	r.mu.Unlock()
 	return nil
 }
 
-func (env *plotholeEnv) restore(db *sql.DB, stmts []string) error {
+// withoutTriggers wraps a copy of rows that already went through the schema's triggers: SQLite has
+// no switch for them, so they are dropped and recreated in the same transaction.
+func (env *plotholeEnv) withoutTriggers(script string) string {
+	return env.trigDrop + script + env.trigCreate
+}
+
+// restore loads a dump verbatim; insert runs seed statements, which do fire triggers.
+func (env *plotholeEnv) restore(db *sql.DB, stmts []string) error { return env.load(db, stmts, true) }
+func (env *plotholeEnv) insert(db *sql.DB, stmts []string) error  { return env.load(db, stmts, false) }
+
+func (env *plotholeEnv) load(db *sql.DB, stmts []string, exact bool) error {
 	if len(stmts) == 0 {
 		return nil
 	}
@@ -878,14 +897,21 @@ func (env *plotholeEnv) restore(db *sql.DB, stmts []string) error {
 	defer conn.ExecContext(ctx, "PRAGMA foreign_keys=ON")
 	var b strings.Builder
 	for _, s := range stmts {
+		if !exact && plotholeTxControl(s) {
+			continue
+		}
 		b.WriteString(s)
 		if !strings.HasSuffix(strings.TrimSpace(s), ";") {
 			b.WriteString("\n;")
 		}
 		b.WriteByte('\n')
 	}
+	script := b.String()
+	if exact {
+		script = env.withoutTriggers(script)
+	}
 	if _, err := conn.ExecContext(ctx, "BEGIN"); err == nil {
-		if _, err := conn.ExecContext(ctx, b.String()); err == nil {
+		if _, err := conn.ExecContext(ctx, script); err == nil {
 			if _, err := conn.ExecContext(ctx, "COMMIT"); err == nil {
 				return nil
 			}
@@ -893,6 +919,9 @@ func (env *plotholeEnv) restore(db *sql.DB, stmts []string) error {
 		conn.ExecContext(ctx, "ROLLBACK")
 	}
 	for _, s := range stmts {
+		if !exact && plotholeTxControl(s) {
+			continue
+		}
 		if _, err := conn.ExecContext(ctx, s); err != nil {
 			return fmt.Errorf("%s: %w", s, err)
 		}
@@ -902,21 +931,6 @@ func (env *plotholeEnv) restore(db *sql.DB, stmts []string) error {
 
 // setupNode resets, restores dump, and captures pre.* snapshot in a single SQLite transaction.
 func (env *plotholeEnv) setupNode(wk *plotholeWorker, node *plotholeNode) error {
-	if env.hasTriggers {
-		if err := env.prepare(wk); err != nil {
-			return fmt.Errorf("reset: %w", err)
-		}
-		if err := env.restore(wk.db, node.dump); err != nil {
-			return fmt.Errorf("restore: %w", err)
-		}
-		if err := plotholeSnapshot(wk.db); err != nil {
-			return fmt.Errorf("snapshot: %w", err)
-		}
-		wk.loadedNodeID = node.ID
-		wk.clean = true
-		wk.idCache = map[string][]any{}
-		return nil
-	}
 	wk.clean = false
 	wk.loadedNodeID = -1
 	wk.idCache = nil
@@ -928,7 +942,7 @@ func (env *plotholeEnv) setupNode(wk *plotholeWorker, node *plotholeNode) error 
 	r.pre = map[string]bool{}
 	r.yieldN, r.yieldAt, r.paused, r.resume = 0, 0, nil, nil
 	r.dirty = map[string]bool{}
-	r.wrote = false
+	r.wrote, r.effect = false, false
 	r.openTx = 0
 	r.mu.Unlock()
 
@@ -972,7 +986,7 @@ func (env *plotholeEnv) setupNode(wk *plotholeWorker, node *plotholeNode) error 
 		if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, b.String()); err != nil {
+		if _, err := conn.ExecContext(ctx, env.withoutTriggers(b.String())); err != nil {
 			conn.ExecContext(ctx, "ROLLBACK")
 			return err
 		}
@@ -999,7 +1013,7 @@ func (env *plotholeEnv) setupNode(wk *plotholeWorker, node *plotholeNode) error 
 	}
 	r.mu.Lock()
 	r.dirty = map[string]bool{}
-	r.wrote = false
+	r.wrote, r.effect = false, false
 	r.openTx = 0
 	r.mu.Unlock()
 	wk.loadedNodeID = node.ID
@@ -1031,7 +1045,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 		rec.pre[name] = true
 	}
 	rec.dirty = map[string]bool{}
-	rec.wrote = false
+	rec.wrote, rec.effect = false, false
 	rec.openTx = 0
 	rec.yieldN, rec.yieldAt = 0, 0
 	rec.mu.Unlock()
@@ -1058,7 +1072,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	rec.mu.Lock()
 	res.yields = rec.yieldN
 	wrote := rec.wrote
-	res.wrote = wrote
+	res.effect = rec.effect
 	openTx := rec.openTx
 	res.out.Viol = append([]plotholeViolation(nil), rec.viol...)
 	if len(res.out.Viol) > 0 {
@@ -1369,9 +1383,15 @@ func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) {
 		}
 		db := wk0.db
 		env.tabs = plotholeTables(db)
-		var trigN int
-		if db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'").Scan(&trigN) == nil && trigN > 0 {
-			env.hasTriggers = true
+		if rows, err := db.Query("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL ORDER BY name"); err == nil {
+			for rows.Next() {
+				var name, def string
+				if rows.Scan(&name, &def) == nil {
+					env.trigDrop += fmt.Sprintf("DROP TRIGGER %q;\n", name)
+					env.trigCreate += def + ";\n"
+				}
+			}
+			rows.Close()
 		}
 		var seqN int
 		if db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name='sqlite_sequence'").Scan(&seqN) == nil && seqN > 0 {
@@ -1436,7 +1456,7 @@ func (env *plotholeEnv) loadSeed(w int, s plotholeSeed, pendingCovers []plothole
 		return plotholeSeedLoad{}, "", fmt.Errorf("seed reset %d: %w", w, err)
 	}
 	db := wk.db
-	if err := env.restore(db, s.Stmts); err != nil {
+	if err := env.insert(db, s.Stmts); err != nil {
 		return plotholeSeedLoad{}, s.Name + ": " + err.Error(), nil
 	}
 	if fkErr := plotholeFKCheck(db); fkErr != "" {

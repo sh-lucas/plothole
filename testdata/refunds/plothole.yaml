@@ -1,0 +1,7 @@
+version: 1
+module: .
+invariants: invariants.sql
+search:
+  reach_depth: 5
+  reach_states: 60
+  race_states: 0

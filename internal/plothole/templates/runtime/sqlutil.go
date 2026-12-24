@@ -101,6 +101,20 @@ var plotholePGPureTokens = map[string]bool{
 	"BIT": true, "TIMESTAMP": true, "TIMESTAMPTZ": true, "TIME": true, "INTERVAL": true,
 }
 
+// plotholeTxControl reports a bare BEGIN/COMMIT-like statement. Seed files are loaded in one
+// transaction, so the ones a dump tool wrote around the inserts are dropped.
+func plotholeTxControl(stmt string) bool {
+	s, _ := plotholeSkipLeadingComments(stmt, true)
+	word, rest, _ := strings.Cut(strings.ToUpper(strings.TrimRight(strings.TrimSpace(s), "; \n\t")), " ")
+	switch word {
+	case "BEGIN", "COMMIT", "END":
+		return rest == "" || strings.HasPrefix(rest, "TRANSACTION") || strings.HasPrefix(rest, "WORK") || strings.HasPrefix(rest, "IMMEDIATE")
+	case "START":
+		return strings.HasPrefix(rest, "TRANSACTION")
+	}
+	return false
+}
+
 func plotholeIsIdentStart(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
 }

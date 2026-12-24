@@ -354,6 +354,19 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		return nil, err
 	}
+	for p, g := range gens {
+		h.ctxNotes = append(h.ctxNotes, g.notes...)
+		keys := make([]string, 0, len(g.provides))
+		for k := range g.provides {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(bodies[p], "\t%s.RegisterProvider(%q, func(ctx %s.Context, db *%s.DB, pg any) any {\n\t\treturn %s(ctx, db, pg)\n\t})\n",
+				g.alias(g.regPath(), "plothole"), k, g.alias("context", "context"), g.alias("database/sql", "sql"), g.provides[k])
+		}
+	}
+	sort.Strings(h.ctxNotes)
 	var pkgPaths []string
 	for p, g := range gens {
 		if bodies[p].Len() == 0 && len(g.helpers) == 0 {
@@ -388,6 +401,17 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 		return nil, err
 	}
 	h.overlay[filepath.Join(regDir, "registry.go")] = regLocal
+	if a.importsValidator() {
+		src, err := renderValidateTemplate()
+		if err != nil {
+			return nil, err
+		}
+		local := filepath.Join(work, "validate.go")
+		if err := os.WriteFile(local, src, 0o644); err != nil {
+			return nil, err
+		}
+		h.overlay[filepath.Join(regDir, "validate.go")] = local
+	}
 
 	runWorkDir := filepath.Join(work, "run")
 	written, err := writeRuntimeFiles(runWorkDir, a.P.ModulePath, engine)
@@ -415,6 +439,19 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 func (a *Analysis) usesModernc() bool {
 	b, err := os.ReadFile(filepath.Join(a.P.Dir, "go.mod"))
 	return err == nil && strings.Contains(string(b), "modernc.org/sqlite")
+}
+
+// importsValidator reports whether module code imports go-playground/validator, the library behind
+// `validate:"..."` struct tags.
+func (a *Analysis) importsValidator() bool {
+	for _, sp := range a.ModPkgs {
+		for _, imp := range sp.Pkg.Imports() {
+			if imp.Path() == "github.com/go-playground/validator/v10" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (a *Analysis) usesPgx() bool {
@@ -528,6 +565,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			return nil, pgErr
 		}
 		defer pgEnv.Cleanup()
+		expandSpecViews(schema, allInvs, covers)
 		sg := &SeedGen{
 			S:            schema,
 			Invs:         allInvs,
@@ -550,7 +588,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			if err != nil {
 				return nil, err
 			}
-			seeds, space, err = sg.Generate(sdb)
+			seeds, space, err = sg.Initials(sdb)
 			closeSeedDB()
 			if err != nil {
 				return nil, err
@@ -563,6 +601,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			return nil, err
 		}
 		defer sdb.Close()
+		expandSpecViews(schema, allInvs, covers)
 		sg := &SeedGen{
 			S:            schema,
 			Invs:         allInvs,
@@ -581,7 +620,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 				return nil, err
 			}
 		} else {
-			seeds, space, err = sg.Generate(sdb)
+			seeds, space, err = sg.Initials(sdb)
 			if err != nil {
 				return nil, err
 			}
@@ -938,8 +977,20 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	}
 	rep := buildReportWithCovers(invs, covers, space, seeds, actions, h, res, time.Since(t0), time.Since(tb), o.Policy)
 	rep.RaceStats.IntraTx = pl.IntraTxRaces
+	if space.Refused != "" {
+		rep.Warnings = append(rep.Warnings, "the schema refuses synthetic rows, so the search starts from an empty database ("+space.Refused+")")
+	}
 	rep.Warnings = append(rep.Warnings, validateOptsAgainstSchema(schema, a.Entries, o)...)
 	return rep, nil
+}
+
+func expandSpecViews(s *Schema, invs []*Invariant, covers []*Cover) {
+	for _, inv := range invs {
+		s.expandViews(inv.Refs)
+	}
+	for _, c := range covers {
+		s.expandViews(c.Refs)
+	}
 }
 
 func buildStateTables(space *SeedSpace, colValues map[string][]string) (map[string]bool, map[string][]string, map[string][]string) {
@@ -1125,6 +1176,7 @@ func InspectSeedsWithOpts(w io.Writer, a *Analysis, o CheckOpts) error {
 			return err
 		}
 		defer pgEnv.Cleanup()
+		expandSpecViews(s, invs, nil)
 		g := &SeedGen{S: s, Invs: invs, Dialect: "postgres", Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 20000, Inserts: a.P.inserts(), ColumnValues: colValues}
 		if o.OnlySeedFiles {
 			sp, err = g.Space()
@@ -1137,7 +1189,7 @@ func InspectSeedsWithOpts(w io.Writer, a *Analysis, o CheckOpts) error {
 				return err
 			}
 			defer closeDB()
-			seeds, sp, err = g.Generate(db)
+			seeds, sp, err = g.Initials(db)
 			if err != nil {
 				return err
 			}
@@ -1155,7 +1207,7 @@ func InspectSeedsWithOpts(w io.Writer, a *Analysis, o CheckOpts) error {
 				return err
 			}
 		} else {
-			seeds, sp, err = g.Generate(db)
+			seeds, sp, err = g.Initials(db)
 			if err != nil {
 				return err
 			}

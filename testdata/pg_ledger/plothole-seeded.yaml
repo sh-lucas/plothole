@@ -1,0 +1,20 @@
+# Starts from a real journal: loading and copying it must not trip the schema's triggers.
+version: 1
+module: .
+engine: postgres
+postgres:
+  dsn_env: PLOTHOLE_PG_DSN
+invariants: invariants.sql
+seeds:
+  files: [seeds.sql]
+  only_files: true
+inputs:
+  ledger.Service.Post:
+    - - Memo: payment
+        Lines:
+          - {AccountID: {"$id": account, col: id, i: 0}, Side: debit, Amount: 10}
+          - {AccountID: {"$id": account, col: id, i: 1}, Side: credit, Amount: 10}
+search:
+  reach_depth: 3
+  reach_states: 12
+  race_states: 5

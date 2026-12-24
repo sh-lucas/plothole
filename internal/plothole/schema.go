@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -21,6 +22,9 @@ type Column struct {
 	IsEnum   bool     // true for native Postgres ENUM columns
 	FKTable  string
 	FKColumn string
+	Hint     colHint // bounds, lengths and patterns from CHECK constraints
+	Always   bool    // GENERATED ALWAYS AS IDENTITY: an explicit value needs OVERRIDING SYSTEM VALUE
+	Computed bool    // GENERATED ALWAYS AS (expr): never written
 }
 
 type FK struct {
@@ -36,6 +40,7 @@ type Table struct {
 	ByName  map[string]*Column
 	FKs     []*FK
 	View    bool
+	ViewSQL string // the view's defining query
 }
 
 type Schema struct {
@@ -122,6 +127,9 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 	rows.Close()
 	for _, d := range defs {
 		t := &Table{Name: strings.ToLower(d.name), ByName: map[string]*Column{}, View: d.typ == "view"}
+		if t.View {
+			t.ViewSQL = d.sql
+		}
 		cr, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%q)`, d.name))
 		if err != nil {
 			return nil, nil, err
@@ -143,6 +151,7 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 				c.Domain = append(c.Domain, cd.vals...)
 			}
 		}
+		t.addCheckHints(d.sql)
 		if !t.View {
 			fr, err := db.Query(fmt.Sprintf(`PRAGMA foreign_key_list(%q)`, d.name))
 			if err != nil {
@@ -222,6 +231,40 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 		}
 	}
 	return s, db, nil
+}
+
+// expandViews adds to refs the tables behind every view it reads (transitively), so an invariant
+// over a view is about the rows the view is computed from.
+func (s *Schema) expandViews(refs *SQLRefs) {
+	if s == nil || refs == nil {
+		return
+	}
+	has := map[string]bool{}
+	for _, t := range refs.Tables {
+		has[t] = true
+	}
+	for i := 0; i < len(refs.Tables); i++ { // grows while expanding
+		t := s.Tables[refs.Tables[i]]
+		if t == nil || !t.View || t.ViewSQL == "" {
+			continue
+		}
+		under := Refs(t.ViewSQL)
+		for _, u := range under.Tables {
+			ut := s.Tables[u]
+			if ut == nil || u == t.Name {
+				continue
+			}
+			if !has[u] {
+				has[u] = true
+				refs.Tables = append(refs.Tables, u)
+			}
+			for _, c := range under.Columns[u] {
+				if ut.ByName[c] != nil && !slices.Contains(refs.Columns[u], c) {
+					refs.Columns[u] = append(refs.Columns[u], c)
+				}
+			}
+		}
+	}
 }
 
 // PKCols returns the table's primary key columns ordered by PKOrder (1-based).

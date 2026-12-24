@@ -44,6 +44,7 @@ type SeedSpace struct {
 	Initial    int
 	Truncated  bool
 	Sampled    bool
+	Refused    string // why no synthetic pre-state could be built
 }
 
 type SeedGen struct {
@@ -58,6 +59,8 @@ type SeedGen struct {
 	Inserts      []*DML                    // INSERT statements of the project: initial values of the root
 	ColumnValues map[string][]string       // "table.col" (lowercase) -> override domain/default values
 }
+
+func formatNum(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
 func (g *SeedGen) isPG() bool { return g.Dialect == "postgres" }
 
@@ -328,20 +331,20 @@ func (g *SeedGen) fillValue(table string, c *Column, id int) string {
 			return "'127.0.0.1'"
 		case strings.Contains(t, "INT"), strings.Contains(t, "REAL"), strings.Contains(t, "NUM"), strings.Contains(t, "DEC"),
 			strings.Contains(t, "FLOA"), strings.Contains(t, "DOUB"), strings.Contains(t, "SERIAL"), strings.Contains(t, "MONEY"):
-			return "0"
+			return formatNum(c.Hint.num(0))
 		}
 		if reTimeCol.MatchString(c.Name) {
 			return "'" + strings.ReplaceAll(g.Now, " ", "T") + "Z'"
 		}
 		if fv, ok := seedFormatValue(c.Name, id); ok {
-			return g.sqlLit(c, fv)
+			return g.sqlLit(c, c.Hint.text(fv, id))
 		}
-		return fmt.Sprintf("'%s%d'", c.Name, id)
+		return g.sqlLit(c, c.Hint.text(fmt.Sprintf("%s%d", c.Name, id), id))
 	}
 	switch {
 	case strings.Contains(t, "INT"), strings.Contains(t, "REAL"), strings.Contains(t, "NUM"), strings.Contains(t, "DEC"),
 		strings.Contains(t, "FLOA"), strings.Contains(t, "DOUB"), strings.Contains(t, "BOOL"):
-		return "0"
+		return formatNum(c.Hint.num(0))
 	case strings.Contains(t, "BLOB"):
 		return "X''"
 	}
@@ -349,9 +352,9 @@ func (g *SeedGen) fillValue(table string, c *Column, id int) string {
 		return "'" + g.Now + "'"
 	}
 	if fv, ok := seedFormatValue(c.Name, id); ok {
-		return g.sqlLit(c, fv)
+		return g.sqlLit(c, c.Hint.text(fv, id))
 	}
-	return fmt.Sprintf("'%s%d'", c.Name, id)
+	return g.sqlLit(c, c.Hint.text(fmt.Sprintf("%s%d", c.Name, id), id))
 }
 
 var (
@@ -359,6 +362,7 @@ var (
 	reSeedCNPJ  = regexp.MustCompile(`(?i)(^|_)cnpj($|_)`)
 	reSeedEmail = regexp.MustCompile(`(?i)(^|_)e?_?mail$`)
 	reSeedPhone = regexp.MustCompile(`(?i)(^|_)(phone|celular|telefone|fone|whatsapp)$`)
+	reSeedMoney = regexp.MustCompile(`(?i)(^|_)(currency|moeda|currency_code)$`)
 	reSeedCEP   = regexp.MustCompile(`(?i)(^|_)(cep|zip|zip_code|postal_code)$`)
 )
 
@@ -456,6 +460,8 @@ func seedFormatValue(colName string, id int) (string, bool) {
 		return fmt.Sprintf("user%d@example.com", id), true
 	case reSeedPhone.MatchString(colName):
 		return fmt.Sprintf("+551198765%04d", id%10000), true
+	case reSeedMoney.MatchString(colName):
+		return "BRL", true
 	case reSeedCEP.MatchString(colName):
 		return fmt.Sprintf("%08d", 1001000+id), true
 	}
@@ -767,8 +773,12 @@ func (rb *rowBuilder) insertKeyed(t *Table, id, k int, vals map[string]string) (
 		}
 	}
 	var cols, lits, pk []string
+	overriding := ""
 	for _, c := range t.Columns {
 		v, ok := vals[c.Name]
+		if c.Computed {
+			continue
+		}
 		hasOverride := len(rb.g.ColumnValues) > 0 && len(rb.g.ColumnValues[t.Name+"."+c.Name]) > 0
 		switch {
 		case ok:
@@ -800,11 +810,14 @@ func (rb *rowBuilder) insertKeyed(t *Table, id, k int, vals map[string]string) (
 		}
 		cols = append(cols, fmt.Sprintf("%q", c.Name))
 		lits = append(lits, v)
+		if c.Always {
+			overriding = " OVERRIDING SYSTEM VALUE"
+		}
 		if c.PK {
 			pk = append(pk, v)
 		}
 	}
-	return fmt.Sprintf("INSERT INTO %q (%s) VALUES (%s)", t.Name, strings.Join(cols, ","), strings.Join(lits, ",")), strings.Join(pk, "\x00")
+	return fmt.Sprintf("INSERT INTO %q (%s)%s VALUES (%s)", t.Name, strings.Join(cols, ","), overriding, strings.Join(lits, ",")), strings.Join(pk, "\x00")
 }
 
 func (rb *rowBuilder) needCatalog(t string) {
@@ -837,6 +850,30 @@ func (g *SeedGen) Space() (*SeedSpace, error) {
 		return nil, err
 	}
 	return &SeedSpace{Root: root, Tables: cts}, nil
+}
+
+// baseRowError means the schema refuses the rows every synthetic pre-state is built on.
+type baseRowError struct{ error }
+
+func (e *baseRowError) Unwrap() error { return e.error }
+
+// Initials is Generate with a fallback: a schema that refuses every hand-made row (a trigger that
+// demands more than column types tell) still has one reachable start, the empty database.
+func (g *SeedGen) Initials(db *sql.DB) ([]Seed, *SeedSpace, error) {
+	seeds, sp, err := g.Generate(db)
+	if base := (*baseRowError)(nil); errors.As(err, &base) {
+		if sp, err = g.Space(); err == nil {
+			sp.Refused = base.Error()
+		}
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if sp.Initial == 0 {
+		seeds = append([]Seed{{Name: "empty", Initial: true}}, seeds...)
+		sp.Initial, sp.Kept = 1, len(seeds)
+	}
+	return seeds, sp, nil
 }
 
 // Generate enumerates small pre-states (root row, 0..MaxChildren rows per child table, 0..1 below)
@@ -978,7 +1015,7 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 		// In Postgres FKs are enforced, so only insert catalog rows before DFS (completion rows hang from root).
 		for _, s := range orderStmts(catalog) {
 			if _, err := conn.ExecContext(ctx, s); err != nil {
-				return nil, nil, fmt.Errorf("base row: %s: %w", s, err)
+				return nil, nil, &baseRowError{fmt.Errorf("base row: %s: %w", s, err)}
 			}
 		}
 	} else {
@@ -987,7 +1024,7 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 		}
 		for _, s := range orderStmts(catalog, completion) {
 			if _, err := conn.ExecContext(ctx, s); err != nil {
-				return nil, nil, fmt.Errorf("base row: %s: %w", s, err)
+				return nil, nil, &baseRowError{fmt.Errorf("base row: %s: %w", s, err)}
 			}
 		}
 		if err := attachPre(ctx, conn, g.S, ":memory:"); err != nil {
@@ -1023,6 +1060,50 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 		stmts []seedStmt
 	}
 	var legal []legalState
+	// checked is run once per state that passed everything else. On Postgres it fires the deferred
+	// constraints, which otherwise only run at the COMMIT this enumeration never does, and drops
+	// the completion rows the schema refuses.
+	completionTried := false
+	checked := func() (bool, error) {
+		if !g.isPG() {
+			return true, nil
+		}
+		if _, err := conn.ExecContext(ctx, "SAVEPOINT leaf"); err != nil {
+			return false, err
+		}
+		_, bad := conn.ExecContext(ctx, "SET CONSTRAINTS ALL IMMEDIATE")
+		if err := rollbackSavepoint("leaf"); err != nil {
+			return false, err
+		}
+		if bad != nil {
+			if !isConstraintErr(bad) {
+				return false, bad
+			}
+			return false, nil
+		}
+		if completionTried {
+			return true, nil
+		}
+		completionTried = true
+		var keep []seedStmt
+		for _, st := range completion {
+			if _, err := conn.ExecContext(ctx, "SAVEPOINT leaf"); err != nil {
+				return false, err
+			}
+			_, bad := conn.ExecContext(ctx, st.sql)
+			if bad == nil {
+				_, bad = conn.ExecContext(ctx, "SET CONSTRAINTS ALL IMMEDIATE")
+			}
+			if err := rollbackSavepoint("leaf"); err != nil {
+				return false, err
+			}
+			if bad == nil {
+				keep = append(keep, st)
+			}
+		}
+		completion = keep
+		return true, nil
+	}
 	idx := make([]int, len(cts))
 	parentRows := map[string]int{}
 	missingReqParent := func(i int, ct *coneTable) bool {
@@ -1036,6 +1117,9 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 	var dfs func(i int, stmts []seedStmt) error
 	dfs = func(i int, stmts []seedStmt) error {
 		if i == len(cts) {
+			if ok, err := checked(); err != nil || !ok {
+				return err
+			}
 			legal = append(legal, legalState{idx: append([]int(nil), idx...), stmts: append([]seedStmt(nil), stmts...)})
 			return nil
 		}
@@ -1117,6 +1201,9 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 		var rdfs func(i int, stmts []seedStmt, force func(int) (int, bool)) (bool, error)
 		rdfs = func(i int, stmts []seedStmt, force func(int) (int, bool)) (bool, error) {
 			if i == len(cts) {
+				if ok, err := checked(); err != nil || !ok {
+					return false, err
+				}
 				fresh := false
 				for _, pr := range featurePairs(features(cts, dims, cur)) {
 					if !seenPair[pr] {
@@ -1349,7 +1436,7 @@ func isConstraintErr(err error) bool {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		switch pgErr.Code {
-		case "23505", "23514", "23502", "23503", "23P01":
+		case "23505", "23514", "23502", "23503", "23P01", "23001", "23000", "P0001":
 			return true
 		}
 	}

@@ -69,8 +69,8 @@ func TestEmbeddedTemplatesValidAndFormatted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walk embedded templates: %v", err)
 	}
-	if len(found) != len(knownRuntime)+1 {
-		t.Fatalf("expected %d embedded template files, got %d: %v", len(knownRuntime)+1, len(found), found)
+	if len(found) != len(knownRuntime)+2 { // + registry.go and validate.go
+		t.Fatalf("expected %d embedded template files, got %d: %v", len(knownRuntime)+2, len(found), found)
 	}
 
 	for _, pkgs := range [][]string{nil, {"example.com/app/svc", "example.com/app/store"}} {
