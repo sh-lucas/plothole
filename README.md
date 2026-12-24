@@ -144,6 +144,10 @@ entries:
   exclude: "" # regexp over pkg.Type.Method
 
 seeds:
+  # Optional real SQL seed files (single seed per file or `-- name:` blocks inside a file)
+  files:
+    - seeds/base.sql
+  only_files: false # true skips synthetic SeedGen pre-states (uses only seeds.files and/or PlotholeSeed)
   column_values:
     # Override or supplement CHECK/ENUM domains per table.column
     item.status: ["draft", "published", "archived"]
@@ -185,8 +189,8 @@ policy:
     - reachable
     - race
     - partial
-    - idempotency # also accepts "legal" and "weak" (a HOLDS whose search coverage is weak)
-  ignore: []      # invariant names to ignore in policy evaluation
+    - idempotency # also accepts "legal", "weak" (weak HOLDS), and "uncovered" (unreached -- cover:)
+  ignore: []      # invariant or cover names to ignore in policy evaluation
 
 output:
   format: text    # text | json
@@ -207,14 +211,21 @@ WHERE a.balance <> COALESCE((SELECT SUM(e.amount) FROM entry e WHERE e.account_i
 -- A closed account never changes status again (transition invariant via pre.*).
 SELECT a.id FROM account a JOIN pre.account o ON o.id = a.id
 WHERE o.status = 'closed' AND a.status <> 'closed';
+
+-- cover: reached_closed_account
+-- Reachability milestone: covered iff some valid reachable state returns >= 1 row.
+-- for: closed_is_final
+SELECT id FROM account WHERE status = 'closed';
 ```
+
+`-- cover:` queries live in the same SQL file as invariants and must not reference `pre.*`. When `-- for:` is omitted, a cover applies to every invariant sharing at least one table with it; use `-- for: inv1, inv2` (or `-- for: *`) to bind explicitly. Reaching a cover promotes that state to priority 0 in Phase 1; leaving a cover unreached demotes applicable `HOLDS` to `HOLDS (weak)` and fails CI when `uncovered` is in `policy.fail_on`.
 
 ## Reading the Verdicts
 
 - `VIOLATED (reachable)` comes with a call trace from an initial state that replays: a real bug, or a missing precondition.
 - `VIOLATED (only from legal pre-states ...)` starts from a synthetic state that satisfies every invariant but was not reached from an initial one. It may be unreachable in practice; read it as a lead.
 - `HOLDS (in scope)` means no run broke the invariant **and** every entrypoint that writes a table it reads completed at least once from a reachable state with a write (a call that succeeds without writing, like an empty batch, does not count), and the run did not stop at its time budget.
-- `HOLDS (weak)` means no run broke it, but the search did not get far enough to say much: some of those entrypoints never completed with a write, did so only from synthetic pre-states, could not be wired, or the run hit `search.timeout`.
+- `HOLDS (weak)` means no run broke it, but the search did not get far enough to say much: some of those entrypoints never completed with a write, did so only from synthetic pre-states, could not be wired, an applicable `-- cover:` milestone was never reached, or the run hit `search.timeout`.
 - Neither is a proof: the search is bounded. When it stops at `search.reach_states` with states left, the reachability line says so (`budget exhausted with N reachable states unexpanded`); with balances, counters or timestamps that is the normal case, so it does not make a hold weak by itself. The report lists which, and `COVERAGE` shows each entrypoint's top failure (usually the precondition the search could not satisfy). Add `weak` to `policy.fail_on` to fail CI when coverage regresses.
 
 ## Real-World Schema & Wiring Support
@@ -227,8 +238,9 @@ WHERE o.status = 'closed' AND a.status <> 'closed';
 - **UUIDs, Composite PKs, Regex `CHECK`s, and `$id` Resolution**: Plothole detects `UUID` columns (both SQLite and Postgres, including `gen_random_uuid()` defaults), generates deterministic UUIDs (`00000000-0000-4000-8000-...`) and format-valid unique values (CPF, CNPJ, email, E.164 phone, CEP) for regex/LIKE `CHECK` constraints, handles composite primary and foreign keys, decodes `encoding.TextUnmarshaler` / `json.Unmarshaler` inputs, and resolves `{"$id":"table","col":"id","i":0}` placeholders against live rows in the current state.
 - **Correlated Arguments**: ids are generated per parameter (`PedidoID` → `pedido.id`, row 0 or 1), varying one position at a time. When an entrypoint takes several ids that must belong together (`{RequisicaoID, PedidoID, InstaladorID}` looked up in one `WHERE`), plothole also proposes them from one row of a *link table* the entrypoint touches: a table holding each id as its own key or as a foreign key (`requisicao.id`, `requisicao.pedido_id`, `requisicao.instalador_id`), taken from its first and its last row. List parameters named like ids (`PedidoIDs []int64`) get existing rows too.
 - **Context Values (callers, tenants)**: every `ctx.Value(key).(T)` read by module code gets a harness value. When `T` has fields that select behavior (enum constants, booleans, small ints, e.g. `Principal{Kind, Role, ID}`), each action that reads the key also runs with other values, covering every pair of field values (at most 8 per key). Traces show them as `as auth.ctxKey={"Kind":"worker","ID":2}`. Middlewares are not run: plothole calls the handler or service directly with the caller already in the context, so a staff-only step and a worker-only step can both run in one sequence, and a missing authorization check shows up as a violation (pair it with an invariant over the actor columns your code records, such as `actor_kind` in an audit table). `PlotholeContext` hooks still run after and override these values.
-- **Wiring Hooks (`//go:build plothole`)**: The harness compiles target code with `-tags plothole`. For services that need custom initialization, request context values, or HTTP auth headers/cookies, add a `//go:build plothole` file in your package defining:
+- **Wiring Hooks (`//go:build plothole`)**: The harness compiles target code with `-tags plothole`. For services that need custom initialization, real fixture seeding, request context values, or HTTP auth headers/cookies, add a `//go:build plothole` file in your package defining:
   - `func PlotholeNew<Type>(db *sql.DB) *<Type>` (or `*pgxpool.Pool`) — overrides constructor wiring for `<Type>`
+  - `func PlotholeSeed(db *sql.DB) error` (or `(ctx, db)` / `(pool)` / `(ctx, pool)`) — seeds a real initial state in Go before reachability search (can be combined with `seeds.only_files: true`)
   - `func PlotholeContext(ctx context.Context, db *sql.DB) context.Context` (or `(ctx)` / `(ctx, pool)`) — populates context values before each entrypoint call
   - `func PlotholeRequest(r *http.Request, db *sql.DB) *http.Request` (or `(r)` / `(r, pool)`) — customizes `*http.Request` (e.g. `BasicAuth`, `Authorization`, cookies, `Origin`) before invoking `net/http` handlers
 - **PostgreSQL (`pgx/v5`)**:

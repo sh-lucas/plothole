@@ -140,3 +140,83 @@ func TestRunEntriesWritersSeeds(t *testing.T) {
 		t.Errorf("seeds output unexpected:\n%s", out.String())
 	}
 }
+
+func TestRunCheckUncoveredAndCoverSQLErrorExitCodes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping CLI check integration test in -short mode")
+	}
+	ordersDir, err := filepath.Abs(filepath.Join("..", "..", "testdata", "orders"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+
+	// Uncovered cover with policy.fail_on: [uncovered] -> exit 1
+	uncovInv := filepath.Join(tmp, "inv_uncovered.sql")
+	if err := os.WriteFile(uncovInv, []byte(`
+-- name: always_holds
+SELECT id FROM orders WHERE 1 = 0;
+
+-- cover: impossible_status
+SELECT id FROM orders WHERE status = 'never_happens';
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	uncovCfg := filepath.Join(tmp, "plothole_uncovered.yaml")
+	if err := os.WriteFile(uncovCfg, []byte(`version: 1
+module: `+ordersDir+`
+invariants: `+uncovInv+`
+search:
+  reach_depth: 2
+  reach_states: 20
+  no_legal: true
+  race_states: 0
+policy:
+  fail_on:
+    - uncovered
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"check", "-c", uncovCfg}, &out, &errBuf); code != 1 {
+		t.Fatalf("uncovered check exited %d, want 1\nstdout:\n%s\nstderr:\n%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "UNCOVERED") {
+		t.Fatalf("expected UNCOVERED in output:\n%s", out.String())
+	}
+
+	// Broken SQL in cover -> exit 2 (infra error)
+	brokenInv := filepath.Join(tmp, "inv_broken.sql")
+	if err := os.WriteFile(brokenInv, []byte(`
+-- name: always_holds
+SELECT id FROM orders WHERE 1 = 0;
+
+-- cover: broken_sql
+SELECT nope FROM nonexistent_table;
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	brokenCfg := filepath.Join(tmp, "plothole_broken.yaml")
+	if err := os.WriteFile(brokenCfg, []byte(`version: 1
+module: `+ordersDir+`
+invariants: `+brokenInv+`
+search:
+  reach_depth: 2
+  reach_states: 20
+  no_legal: true
+  race_states: 0
+policy:
+  fail_on:
+    - uncovered
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"check", "-c", brokenCfg}, &out, &errBuf); code != 2 {
+		t.Fatalf("broken cover SQL exited %d, want 2\nstdout:\n%s\nstderr:\n%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "HARNESS ERROR") {
+		t.Fatalf("expected HARNESS ERROR in output:\n%s", out.String())
+	}
+}

@@ -177,7 +177,10 @@ func setAtPath(tuple []any, path []any, v any) {
 // correlate adds, after the default tuple, one variant per link table and row (first and
 // last) whose covered ids all come from that row. Duplicates are dropped and the result is
 // cut to limit, so correlated variants take the place of the last single-position ones.
+// ig.corrBase records how many leading entries in the returned slice are the default tuple plus
+// its unique correlated variants, so withCtx can pair all of them with alternate context callers.
 func (ig *inputGen) correlate(combos [][]any, names []string, limit int) [][]any {
+	ig.corrBase = 0
 	if len(combos) == 0 {
 		return combos
 	}
@@ -209,11 +212,15 @@ func (ig *inputGen) correlate(combos [][]any, names []string, limit int) [][]any
 	for _, c := range extra {
 		add(c)
 	}
+	ig.corrBase = len(out)
 	for _, c := range combos[1:] {
 		add(c)
 	}
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
+		if ig.corrBase > len(out) {
+			ig.corrBase = len(out)
+		}
 	}
 	return out
 }

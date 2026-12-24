@@ -53,6 +53,8 @@ type PostgresCfg struct {
 
 type SeedsCfg struct {
 	ColumnValues map[string][]string `yaml:"column_values"`
+	Files        []string            `yaml:"files"`
+	OnlyFiles    bool                `yaml:"only_files"`
 }
 
 type StateCfg struct {
@@ -324,11 +326,11 @@ func (c *Config) applyDefaultsAndValidate() error {
 	if c.Policy.FailOn == nil {
 		c.Policy.FailOn = []string{"reachable", "race", "partial", "idempotency"}
 	}
-	validFailOn := map[string]bool{"reachable": true, "race": true, "legal": true, "partial": true, "idempotency": true, "weak": true}
+	validFailOn := map[string]bool{"reachable": true, "race": true, "legal": true, "partial": true, "idempotency": true, "weak": true, "uncovered": true}
 	for i, f := range c.Policy.FailOn {
 		f = strings.ToLower(strings.TrimSpace(f))
 		if !validFailOn[f] {
-			return fmt.Errorf("policy.fail_on: invalid value %q (valid: reachable, race, legal, partial, idempotency, weak)", f)
+			return fmt.Errorf("policy.fail_on: invalid value %q (valid: reachable, race, legal, partial, idempotency, weak, uncovered)", f)
 		}
 		c.Policy.FailOn[i] = f
 	}
@@ -342,6 +344,18 @@ func (c *Config) applyDefaultsAndValidate() error {
 	c.Output.Format = strings.ToLower(strings.TrimSpace(c.Output.Format))
 	if c.Output.Format != "text" && c.Output.Format != "json" {
 		return fmt.Errorf("output.format: invalid value %q (valid: text, json)", c.Output.Format)
+	}
+
+	if len(c.Seeds.Files) > 0 {
+		norm := make([]string, len(c.Seeds.Files))
+		for i, f := range c.Seeds.Files {
+			f = strings.TrimSpace(f)
+			if f == "" {
+				return fmt.Errorf("seeds.files[%d]: empty path", i)
+			}
+			norm[i] = resolveRel(c.Dir, f)
+		}
+		c.Seeds.Files = norm
 	}
 
 	if len(c.Seeds.ColumnValues) > 0 {
@@ -463,6 +477,8 @@ func (c *Config) CheckOpts() CheckOpts {
 		Checks:         c.Checks,
 		Policy:         c.Policy,
 		ColumnValues:   c.Seeds.ColumnValues,
+		SeedFiles:      append([]string(nil), c.Seeds.Files...),
+		OnlySeedFiles:  c.Seeds.OnlyFiles,
 		ExplicitInputs: c.Inputs,
 		LogTables:      c.State.LogTables,
 		NumericBuckets: c.State.NumericBuckets,

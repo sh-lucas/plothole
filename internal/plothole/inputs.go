@@ -28,6 +28,7 @@ type inputGen struct {
 	genNamed     []*types.Named
 	sqlDBT       types.Type
 	pgxPoolT     types.Type
+	corrBase     int // leading default + unique correlated tuples from the last actions() call
 }
 
 func snake(s string) string {
@@ -293,6 +294,7 @@ func roundRobinTupleAlts(params [][]any, limit int) [][]any {
 
 // actions returns the argument lists to try for e (params after ctx), at most limit.
 func (ig *inputGen) actions(e *Entry, limit int) [][]json.RawMessage {
+	ig.corrBase = 0
 	if len(ig.explicit) > 0 {
 		if exp, ok := ig.explicit[e.Key]; ok {
 			var out [][]json.RawMessage
