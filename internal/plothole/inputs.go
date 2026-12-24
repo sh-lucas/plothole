@@ -25,6 +25,7 @@ type inputGen struct {
 	consts       []*types.Const          // module string constants reachable from the entry
 	colDomain    map[string][]string     // snake_case column name -> CHECK IN / configured values (text columns)
 	fieldConsts  map[*types.Var][]string // Go struct field -> constants module code compares it with
+	colHints     map[string]colHint      // snake_case column name -> what its CHECK constraints allow
 	genNamed     []*types.Named
 	sqlDBT       types.Type
 	pgxPoolT     types.Type
@@ -390,6 +391,7 @@ func newInputGen(s *Schema, e *Entry, consts []*types.Const, colValues map[strin
 		domainVals: map[string]bool{},
 		now:        time.Now().UTC().Truncate(time.Second).Format(time.RFC3339),
 		colDomain:  map[string][]string{},
+		colHints:   map[string]colHint{},
 	}
 	for _, c := range consts {
 		if e != nil && e.StrConsts[constant.StringVal(c.Val())] {
@@ -437,6 +439,9 @@ func newInputGen(s *Schema, e *Entry, consts []*types.Const, colValues map[strin
 			}
 			t := s.Tables[name]
 			for _, c := range t.Columns {
+				if _, ok := ig.colHints[c.Name]; !ok && !c.Hint.zero() {
+					ig.colHints[c.Name] = c.Hint
+				}
 				if len(c.Domain) > 0 && c.IsTextLike() && ig.colDomain[c.Name] == nil {
 					ig.colDomain[c.Name] = c.Domain
 				}
@@ -813,6 +818,8 @@ var formatValues = []struct {
 	{regexp.MustCompile(`(?i)cnpj`), "11222333000181", ""},
 	{regexp.MustCompile(`(?i)(cpf|documento|^doc)`), "52998224725", ""},
 	{regexp.MustCompile(`(?i)e-?mail`), "cliente@example.com", ""},
+	{regexp.MustCompile(`(?i)^(currency|moeda)`), "BRL", "USD"},
+	{regexp.MustCompile(`(?i)(time_?zone|^tz$|^fuso)`), "America/Sao_Paulo", "UTC"},
 	{regexp.MustCompile(`(?i)cep|zip|postal`), "01001000", ""},
 	// E.164 first (what seeds and regex CHECKs use); national digits-only form as an alternative
 	{regexp.MustCompile(`(?i)(celular|telefone|phone|fone|whats)`), "+5511987654321", "11987654321"},

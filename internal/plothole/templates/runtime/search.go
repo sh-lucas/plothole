@@ -19,6 +19,7 @@ import (
 )
 
 type plotholeRunner struct {
+	twins            map[int]int // extra action -> runs that ended like another action of its entrypoint, -1 once one did not
 	plan             *plotholePlan
 	env              *plotholeEnv
 	enc              *json.Encoder
@@ -46,19 +47,25 @@ type plotholeRunner struct {
 	coverErrs        map[string]string
 }
 
+func newPlotholeStats(n int) []plotholeActStat {
+	stats := make([]plotholeActStat, n)
+	for i := range stats {
+		stats[i].Errs = map[string]int{}
+		stats[i].InfraErrs = map[string]int{}
+	}
+	return stats
+}
+
 func newPlotholeRunner(plan *plotholePlan, env *plotholeEnv, enc *json.Encoder, workers int) *plotholeRunner {
 	maxEx := plan.MaxViolEx
 	if maxEx <= 0 {
 		maxEx = 3
 	}
-	stats := make([]plotholeActStat, len(plan.Actions))
-	for i := range stats {
-		stats[i].Errs = map[string]int{}
-		stats[i].InfraErrs = map[string]int{}
-	}
+	stats := newPlotholeStats(len(plan.Actions))
 	return &plotholeRunner{
 		plan:             plan,
 		env:              env,
+		twins:            map[int]int{},
 		enc:              enc,
 		workers:          workers,
 		maxEx:            maxEx,
@@ -111,6 +118,10 @@ func TestPlothole(t *testing.T) {
 
 	r := newPlotholeRunner(&plan, env, enc, workers)
 	r.loadSeeds(t)
+	if plan.Session {
+		r.runSession(t)
+		return
+	}
 	reachExpanded, reachQueued, reachDepthCut := r.runReachability()
 	r.emitCoverErrors()
 	r.runIdempotency()
@@ -341,6 +352,41 @@ func (r *plotholeRunner) loadSeeds(t *testing.T) {
 // expand runs every action from every frontier node; with grow, new states become nodes.
 // Jobs are dispatched in per-node contiguous chunks so workers reuse clean DB state across
 // read-only rejections while keeping all workers saturated.
+// plotholeTwinRuns is how many times in a row learned arguments must end exactly like other
+// arguments of the same entrypoint before the search stops spending runs on them.
+const plotholeTwinRuns = 40
+
+func (r *plotholeRunner) noteTwins(jobs []plotholeJob, results []plotholeJobResult) {
+	type at struct {
+		node  int
+		entry string
+		end   string
+	}
+	seen := map[at]bool{}
+	for i, res := range results {
+		a := r.plan.Actions[jobs[i].action]
+		if res.skipped || r.twins[jobs[i].action] < 0 {
+			continue
+		}
+		end := res.out.Err + res.out.Panic
+		if res.changed {
+			if res.newKey == "" {
+				continue // the state was not measured
+			}
+			end += "|" + res.newKey
+		}
+		k := at{jobs[i].node.ID, a.Entry, end}
+		switch {
+		case !a.Extra:
+		case len(res.out.Viol) > 0 || !seen[k]:
+			r.twins[jobs[i].action] = -1
+		default:
+			r.twins[jobs[i].action]++
+		}
+		seen[k] = true
+	}
+}
+
 func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) []*plotholeNode {
 	_ = depth
 	type jobSpan struct{ start, end int }
@@ -351,6 +397,9 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 		start := len(jobs)
 		for a := range r.plan.Actions {
 			if (r.plan.ClockActionIdx >= 0 && a == r.plan.ClockActionIdx) || r.plan.Actions[a].Entry == "plothole.AdvanceClock" {
+				continue
+			}
+			if r.twins[a] >= plotholeTwinRuns {
 				continue
 			}
 			jobs = append(jobs, plotholeJob{node: n, action: a})
@@ -401,6 +450,7 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 	close(next)
 	wg.Wait()
 
+	r.noteTwins(jobs, results)
 	var newFrontier []*plotholeNode
 	progress := map[int]bool{} // node ids whose runs failed in a new way
 	for i, res := range results {
@@ -422,23 +472,34 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 		}
 		if res.out.InfraErr != "" {
 			msg := res.out.InfraErr
-			if len(msg) > 120 {
-				msg = msg[:120]
+			if len(msg) > 300 {
+				msg = msg[:300]
 			}
 			st.InfraErrs[msg]++
 		} else if res.out.Panic != "" {
 			st.Panics++
 			msg := res.out.Panic
-			if len(msg) > 120 {
-				msg = msg[:120]
+			if len(msg) > 300 {
+				msg = msg[:300]
 			}
 			st.Errs["panic: "+msg]++
 		} else if res.out.Err != "" {
 			msg := res.out.Err
-			if len(msg) > 120 {
-				msg = msg[:120]
+			if len(msg) > 300 {
+				msg = msg[:300]
 			}
 			st.Errs[msg]++
+		}
+		if res.out.InfraErr == "" && (res.out.Err != "" || res.out.Panic != "") {
+			if res.stmts == 0 {
+				st.NoSQL++
+			}
+			if res.stmts > st.MaxRan {
+				st.MaxRan = res.stmts
+			}
+			if strings.HasPrefix(res.out.Err, "plothole: timeout:") {
+				st.Slow++
+			}
 		}
 		if grow && j.node.Reach && res.out.Err != "" {
 			sig := r.plan.Actions[j.action].Entry + "|" + plotholeErrSig(res.out.Err)
@@ -691,9 +752,13 @@ func (r *plotholeRunner) runLegalPreStates() {
 	}
 }
 
+func (st *plotholeActStat) summary() map[string]any {
+	return map[string]any{"runs": st.Runs, "reach_runs": st.ReachRuns, "reach_ok": st.ReachOK, "ok_wrote": st.OKWrote, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "idem_timeouts": st.IdemTimeouts, "no_sql": st.NoSQL, "max_ran": st.MaxRan, "slow": st.Slow, "errs": st.Errs, "infra_errs": st.InfraErrs}
+}
+
 func (r *plotholeRunner) emitSummary(reachExpanded, reachQueued, reachDepthCut, raceRuns, raceStates int) {
 	for i, st := range r.stats {
-		r.enc.Encode(plotholeOut{Type: "stat", Action: i, Stats: map[string]any{"runs": st.Runs, "reach_runs": st.ReachRuns, "reach_ok": st.ReachOK, "ok_wrote": st.OKWrote, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "idem_timeouts": st.IdemTimeouts, "errs": st.Errs, "infra_errs": st.InfraErrs}})
+		r.enc.Encode(plotholeOut{Type: "stat", Action: i, Stats: st.summary()})
 	}
 	r.enc.Encode(plotholeOut{Type: "done", Stats: map[string]any{"states": len(r.nodes), "viol_count": r.violCount, "reach_viol_count": r.reachViol, "reach_expanded": reachExpanded, "reach_queued": reachQueued, "reach_depth_cut": reachDepthCut, "race_runs": raceRuns, "race_states": raceStates, "partial": plotholePartial.Load()}})
 }

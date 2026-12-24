@@ -1073,6 +1073,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	res.yields = rec.yieldN
 	wrote := rec.wrote
 	res.effect = rec.effect
+	res.stmts = len(rec.log)
 	openTx := rec.openTx
 	res.out.Viol = append([]plotholeViolation(nil), rec.viol...)
 	if len(res.out.Viol) > 0 {
@@ -1383,7 +1384,7 @@ func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) {
 		}
 		db := wk0.db
 		env.tabs = plotholeTables(db)
-		if rows, err := db.Query("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL ORDER BY name"); err == nil {
+		if rows, err := db.Query("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL ORDER BY rowid"); err == nil {
 			for rows.Next() {
 				var name, def string
 				if rows.Scan(&name, &def) == nil {
@@ -1457,7 +1458,11 @@ func (env *plotholeEnv) loadSeed(w int, s plotholeSeed, pendingCovers []plothole
 	}
 	db := wk.db
 	if err := env.insert(db, s.Stmts); err != nil {
-		return plotholeSeedLoad{}, s.Name + ": " + err.Error(), nil
+		// a generated state may hold the very rows a trigger creates: then it is taken verbatim
+		if s.fromFile() || env.trigDrop == "" || env.prepare(wk) != nil || env.restore(wk.db, s.Stmts) != nil {
+			return plotholeSeedLoad{}, s.Name + ": " + err.Error(), nil
+		}
+		db = wk.db
 	}
 	if fkErr := plotholeFKCheck(db); fkErr != "" {
 		return plotholeSeedLoad{}, s.Name + ": foreign_key_check: " + fkErr, nil

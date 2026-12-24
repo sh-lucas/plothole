@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -535,7 +536,7 @@ func TestSeedGenUUIDCompositePKAndColumnValues(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, st := range sd.Stmts {
-			if strings.Contains(st, "00000000-0000-4000-8000-000000000001") {
+			if regexp.MustCompile(`00000000-\d{4}-4000-8000-000000000001`).MatchString(st) {
 				sawUUID = true
 			}
 			if strings.Contains(st, "'pro'") {

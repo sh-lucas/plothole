@@ -29,6 +29,8 @@ type Column struct {
 
 type FK struct {
 	ID       int
+	Name     string // constraint name (Postgres)
+	OnDelete string // NO ACTION, CASCADE, SET NULL...
 	Cols     []string
 	RefTable string
 	RefCols  []string
@@ -47,6 +49,8 @@ type Schema struct {
 	Tables map[string]*Table
 	Order  []string
 	SQL    []string // statements to recreate it (files' contents)
+	// Triggers holds every trigger with the code it runs
+	Triggers []triggerDef
 }
 
 var reCheckIn = regexp.MustCompile(`(?is)CHECK\s*\(\s*"?(\w+)"?\s+IN\s*\(([^()]*)\)\s*\)`)
@@ -162,6 +166,7 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 				refTable string
 				from     string
 				to       string
+				onDelete string
 			}
 			byID := map[int][]fkPart{}
 			for fr.Next() {
@@ -178,6 +183,7 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 					refTable: strings.ToLower(table),
 					from:     strings.ToLower(from),
 					to:       strings.ToLower(to.String),
+					onDelete: strings.ToUpper(b),
 				})
 			}
 			fr.Close()
@@ -189,7 +195,7 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 			for _, id := range ids {
 				parts := byID[id]
 				sort.Slice(parts, func(i, j int) bool { return parts[i].seq < parts[j].seq })
-				fk := &FK{ID: id, RefTable: parts[0].refTable}
+				fk := &FK{ID: id, RefTable: parts[0].refTable, OnDelete: parts[0].onDelete}
 				for _, p := range parts {
 					fk.Cols = append(fk.Cols, p.from)
 					fk.RefCols = append(fk.RefCols, p.to)
@@ -201,6 +207,20 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 		s.Order = append(s.Order, t.Name)
 	}
 	sort.Strings(s.Order)
+	tr, err := db.Query(`SELECT tbl_name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL ORDER BY name`)
+	if err != nil {
+		return nil, nil, err
+	}
+	for tr.Next() {
+		var d triggerDef
+		if err := tr.Scan(&d.Table, &d.Body); err != nil {
+			tr.Close()
+			return nil, nil, err
+		}
+		d.Table = strings.ToLower(d.Table)
+		s.Triggers = append(s.Triggers, d)
+	}
+	tr.Close()
 	// Resolve omitted FK target columns against referenced PKs and populate single-column FK shortcuts.
 	for _, name := range s.Order {
 		t := s.Tables[name]
@@ -304,6 +324,19 @@ func (c *Column) IsUUID() bool {
 // IsTextLike reports whether a column holds text/string or enum values.
 func (c *Column) IsTextLike() bool {
 	return c.IsEnum || strings.Contains(c.Type, "TEXT") || strings.Contains(c.Type, "CHAR")
+}
+
+// IsNumeric reports whether a column holds a plain number.
+func (c *Column) IsNumeric() bool {
+	if c.IsTextLike() || c.IsUUID() || strings.Contains(c.Type, "INTERVAL") || strings.Contains(c.Type, "POINT") || strings.HasSuffix(c.Type, "[]") {
+		return false
+	}
+	for _, k := range []string{"INT", "REAL", "NUM", "DEC", "FLOA", "DOUB", "MONEY"} {
+		if strings.Contains(c.Type, k) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsState says whether a column has a closed domain (CHECK IN / ENUM) — the "machine" and flag columns.

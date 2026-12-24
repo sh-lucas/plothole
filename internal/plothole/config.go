@@ -74,6 +74,7 @@ type SearchCfg struct {
 	MaxRuns     *int   `yaml:"max_runs"`
 	ArgVariants *int   `yaml:"arg_variants"`
 	RaceStates  *int   `yaml:"race_states"`
+	Synthesize  *bool  `yaml:"synthesize"`
 	NoLegal     bool   `yaml:"no_legal"`
 	Workers     int    `yaml:"workers"`
 	Timeout     string `yaml:"timeout"`
@@ -473,6 +474,7 @@ func (c *Config) CheckOpts() CheckOpts {
 		Entries:        c.Entries.Include,
 		EntriesExclude: c.Entries.Exclude,
 		NoLegal:        c.Search.NoLegal,
+		Synthesize:     c.Search.Synthesize == nil || *c.Search.Synthesize,
 		ArgVariants:    *c.Search.ArgVariants,
 		Checks:         c.Checks,
 		Policy:         c.Policy,

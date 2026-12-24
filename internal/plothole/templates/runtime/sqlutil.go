@@ -557,11 +557,16 @@ func plotholeResolveJSON(raw json.RawMessage, nowStr string, fetch func(tab, col
 	walk = func(x any) any {
 		switch t := x.(type) {
 		case map[string]any:
+			var plus int64 // "add": seconds for $now, units for a numeric $id
+			if n, okN := t["add"].(json.Number); okN {
+				plus, _ = n.Int64()
+			}
 			if _, isNow := t["$now"]; isNow {
-				if nowStr != "" {
-					return nowStr
+				base := time.Now().UTC().Truncate(time.Second)
+				if parsed, err := time.Parse(time.RFC3339, nowStr); err == nil {
+					base = parsed
 				}
-				return time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
+				return base.Add(time.Duration(plus) * time.Second).Format(time.RFC3339)
 			}
 			if tab, isID := t["$id"].(string); isID {
 				var idx int64
@@ -579,15 +584,15 @@ func plotholeResolveJSON(raw json.RawMessage, nowStr string, fetch func(tab, col
 				}
 				switch rv := vals[idx].(type) {
 				case int64:
-					return json.Number(fmt.Sprint(rv))
+					return json.Number(fmt.Sprint(rv + plus))
 				case int32:
-					return json.Number(fmt.Sprint(rv))
+					return json.Number(fmt.Sprint(int64(rv) + plus))
 				case int16:
-					return json.Number(fmt.Sprint(rv))
+					return json.Number(fmt.Sprint(int64(rv) + plus))
 				case uint32:
-					return json.Number(fmt.Sprint(rv))
+					return json.Number(fmt.Sprint(int64(rv) + plus))
 				case float64:
-					return json.Number(fmt.Sprint(rv))
+					return json.Number(fmt.Sprint(rv + float64(plus)))
 				case [16]byte:
 					return plotholeFormatVal(rv)
 				case string:

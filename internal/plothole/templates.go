@@ -20,6 +20,7 @@ var commonRuntimeFiles = []string{
 	"sqlutil.go",
 	"backend_common.go",
 	"search.go",
+	"probe.go",
 	"idem.go",
 	"race.go",
 }

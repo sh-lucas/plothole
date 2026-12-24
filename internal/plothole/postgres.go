@@ -468,6 +468,8 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 			// Foreign keys (simple and composite) preserving conkey/confkey order.
 			fkr, err := conn.Query(ctx, `
 				SELECT con.oid,
+				       con.conname::text,
+				       CASE con.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END,
 				       refc.relname,
 				       array_agg(a.attname::text ORDER BY u.ord),
 				       array_agg(ra.attname::text ORDER BY u.ord)
@@ -477,7 +479,7 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 				JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum
 				JOIN pg_catalog.pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = u.refattnum
 				WHERE con.conrelid = $1 AND con.contype = 'f'
-				GROUP BY con.oid, refc.relname
+				GROUP BY con.oid, con.conname, con.confdeltype, refc.relname
 				ORDER BY con.oid`, d.oid)
 			if err != nil {
 				return nil, fmt.Errorf("introspect FKs of %s: %w", d.name, err)
@@ -485,13 +487,13 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 			fkIdx := 0
 			for fkr.Next() {
 				var conOID uint32
-				var refTable string
+				var conName, onDelete, refTable string
 				var cols, refCols []string
-				if err := fkr.Scan(&conOID, &refTable, &cols, &refCols); err != nil {
+				if err := fkr.Scan(&conOID, &conName, &onDelete, &refTable, &cols, &refCols); err != nil {
 					fkr.Close()
 					return nil, err
 				}
-				fk := &FK{ID: fkIdx, RefTable: strings.ToLower(refTable)}
+				fk := &FK{ID: fkIdx, Name: conName, OnDelete: onDelete, RefTable: strings.ToLower(refTable)}
 				fkIdx++
 				for i := range cols {
 					fk.Cols = append(fk.Cols, strings.ToLower(cols[i]))
@@ -558,5 +560,24 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 			}
 		}
 	}
-	return s, nil
+	tr, err := conn.Query(ctx, `
+		SELECT c.relname, pg_catalog.pg_get_functiondef(t.tgfoid)
+		FROM pg_catalog.pg_trigger t
+		JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND NOT t.tgisinternal AND NOT c.relispartition
+		ORDER BY t.tgname`)
+	if err != nil {
+		return nil, fmt.Errorf("introspect pg_trigger: %w", err)
+	}
+	defer tr.Close()
+	for tr.Next() {
+		var d triggerDef
+		if err := tr.Scan(&d.Table, &d.Body); err != nil {
+			return nil, err
+		}
+		d.Table = strings.ToLower(d.Table)
+		s.Triggers = append(s.Triggers, d)
+	}
+	return s, tr.Err()
 }

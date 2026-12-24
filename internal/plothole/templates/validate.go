@@ -12,7 +12,7 @@ import (
 	"github.com/go-playground/validator/v10"
 )
 
-var tagValidator = validator.New(validator.WithRequiredStructEnabled())
+var tagValidator = validator.New() // the options production sets are unknown: the defaults refuse the least
 
 func init() { validateFn = validateTags }
 

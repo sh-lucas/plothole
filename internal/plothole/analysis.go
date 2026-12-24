@@ -36,6 +36,8 @@ type Analysis struct {
 	// (d.Version == "A", switch d.Kind { case "x": }); keyed by *types.Var so unrelated structs
 	// (including stdlib types like http.Request.Method) never collide on bare field names.
 	fieldConsts map[*types.Var][]string
+	// boxed records which module types the program itself turns into each interface
+	boxed map[string]bool
 }
 
 // Site is a call of a query from module code.
@@ -57,6 +59,7 @@ type Entry struct {
 	Sites     []Site
 	StrConsts map[string]bool
 	Reach     []*ssa.Function
+	side      map[string]bool // tables written through triggers and cascades
 }
 
 func pinGoToolchain() {
@@ -164,6 +167,9 @@ func Analyze(p *Project) (*Analysis, error) {
 		}
 	}
 	sort.Slice(a.ModPkgs, func(i, j int) bool { return a.ModPkgs[i].Pkg.Path() < a.ModPkgs[j].Pkg.Path() })
+	for _, l := range [][]*types.Named{a.modNamed, a.genNamed} { // collected from maps
+		sort.Slice(l, func(i, j int) bool { return types.TypeString(l[i], nil) < types.TypeString(l[j], nil) })
+	}
 	for _, sp := range a.ModPkgs {
 		sc := sp.Pkg.Scope()
 		for _, n := range sc.Names() {
@@ -261,6 +267,33 @@ func (a *Analysis) collectFieldConsts() map[*types.Var][]string {
 		out[f] = vals
 	}
 	return out
+}
+
+// usedAs reports whether the module's own code passes an n where iface is expected: of several
+// implementations, the one the program wires is the one to check.
+func (a *Analysis) usedAs(n *types.Named, iface *types.Interface) bool {
+	if a.boxed == nil {
+		a.boxed = map[string]bool{}
+		for fn := range ssautil.AllFunctions(a.Prog) {
+			if !a.isModFn(fn) {
+				continue
+			}
+			for _, b := range fn.Blocks {
+				for _, in := range b.Instrs {
+					mi, ok := in.(*ssa.MakeInterface)
+					if !ok {
+						continue
+					}
+					t := mi.X.Type()
+					if p, ok := types.Unalias(t).(*types.Pointer); ok {
+						t = p.Elem()
+					}
+					a.boxed[types.TypeString(t, nil)+" as "+types.TypeString(mi.Type().Underlying(), nil)] = true
+				}
+			}
+		}
+	}
+	return a.boxed[types.TypeString(n, nil)+" as "+types.TypeString(iface, nil)]
 }
 
 func (a *Analysis) isModFn(fn *ssa.Function) bool {
@@ -588,14 +621,15 @@ func (a *Analysis) reach(e *Entry) {
 	}
 }
 
-// WritesTable reports whether e can write table (insert/update/delete).
+// WritesTable reports whether e can write table (insert/update/delete), itself or through a
+// trigger or cascade.
 func (e *Entry) WritesTable(table string) bool {
 	for _, q := range e.Writes {
 		if q.DML.Table == table {
 			return true
 		}
 	}
-	return false
+	return e.side[table]
 }
 
 // WriteTableList returns the sorted unique table names written by e.

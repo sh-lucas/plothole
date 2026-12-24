@@ -44,7 +44,9 @@ type SeedSpace struct {
 	Initial    int
 	Truncated  bool
 	Sampled    bool
-	Refused    string // why no synthetic pre-state could be built
+	Refused    string   // why no synthetic pre-state could be built
+	Bootstrap  []string // tables filled for the fallback initial state (bootstrap.go)
+	Fallback   bool     // Generate found no initial state
 }
 
 type SeedGen struct {
@@ -57,6 +59,7 @@ type SeedGen struct {
 	MaxCand      int
 	Pref         map[string]map[string]int // column name -> literal compared with '=' in the code's queries -> count
 	Inserts      []*DML                    // INSERT statements of the project: initial values of the root
+	Inserted     map[string]bool           // tables a checked entrypoint inserts into, left empty by Bootstrap
 	ColumnValues map[string][]string       // "table.col" (lowercase) -> override domain/default values
 }
 
@@ -100,6 +103,12 @@ func (g *SeedGen) colPKValue(t *Table, c *Column, id int) string {
 			}
 			return g.sqlLit(c, dom[idx])
 		}
+	}
+	if t != nil && c != nil && c.IsUUID() {
+		// rows of different tables never share a UUID in production: if they did here, an id
+		// passed where another table's id belongs would go unnoticed
+		n := sort.SearchStrings(g.S.Order, t.Name) + 1
+		return fmt.Sprintf("'00000000-%04d-4000-8000-%012d'", n, id)
 	}
 	return pkValue(c, id)
 }
@@ -362,6 +371,7 @@ var (
 	reSeedCNPJ  = regexp.MustCompile(`(?i)(^|_)cnpj($|_)`)
 	reSeedEmail = regexp.MustCompile(`(?i)(^|_)e?_?mail$`)
 	reSeedPhone = regexp.MustCompile(`(?i)(^|_)(phone|celular|telefone|fone|whatsapp)$`)
+	reSeedZone  = regexp.MustCompile(`(?i)(^|_)(time_?zone|tz|fuso)$`)
 	reSeedMoney = regexp.MustCompile(`(?i)(^|_)(currency|moeda|currency_code)$`)
 	reSeedCEP   = regexp.MustCompile(`(?i)(^|_)(cep|zip|zip_code|postal_code)$`)
 )
@@ -460,8 +470,10 @@ func seedFormatValue(colName string, id int) (string, bool) {
 		return fmt.Sprintf("user%d@example.com", id), true
 	case reSeedPhone.MatchString(colName):
 		return fmt.Sprintf("+551198765%04d", id%10000), true
+	case reSeedZone.MatchString(colName):
+		return "America/Sao_Paulo", true
 	case reSeedMoney.MatchString(colName):
-		return "BRL", true
+		return []string{"BRL", "USD", "EUR", "GBP", "JPY"}[(id-1)%5], true
 	case reSeedCEP.MatchString(colName):
 		return fmt.Sprintf("%08d", 1001000+id), true
 	}
@@ -858,7 +870,7 @@ type baseRowError struct{ error }
 func (e *baseRowError) Unwrap() error { return e.error }
 
 // Initials is Generate with a fallback: a schema that refuses every hand-made row (a trigger that
-// demands more than column types tell) still has one reachable start, the empty database.
+// demands more than column types tell) still has a start, the reference rows it does accept.
 func (g *SeedGen) Initials(db *sql.DB) ([]Seed, *SeedSpace, error) {
 	seeds, sp, err := g.Generate(db)
 	if base := (*baseRowError)(nil); errors.As(err, &base) {
@@ -870,8 +882,10 @@ func (g *SeedGen) Initials(db *sql.DB) ([]Seed, *SeedSpace, error) {
 		return nil, nil, err
 	}
 	if sp.Initial == 0 {
-		seeds = append([]Seed{{Name: "empty", Initial: true}}, seeds...)
-		sp.Initial, sp.Kept = 1, len(seeds)
+		sp.Fallback = true
+		if seeds, err = g.addBootstrap(db, seeds, sp); err != nil {
+			return nil, nil, err
+		}
 	}
 	return seeds, sp, nil
 }

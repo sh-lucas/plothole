@@ -71,6 +71,7 @@ type plotholeRec struct {
 	dirty        map[string]bool
 	wrote        bool
 	effect       bool // a write statement changed at least one row
+	uncounted    bool // a write statement did not say how many rows it changed
 	inTx         map[uint32]bool
 	pidsA        map[uint32]bool
 	pidsB        map[uint32]bool
@@ -101,11 +102,19 @@ func (r *plotholeRec) setInTx(pid uint32, v bool) {
 // noteRows records whether a write statement touched any row: an UPDATE that matches nothing ran,
 // but exercised nothing.
 func (r *plotholeRec) noteRows(kind string, tag pgconn.CommandTag, err error) {
-	if err != nil || kind != "write" || (tag.RowsAffected() == 0 && !strings.HasPrefix(tag.String(), "TRUNCATE")) {
+	if err != nil || kind != "write" {
 		return
 	}
+	verb, _, _ := strings.Cut(tag.String(), " ")
 	r.mu.Lock()
-	r.effect = true
+	switch verb {
+	case "INSERT", "UPDATE", "DELETE", "MERGE", "COPY":
+		r.effect = r.effect || tag.RowsAffected() > 0
+	case "TRUNCATE":
+		r.effect = true
+	default: // WITH x AS (UPDATE ...) SELECT counts the rows of the SELECT; CALL and DO count none
+		r.uncounted = true
+	}
 	r.mu.Unlock()
 }
 
@@ -685,7 +694,10 @@ type plotholeEnv struct {
 	seqs       []plotholePGSeq
 	uuidCols   []plotholePGUUIDCol
 	insertCols map[string][]string
-	replica    bool // the role may disable triggers while a state is copied
+	replica    bool   // the role may disable triggers while a state is copied
+	trigOff    string // otherwise: statements that turn the schema's triggers off and on again
+	trigOn     string
+	triggers   bool // the schema has triggers of its own
 }
 
 func (env *plotholeEnv) trackDB(dbName string) {
@@ -930,18 +942,28 @@ type plotholePGExec interface {
 
 // exactTx runs fn in one transaction that copies rows verbatim. A dump is a state that already
 // went through the schema's triggers, so replaying it must not fire them again (an audit trigger
-// would duplicate rows, an append-only trigger would refuse the reset). When the role may not
-// turn triggers off, constraints are at least deferred to the end of the copy.
+// would duplicate rows, an append-only trigger would refuse the reset). A role that may not switch
+// the session to replica owns the tables it created, so it turns their triggers off one by one.
 func (env *plotholeEnv) exactTx(ctx context.Context, wk *plotholeWorker, fn func(tx pgx.Tx) error) error {
 	return pgx.BeginFunc(ctx, wk.inspectPool, func(tx pgx.Tx) error {
-		mode := "SET CONSTRAINTS ALL DEFERRED"
 		if env.replica {
-			mode = "SET LOCAL session_replication_role = replica"
+			if _, err := tx.Exec(ctx, "SET LOCAL session_replication_role = replica"); err != nil {
+				return err
+			}
+			return fn(tx)
 		}
-		if _, err := tx.Exec(ctx, mode); err != nil {
+		if _, err := tx.Exec(ctx, "SET CONSTRAINTS ALL DEFERRED; "+env.trigOff); err != nil {
 			return err
 		}
-		return fn(tx)
+		if err := fn(tx); err != nil {
+			return err
+		}
+		if env.trigOn == "" {
+			return nil
+		}
+		// a table with checks still pending cannot be altered
+		_, err := tx.Exec(ctx, "SET CONSTRAINTS ALL IMMEDIATE; "+env.trigOn)
+		return err
 	})
 }
 
@@ -1031,7 +1053,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 		rec.pre[name] = true
 	}
 	rec.dirty = map[string]bool{}
-	rec.wrote, rec.effect = false, false
+	rec.wrote, rec.effect, rec.uncounted = false, false, false
 	rec.yieldN, rec.yieldAt = 0, 0
 	rec.mu.Unlock()
 	act := plan.Actions[j.action]
@@ -1057,6 +1079,8 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	res.yields = rec.yieldN
 	wrote := rec.wrote
 	res.effect = rec.effect
+	uncounted := rec.uncounted
+	res.stmts = len(rec.log)
 	inTx := len(rec.inTx) > 0
 	res.out.Viol = append([]plotholeViolation(nil), rec.viol...)
 	if len(res.out.Viol) > 0 {
@@ -1073,6 +1097,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	wk.idCache = nil
 	afterKey, after := plotholeKey(bg, wk.inspectPool, plan)
 	res.changed = afterKey != beforeKey
+	res.effect = res.effect || uncounted && res.changed
 	if len(res.out.Viol) > 0 {
 		res.out.Before = before
 		res.out.After = after
@@ -1392,6 +1417,21 @@ func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) {
 		_, err := tx.Exec(bg, "SET LOCAL session_replication_role = replica")
 		return err
 	}) == nil
+	{
+		err := wk0.inspectPool.QueryRow(bg, `
+			SELECT COALESCE(string_agg(format('ALTER TABLE %s DISABLE TRIGGER %I;', t.tgrelid::regclass, t.tgname), ' '), ''),
+			       COALESCE(string_agg(format('ALTER TABLE %s ENABLE %s TRIGGER %I;', t.tgrelid::regclass,
+			                CASE t.tgenabled WHEN 'A' THEN 'ALWAYS' WHEN 'R' THEN 'REPLICA' ELSE '' END, t.tgname), ' '), '')
+			FROM pg_catalog.pg_trigger t
+			JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = 'public' AND NOT t.tgisinternal AND t.tgenabled <> 'D' AND NOT c.relispartition`).Scan(&env.trigOff, &env.trigOn)
+		if err != nil {
+			env.close()
+			t.Fatalf("list triggers: %v", err)
+		}
+		env.triggers = env.trigOn != ""
+	}
 	seqs, err := plotholePGDiscoverSeqs(bg, wk0.inspectPool)
 	if err != nil {
 		env.close()
@@ -1472,7 +1512,7 @@ func (env *plotholeEnv) loadSeed(w int, s plotholeSeed, pendingCovers []plothole
 	// One transaction per seed, so constraints deferred to COMMIT see the whole state. Triggers
 	// fire: these are the first writes of the rows, not a copy.
 	failed := ""
-	if err := pgx.BeginFunc(bg, wk.inspectPool, func(tx pgx.Tx) error {
+	insert := func(tx pgx.Tx) error {
 		for _, stmt := range s.Stmts {
 			if plotholeTxControl(stmt) {
 				continue
@@ -1483,8 +1523,14 @@ func (env *plotholeEnv) loadSeed(w int, s plotholeSeed, pendingCovers []plothole
 			}
 		}
 		return nil
-	}); err != nil {
-		return plotholeSeedLoad{}, s.Name + ": " + failed + err.Error(), nil
+	}
+	if err := pgx.BeginFunc(bg, wk.inspectPool, insert); err != nil {
+		msg := s.Name + ": " + failed + err.Error()
+		// a generated state may hold the very rows a trigger creates: then it is taken verbatim,
+		// foreign keys included, since the generator's own database already judged those
+		if s.fromFile() || !env.triggers || env.prepare(wk) != nil || env.exactTx(bg, wk, insert) != nil {
+			return plotholeSeedLoad{}, msg, nil
+		}
 	}
 	sl, se := env.inspectLoadedSeed(bg, wk.inspectPool, s.Name, s.Initial, pendingCovers)
 	return sl, se, nil

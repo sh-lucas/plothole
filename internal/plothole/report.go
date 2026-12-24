@@ -87,6 +87,7 @@ type Report struct {
 	Holds         []ReportHold         `json:"holds"`
 	Covers        []ReportCover        `json:"covers,omitempty"`
 	Coverage      []ReportCoverage     `json:"coverage"`
+	Arguments     []ReportArguments    `json:"arguments,omitempty"`
 	Unwired       []ReportUnwired      `json:"unwired,omitempty"`
 	ContextNotes  []string             `json:"context_notes,omitempty"`
 	SeedErrors    []string             `json:"seed_errors,omitempty"`
@@ -162,6 +163,7 @@ type ReportExample struct {
 	Panic        string                     `json:"panic,omitempty"`
 	Post         string                     `json:"post"`
 	Rows         []string                   `json:"rows"`
+	Derived      string                     `json:"derived,omitempty"` // how synthesis reached these arguments
 	WritesBefore []string                   `json:"writes_before,omitempty"`
 }
 
@@ -742,6 +744,9 @@ func buildReportWithCovers(invs []*Invariant, covers []*Cover, sp *SeedSpace, se
 					Panic:     ex.Panic,
 					Rows:      append([]string(nil), vv.Rows...),
 				}
+				if ex.Action >= 0 && ex.Action < len(actions) {
+					rex.Derived = actions[ex.Action].Label
+				}
 				if rex.Reachable {
 					rex.Seed, rex.Trace = r.trace(ex.From, actions)
 				} else {
@@ -894,14 +899,7 @@ func buildReportWithCovers(invs []*Invariant, covers []*Cover, sp *SeedSpace, se
 		})
 	}
 
-	var uk []string
-	for k := range h.unwired {
-		uk = append(uk, k)
-	}
-	sort.Strings(uk)
-	for _, k := range uk {
-		rep.Unwired = append(rep.Unwired, ReportUnwired{Entry: k, Reason: h.unwired[k]})
-	}
+	uk := rep.addUnwired(h)
 
 	rep.Holds = evaluateHolds(preserved, covers, rep.Covers, h, uk, es, r.partial)
 	rep.Coverage = buildCoverage(h.entries, actions, r.stats, es)
@@ -915,6 +913,18 @@ func buildReportWithCovers(invs []*Invariant, covers []*Cover, sp *SeedSpace, se
 	}
 	rep.EvaluatePolicy(policy)
 	return rep
+}
+
+func (r *Report) addUnwired(h *harness) []string {
+	var uk []string
+	for k := range h.unwired {
+		uk = append(uk, k)
+	}
+	sort.Strings(uk)
+	for _, k := range uk {
+		r.Unwired = append(r.Unwired, ReportUnwired{Entry: k, Reason: h.unwired[k]})
+	}
+	return uk
 }
 
 // FormatJSON renders r as a single formatted JSON document to w.
@@ -980,6 +990,9 @@ func FormatText(w io.Writer, r *Report) error {
 				}
 				fmt.Fprintf(w, "    pre:   %s\n", ex.Pre)
 				fmt.Fprintf(w, "    call:  %s\n", callString(ex.Call, ex.Args, ex.Ctx))
+				if ex.Derived != "" {
+					fmt.Fprintf(w, "    args:  %s\n", ex.Derived)
+				}
 				var steps []string
 				for i, l := range ex.Ran {
 					if i == ex.FailAt {
@@ -1147,4 +1160,43 @@ func stateView(pre, post []string, focus map[string]map[string]bool) (string, st
 		postOut = append(postOut, r.table+"("+strings.Join(kv, " ")+r.mult+")")
 	}
 	return strings.Join(preOut, " "), strings.Join(postOut, " ")
+}
+
+// probeResults turns the per-action statistics of a probe run into what synthesis learns from.
+func (r *results) probeResults(n int) []probeRes {
+	out := make([]probeRes, n)
+	for i := range out {
+		st := r.stats[i]
+		if st == nil {
+			continue
+		}
+		bad := 0
+		type ec struct {
+			msg string
+			n   int
+		}
+		var errs []ec
+		for _, k := range []string{"errs", "infra_errs"} {
+			m, _ := st[k].(map[string]any)
+			for msg, c := range m {
+				f, _ := c.(float64)
+				bad += int(f)
+				if k == "errs" {
+					errs = append(errs, ec{msg, int(f)})
+				}
+			}
+		}
+		sort.Slice(errs, func(a, b int) bool {
+			if errs[a].n != errs[b].n {
+				return errs[a].n > errs[b].n
+			}
+			return errs[a].msg < errs[b].msg
+		})
+		out[i] = probeRes{runs: num(st, "runs"), wrote: num(st, "ok_wrote"), noSQL: num(st, "no_sql"), maxRan: num(st, "max_ran"), slow: num(st, "slow") > 0}
+		out[i].ok = out[i].runs - bad
+		for _, e := range errs {
+			out[i].errs = append(out[i].errs, e.msg)
+		}
+	}
+	return out
 }

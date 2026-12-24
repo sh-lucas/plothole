@@ -7,6 +7,7 @@ package run
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -22,6 +23,7 @@ type plotholeCover struct {
 }
 
 type plotholeAction struct {
+	Extra       bool                       `json:"extra,omitempty"` // learned arguments: dropped once they prove redundant
 	Entry       string                     `json:"entry"`
 	Args        []json.RawMessage          `json:"args"`
 	Ctx         map[string]json.RawMessage `json:"ctx,omitempty"`
@@ -29,6 +31,9 @@ type plotholeAction struct {
 	WriteTables []string                   `json:"write_tables,omitempty"`
 	ReadTables  []string                   `json:"read_tables,omitempty"`
 }
+
+// fromFile reports whether the project wrote the seed; the others are generated rows.
+func (s plotholeSeed) fromFile() bool { return strings.HasPrefix(s.Name, "file:") }
 
 type plotholeSeed struct {
 	Name    string   `json:"name"`
@@ -55,6 +60,7 @@ type plotholePlan struct {
 	LogTables        []string                        `json:"log_tables"`
 	NumericBuckets   map[string]map[string][]float64 `json:"numeric_buckets,omitempty"`
 	Seeds            []plotholeSeed                  `json:"seeds"`
+	Session          bool                            `json:"session,omitempty"` // answer probe commands instead of checking
 	Actions          []plotholeAction                `json:"actions"`
 	Depth            int                             `json:"depth"`
 	MaxStates        int                             `json:"max_states"`
@@ -143,6 +149,7 @@ type plotholeJobResult struct {
 	bad          map[string]bool
 	changed      bool
 	effect       bool // the call wrote at least one row
+	stmts        int  // statements it ran
 	skipped      bool
 	yields       int
 	focus        string
@@ -185,6 +192,9 @@ type plotholeActStat struct {
 	Runs, Changed, Panics, Viol int
 	ReachRuns, ReachOK          int // runs from reachable states, and those that completed without error and wrote
 	OKWrote                     int // runs from any state that completed without error and wrote
+	NoSQL                       int // failures before any statement: no database state can change them
+	MaxRan                      int // most statements a failing run got through
+	Slow                        int // runs that hit the per-call deadline
 	IdemTimeouts                int // idempotency retries that hit the per-call deadline
 	Errs                        map[string]int
 	InfraErrs                   map[string]int
