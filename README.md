@@ -93,7 +93,13 @@ plothole writers -c plothole.yaml account.status
 # Inspect the generated pre-state space for the configured invariants
 plothole seeds -c plothole.yaml
 
-# Run invariant, race, idempotency, and clock checks against real module code
+# See which generated arguments each entrypoint accepts, and what it answers to the rest
+plothole args -c plothole.yaml
+
+# Switch off each rule of the code in turn and list the ones no invariant would miss
+plothole guards -c plothole.yaml
+
+# Run invariant, race, failure, idempotency, and clock checks against real module code
 plothole check -c plothole.yaml -v
 
 # Emit machine-readable JSON report (for CI)
@@ -179,6 +185,8 @@ search:
   max_seeds: 2000
   max_runs: 400000
   arg_variants: 16
+  synthesize: true  # learn arguments from the types, the schema and what the code answers
+  faults: true      # repeat working calls with one SQL statement failing at a time
   race_states: 40
   no_legal: false
   workers: 0
@@ -190,6 +198,7 @@ policy:
     - race
     - partial
     - idempotency # also accepts "legal", "weak" (weak HOLDS), and "uncovered" (unreached -- cover:)
+    - fault       # an invariant broken when a statement fails; "stuck" is for broken -- leaves:
   ignore: []      # invariant or cover names to ignore in policy evaluation
 
 output:
@@ -219,6 +228,36 @@ SELECT id FROM account WHERE status = 'closed';
 ```
 
 `-- cover:` queries live in the same SQL file as invariants and must not reference `pre.*`. When `-- for:` is omitted, a cover applies to every invariant sharing at least one table with it; use `-- for: inv1, inv2` (or `-- for: *`) to bind explicitly. Reaching a cover promotes that state to priority 0 in Phase 1; leaving a cover unreached demotes applicable `HOLDS` to `HOLDS (weak)` and fails CI when `uncovered` is in `policy.fail_on`.
+
+An invariant says what must never happen. `-- leaves:` says what must stay possible, and finds the opposite bug: a valid operation the code refuses.
+
+```sql
+-- leaves: open_offer_can_be_refused
+-- by: Service.Refuse
+SELECT id FROM offer WHERE status = 'open';
+```
+
+For every reached state with such a row, some call must make the row leave the query. `-- by:` limits which entrypoints count; without it any does. The first column says which row it is. The verdicts are `LEAVES`, `STUCK` (rows left in other states but not in this one, shown with the path and the code's answers), `NEVER LEAVES` (nothing can, or no working arguments were found), and `unseen` or `unfinished` when it could not be checked.
+
+## Learned Arguments
+
+`inputs:` is optional. Plothole starts from the types, the schema and the texts the code compares a field with (including maps and lists of valid values), then reads each refusal to decide what to change next, and finally tries boundary values: a repeated id, blank text, more than the stored balance. `plothole args` shows the result. An entrypoint that rejects everything needs an entry in `inputs:`, a `PlotholeSeed` hook, or a dependency it was not given.
+
+## Failing Statements
+
+`check` repeats working calls and makes one SQL statement fail at a time, comparing the whole database with what the call leaves normally:
+
+- `VIOLATED (when a statement fails)`: an invariant broke.
+- `SWALLOWED`: the call reported success, but something is missing.
+- `HALF WRITTEN`: it reported an error, but part of the work stayed.
+- `WRITTEN TWICE`: everything was saved, it reported an error, and the retry wrote again.
+- `CHANGED ANYWAY`: it reported an error and wrote something else instead, often on purpose.
+
+Columns that differ between two identical runs (times, random codes) are ignored. Only the first fails CI (`fault` in `policy.fail_on`, on by default); the others are for you to judge.
+
+## Rules Nobody Watches
+
+`plothole guards` switches off each `if … { return … }` and each `WHERE` condition that stopped a call. `UNWATCHED` means the database ended up different and no invariant objected, so deleting that rule would go unnoticed. `idle` rules were never tripped; a rule tripped only inside a goroutine also shows as idle.
 
 ## Reading the Verdicts
 
