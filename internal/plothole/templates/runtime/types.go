@@ -17,6 +17,14 @@ type plotholeInv struct {
 	SQL  string `json:"sql"`
 }
 
+// plotholeLeave is a query whose rows must be able to leave its result by one of the actions.
+type plotholeLeave struct {
+	Name    string   `json:"name"`
+	SQL     string   `json:"sql"`
+	Actions []int    `json:"actions"`
+	Tables  []string `json:"tables"` // the query reads these, or they point to one it reads
+}
+
 type plotholeCover struct {
 	Name string `json:"name"`
 	SQL  string `json:"sql"`
@@ -55,6 +63,7 @@ type plotholePlan struct {
 	Schema           []string                        `json:"schema"`
 	Invariants       []plotholeInv                   `json:"invariants"`
 	Covers           []plotholeCover                 `json:"covers,omitempty"`
+	Leaves           []plotholeLeave                 `json:"leaves,omitempty"`
 	StateTables      map[string][]string             `json:"state_tables"`
 	FocusTables      map[string][]string             `json:"focus_tables"`
 	PreTables        []string                        `json:"pre_tables"`
@@ -141,14 +150,18 @@ type plotholeOut struct {
 	Then     string                     `json:"then,omitempty"`   // guard: the later call that broke the invariant
 	Fault    string                     `json:"fault,omitempty"`  // what a failing statement (the K-th) led to
 	Expect   []string                   `json:"expect,omitempty"` // the state the call reaches when nothing fails
+	Lacks    []string                   `json:"lacks,omitempty"`  // rows it does not leave, of tables no state shows
+	Stays    []string                   `json:"stays,omitempty"`  // rows it leaves, of the same tables
 }
 
 func (o plotholeOut) done() bool { return o.Err == "" && o.Panic == "" && o.InfraErr == "" }
 
 type plotholeJob struct {
-	node   *plotholeNode
-	action int
-	fault  int // 1-based statement that fails; 0 for none
+	node    *plotholeNode
+	action  int
+	fault   int  // 1-based statement that fails; 0 for none
+	leaves  bool // evaluate plan.Leaves before and after the call
+	content bool // compare the whole database before and after (res.delta)
 }
 
 type plotholeJobResult struct {
@@ -164,15 +177,20 @@ type plotholeJobResult struct {
 	effect       bool     // the call wrote at least one row
 	fired        []string // guards it tripped and queries it ran, when plan.Guards is on
 	stmts        int      // statements it ran
+	way          string   // while learning: how the call worked (plotholeWay)
 	skipped      bool
 	missing      string // skipped because these references have no row
 	faulted      bool   // the statement chosen to fail was reached
+	wroteAfter   bool   // and the call wrote something after it
+	delta        plotholeDelta
 	yields       int
 	focus        string
 	root         string
 	tooBig       bool
 	coverHits    map[string][]string
 	coverErrs    map[string]string
+	in, still    [][]string // rows of each plan.Leaves query before and after the call
+	leaveErr     string
 }
 
 type plotholeIdemJob struct {
@@ -206,12 +224,13 @@ type plotholeEff struct {
 
 type plotholeActStat struct {
 	Runs, Changed, Panics, Viol int
-	ReachRuns, ReachOK          int // runs from reachable states, and those that completed without error and wrote
-	OKWrote                     int // runs from any state that completed without error and wrote
-	NoSQL                       int // failures before any statement: no database state can change them
-	MaxRan                      int // most statements a failing run got through
-	Slow                        int // runs that hit the per-call deadline
-	IdemTimeouts                int // idempotency retries that hit the per-call deadline
+	ReachRuns, ReachOK          int      // runs from reachable states, and those that completed without error and wrote
+	OKWrote                     int      // runs from any state that completed without error and wrote
+	NoSQL                       int      // failures before any statement: no database state can change them
+	Ways                        []string // different ways it completed with a write (plotholeWay)
+	MaxRan                      int      // most statements a failing run got through
+	Slow                        int      // runs that hit the per-call deadline
+	IdemTimeouts                int      // idempotency retries that hit the per-call deadline
 	Errs                        map[string]int
 	InfraErrs                   map[string]int
 	Missing                     map[string]int // references no row answered, in runs that could not start
@@ -250,6 +269,18 @@ func plotholePhase(p *plotholePlan, share float64) {
 	}
 	now := time.Now().UnixMilli()
 	plotholePhaseEnd.Store(now + int64(float64(p.DeadlineMS-now)*share))
+}
+
+// plotholeLeft is the time until the current phase ends.
+func plotholeLeft(p *plotholePlan) time.Duration {
+	if p.DeadlineMS == 0 {
+		return time.Hour
+	}
+	end := p.DeadlineMS
+	if e := plotholePhaseEnd.Load(); e > 0 {
+		end = min(end, e)
+	}
+	return time.Until(time.UnixMilli(end))
 }
 
 // plotholeStateKey combines the DB abstract key with the clock step when clock stepping is enabled.

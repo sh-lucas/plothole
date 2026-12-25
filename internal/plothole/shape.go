@@ -228,7 +228,8 @@ func (ig *inputGen) liveCols(name string, numeric bool) []liveCol {
 		}
 		seen[tn] = true
 		for _, c := range t.Columns {
-			if c.PK || c.FKTable != "" || len(c.Domain) > 0 || c.IsNumeric() != numeric {
+			// a number that is a key has a name that says so; a text (code, slug) often does not
+			if numeric && (c.PK || c.FKTable != "") || len(c.Domain) > 0 || c.IsNumeric() != numeric {
 				continue
 			}
 			if c.Name == sn {
@@ -466,6 +467,11 @@ func (sh *argShape) steps(ig *inputGen, cur any, words []string) []variant {
 		return nil
 	}
 	if ref, ok := cur.(map[string]any); ok && ref["$id"] != nil {
+		if !sh.optional && sh.wrap == "" { // Go code often says "none" with a zero id, and that is another path
+			if t := ig.schema.Tables[sh.tab]; t != nil && t.ByName[sh.col] != nil && t.ByName[sh.col].IsNumeric() {
+				add(false, jsonNum(0), "=0")
+			}
+		}
 		for _, i := range []int{0, 1, -1} {
 			m := map[string]any{"$id": ref["$id"], "col": ref["col"], "i": i}
 			add(false, m, " = %v", refText(m))

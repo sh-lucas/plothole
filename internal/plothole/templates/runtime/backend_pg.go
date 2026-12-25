@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"os"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -83,6 +82,7 @@ type plotholeRec struct {
 	effect       bool // a write statement changed at least one row
 	faultAt      int  // the statement of this run that loses its connection, 1-based
 	faulted      bool
+	wroteAfter   bool // a write took effect after the injected failure
 	uncounted    bool // a write statement did not say how many rows it changed
 	inTx         map[uint32]bool
 	pidsA        map[uint32]bool
@@ -119,6 +119,7 @@ func (r *plotholeRec) noteRows(kind string, tag pgconn.CommandTag, err error) {
 	}
 	verb, _, _ := strings.Cut(tag.String(), " ")
 	r.mu.Lock()
+	r.wroteAfter = r.wroteAfter || r.faulted
 	switch verb {
 	case "INSERT", "UPDATE", "DELETE", "MERGE", "COPY":
 		r.effect = r.effect || tag.RowsAffected() > 0
@@ -709,6 +710,7 @@ type plotholeWorker struct {
 	loadedNodeID int
 	clean        bool
 	idCache      map[string][]any
+	content      plotholeContent // of the loaded state, once a job asked for it
 }
 
 type plotholeEnv struct {
@@ -1056,7 +1058,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 		return
 	}
 	bg := context.Background()
-	if !wk.clean || wk.loadedNodeID != j.node.ID {
+	if !wk.clean || j.node.ID < 0 || wk.loadedNodeID != j.node.ID { // the made-up nodes reuse their ids
 		if err := env.prepare(wk); err != nil {
 			res.out.InfraErr = "reset: " + err.Error()
 			return
@@ -1072,6 +1074,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 		wk.loadedNodeID = j.node.ID
 		wk.clean = true
 		wk.idCache = map[string][]any{}
+		wk.content = nil
 	}
 	rec := wk.rec
 	rec.mu.Lock()
@@ -1083,9 +1086,31 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	}
 	rec.dirty = map[string]bool{}
 	rec.wrote, rec.effect, rec.uncounted = false, false, false
-	rec.faultAt, rec.faulted = j.fault, false
+	rec.faultAt, rec.faulted, rec.wroteAfter = j.fault, false, false
 	rec.yieldN, rec.yieldAt = 0, 0
 	rec.mu.Unlock()
+	inLeaves := func() (out [][]string) {
+		if !j.leaves {
+			return nil
+		}
+		for _, l := range plan.Leaves {
+			rows, err := plotholePGIDsErr(bg, wk.inspectPool, l.SQL)
+			if err != nil {
+				res.leaveErr = l.Name + ": " + err.Error()
+			}
+			out = append(out, rows)
+		}
+		return out
+	}
+	res.in = inLeaves()
+	if j.content {
+		if wk.content == nil {
+			if wk.content, err = plotholePGReadAll(bg, wk.inspectPool, plan.TopoTables); err != nil {
+				res.out.InfraErr = err.Error()
+				return
+			}
+		}
+	}
 	act := plan.Actions[j.action]
 	res.out.Ctx = act.Ctx
 	nowStr := env.clockTime(j.node.ClockStep).Format(time.RFC3339)
@@ -1112,7 +1137,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	res.effect = rec.effect
 	uncounted := rec.uncounted
 	res.stmts = len(rec.log)
-	res.faulted, rec.faultAt = rec.faulted, 0
+	res.faulted, res.wroteAfter, rec.faultAt = rec.faulted, rec.wroteAfter, 0
 	inTx := len(rec.inTx) > 0
 	res.out.Viol = append([]plotholeViolation(nil), rec.viol...)
 	if len(res.out.Viol) > 0 || j.fault != 0 {
@@ -1128,13 +1153,27 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	wk.clean = false
 	wk.idCache = nil
 	afterKey, after := plotholeKey(bg, wk.inspectPool, plan)
+	res.still = inLeaves()
 	res.changed = afterKey != beforeKey
+	if j.content {
+		now, err := plotholePGReadAll(bg, wk.inspectPool, plan.TopoTables)
+		if err != nil {
+			res.out.InfraErr = err.Error()
+			return
+		}
+		res.delta = plotholeDiff(wk.content, now)
+	}
+	if plan.Session {
+		rec.mu.Lock()
+		res.way = plotholeWay(rec.log, before, after)
+		rec.mu.Unlock()
+	}
 	res.effect = res.effect || uncounted && res.changed
 	if len(res.out.Viol) > 0 || j.fault != 0 {
 		res.out.Before = before
 		res.out.After = after
 	}
-	if res.changed && needDump {
+	if (res.changed || !res.delta.empty()) && needDump {
 		res.newDBKey = afterKey
 		res.newKey = plotholeStateKey(afterKey, j.node.ClockStep, plan.ClockStepMS)
 		res.pretty = after
@@ -1182,45 +1221,40 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	return
 }
 
-// plotholePGIdemSnap returns a canonical full-DB snapshot across all public tables (excluding
-// auto-updated timestamp columns like updated_at) so idempotency checks detect duplicate rows,
-// outbox/log inserts, and unbucketed numeric changes.
-func plotholePGIdemSnap(ctx context.Context, pool *pgxpool.Pool, tables []string) (string, error) {
-	var parts []string
+// plotholePGReadAll returns the whole content of the given tables.
+func plotholePGReadAll(ctx context.Context, pool *pgxpool.Pool, tables []string) (out plotholeContent, err error) {
 	for _, t := range tables {
 		rows, err := pool.Query(ctx, fmt.Sprintf("SELECT * FROM public.%s", plotholePGQuoteIdent(t)))
 		if err != nil {
-			return "", fmt.Errorf("idem snap %s: %w", t, err)
+			return nil, fmt.Errorf("read %s: %w", t, err)
 		}
-		fds := rows.FieldDescriptions()
-		var keep []int
-		for i, fd := range fds {
+		var cols []string
+		for _, fd := range rows.FieldDescriptions() {
 			if !plotholeIsAutoUpdatedCol(fd.Name) {
-				keep = append(keep, i)
+				cols = append(cols, fd.Name)
 			}
 		}
-		var trows []string
 		for rows.Next() {
 			vals, err := rows.Values()
 			if err != nil {
 				rows.Close()
-				return "", err
+				return nil, err
 			}
-			lits := make([]string, len(keep))
-			for j, idx := range keep {
-				lits[j] = plotholeFormatVal(vals[idx])
+			r := plotholeRowData{table: t, cols: cols}
+			for i, fd := range rows.FieldDescriptions() {
+				if !plotholeIsAutoUpdatedCol(fd.Name) {
+					r.vals = append(r.vals, plotholeFormatVal(vals[i]))
+				}
 			}
-			trows = append(trows, strings.Join(lits, "\x1f"))
+			out = append(out, r)
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return "", err
-		}
+		err = rows.Err()
 		rows.Close()
-		sort.Strings(trows)
-		parts = append(parts, t+":["+strings.Join(trows, "\x1e")+"]")
+		if err != nil {
+			return nil, err
+		}
 	}
-	return strings.Join(parts, "\n"), nil
+	return out, nil
 }
 
 func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, changed bool, ok bool) {
@@ -1253,7 +1287,7 @@ func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, ch
 	act := plan.Actions[job.action]
 	out.Ctx = act.Ctx
 	_, before := plotholeKey(bg, wk.inspectPool, plan)
-	beforeSnap, err := plotholePGIdemSnap(bg, wk.inspectPool, plan.TopoTables)
+	beforeSnap, err := plotholePGReadAll(bg, wk.inspectPool, plan.TopoTables)
 	if err != nil {
 		out.InfraErr = "idem snap: " + err.Error()
 		return out, false, false
@@ -1274,12 +1308,12 @@ func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, ch
 		return out, false, false
 	}
 	_, after := plotholeKey(bg, wk.inspectPool, plan)
-	afterSnap, err := plotholePGIdemSnap(bg, wk.inspectPool, plan.TopoTables)
+	afterSnap, err := plotholePGReadAll(bg, wk.inspectPool, plan.TopoTables)
 	if err != nil {
 		out.InfraErr = "idem snap: " + err.Error()
 		return out, false, false
 	}
-	changed = afterSnap != beforeSnap
+	changed = afterSnap.String() != beforeSnap.String()
 	if changed || len(out.Viol) > 0 {
 		out.Changed = changed
 		out.Before = before

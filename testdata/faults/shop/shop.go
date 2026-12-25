@@ -10,7 +10,11 @@ import (
 
 type Shop struct{ d *sql.DB }
 
-func New(d *sql.DB) *Shop { return &Shop{d: d} }
+// New turns on WAL mode, as most services with SQLite do.
+func New(d *sql.DB) *Shop {
+	d.Exec("PRAGMA journal_mode=WAL")
+	return &Shop{d: d}
+}
 
 func (s *Shop) inTx(ctx context.Context, fn func(q *db.Queries) error) error {
 	tx, err := s.d.BeginTx(ctx, nil)

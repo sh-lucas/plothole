@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -57,6 +58,7 @@ type probeRes struct {
 	maxRan  int // most statements a failing run got through
 	slow    bool
 	errs    []string       // most frequent first
+	ways    []string       // the different ways it completed with a write
 	deep    []int          // states where it got the furthest
 	deepErr string         // and what it answered there
 	missing map[string]any // when nothing ran: the references no row answered, as table.column.index
@@ -77,6 +79,11 @@ type synthEntry struct {
 	beam     []*candidate
 	typed    *candidate // built from the shapes alone; always worth repairing
 	accepted []*candidate
+	ways     map[string]bool
+	fresh    []*candidate // accepted, and ran a sequence of statements no earlier one did
+	effect   []*candidate // the same statements as an earlier one, and wrote a value no earlier one did
+	mixed    []*candidate // nothing new but the combination
+	explored map[*candidate]bool
 	quiet    *candidate // completed, but wrote nothing
 	extras   []*candidate
 	grown    map[*candidate]bool // accepted arguments already used to build states
@@ -113,10 +120,12 @@ const (
 	synthBeam   = 4
 	synthRounds = 10
 	synthPerEnt = 40
+	synthWays   = 5  // rounds that look for new ways
+	synthFresh  = 12 // argument lists kept because they work in a new way, per entrypoint
 )
 
 func newSynthEntry(ig *inputGen, e *Entry, static []actionInput, payloads []map[string]json.RawMessage) *synthEntry {
-	s := &synthEntry{e: e, ig: ig, payloads: payloads, tried: map[string]*candidate{}, res: map[string]probeRes{}, sigs: map[string]bool{}, grown: map[*candidate]bool{}}
+	s := &synthEntry{e: e, ig: ig, payloads: payloads, tried: map[string]*candidate{}, res: map[string]probeRes{}, sigs: map[string]bool{}, ways: map[string]bool{}, explored: map[*candidate]bool{}, grown: map[*candidate]bool{}}
 	s.shapes = ig.entryShapes(e)
 	for _, a := range static {
 		c := &candidate{ctx: a.Ctx, base: true}
@@ -686,6 +695,27 @@ func (s *session) close() error {
 func (s *synthEntry) learn(c *candidate, r probeRes) {
 	k := c.key()
 	old := s.res[k]
+	if r.accepted() {
+		newPath, newValue, newMix := false, false, false
+		for _, w := range r.ways {
+			path, values, _ := strings.Cut(w, "/")
+			newPath, newMix = newPath || !s.ways[path], newMix || !s.ways[w]
+			s.ways[path], s.ways[w] = true, true
+			for _, v := range strings.Fields(values) {
+				newValue = newValue || !s.ways[v]
+				s.ways[v] = true
+			}
+		}
+		switch {
+		case slices.Contains(s.fresh, c) || slices.Contains(s.effect, c) || slices.Contains(s.mixed, c):
+		case newPath:
+			s.fresh = append(s.fresh, c)
+		case newValue:
+			s.effect = append(s.effect, c)
+		case newMix:
+			s.mixed = append(s.mixed, c)
+		}
+	}
 	if old.accepted() { // accepted once is accepted: later states may refuse it
 		return
 	}
@@ -777,6 +807,16 @@ func (s *synthEntry) trimBeam() {
 	}
 }
 
+// freshest lists the arguments that work in different ways, the ones most apart first: up to two
+// thirds are other paths through the code, the rest write other values on the same path.
+func (s *synthEntry) freshest() []*candidate {
+	out := append([]*candidate(nil), s.fresh...)
+	for i, c := range s.effect {
+		out = slices.Insert(out, min(len(out), 3*i+2), c)
+	}
+	return append(out, s.mixed...)
+}
+
 func (y *synthesizer) late() bool { return time.Until(y.until) < 2*time.Second }
 
 // run learns arguments for every entrypoint.
@@ -848,6 +888,34 @@ func (y *synthesizer) run() error {
 			idle = 0
 		}
 	}
+	// What is accepted is varied further while it keeps opening new ways through the code: an offer
+	// to nobody in particular leads to the whole search for candidates.
+	for round := 1; round <= synthWays; round++ {
+		if y.until.Add(-y.keep).Before(time.Now()) {
+			break
+		}
+		jobs = nil
+		for _, s := range y.entries {
+			if s.given {
+				continue
+			}
+			for _, c := range s.freshest() {
+				if s.explored[c] || len(s.explored) >= 3*round {
+					continue
+				}
+				s.explored[c] = true
+				for _, m := range s.mutations(c, false, "", synthPerEnt) {
+					jobs = append(jobs, probeJob{s: s, c: m})
+				}
+			}
+		}
+		if len(jobs) == 0 {
+			break
+		}
+		if err := y.runProbe(fmt.Sprintf("new ways %d", round), jobs); err != nil {
+			return err
+		}
+	}
 	jobs = nil
 	bound := map[*synthEntry][]*candidate{}
 	for _, s := range y.entries {
@@ -915,6 +983,12 @@ func (s *synthEntry) choose(bound []*candidate, limit int) {
 			s.extras = append(s.extras, c)
 		}
 	}
+	for i, c := range s.freshest() {
+		if i < synthFresh && !slices.Contains(s.extras, c) {
+			s.extras = append(s.extras, c)
+		}
+	}
+	limit += len(s.extras) / 2
 	for _, c := range append(risky, plain...) {
 		if len(s.extras) < limit {
 			s.extras = append(s.extras, c)
@@ -927,6 +1001,23 @@ func (s *synthEntry) choose(bound []*candidate, limit int) {
 	}
 	if len(s.accepted) == 0 {
 		s.extras = append(s.extras, s.beam...)
+	}
+	if s.ig.guards {
+		// what a rule refuses before touching the database is what trips that rule
+		var keys []string
+		for k := range s.tried {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		seen := map[string]bool{}
+		for _, k := range keys {
+			r := s.res[k]
+			if r.runs == 0 || r.noSQL != r.runs || r.slow || len(r.errs) == 0 || seen[r.errs[0]] || len(seen) == 20 {
+				continue
+			}
+			seen[r.errs[0]] = true
+			s.extras = append(s.extras, s.tried[k])
+		}
 	}
 }
 
@@ -941,6 +1032,11 @@ func (s *synthEntry) actions() []planAction {
 			lead[c.key()] = true
 		}
 	}
+	for i, c := range s.freshest() {
+		if i < 6 {
+			lead[c.key()] = true
+		}
+	}
 	add := func(c *candidate, extra bool) {
 		if k := c.key(); !seen[k] {
 			seen[k] = true
@@ -952,7 +1048,7 @@ func (s *synthEntry) actions() []planAction {
 	}
 	for _, c := range s.static {
 		r := s.res[c.key()]
-		if !s.given && !s.ig.clockEnabled && len(s.accepted) > 0 && r.runs > 0 && r.noSQL == r.runs && !r.slow {
+		if !s.given && !s.ig.clockEnabled && !s.ig.guards && len(s.accepted) > 0 && r.runs > 0 && r.noSQL == r.runs && !r.slow {
 			continue
 		}
 		if !c.base && !r.accepted() {

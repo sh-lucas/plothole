@@ -10,3 +10,11 @@ INSERT INTO receipt (account_id) VALUES (?);
 SELECT balance FROM account WHERE id = ?;
 -- name: DropReceipts :exec
 DELETE FROM receipt WHERE account_id = ?;
+-- name: CreateTicket :exec
+INSERT INTO ticket (code, status) VALUES (?, 'new');
+-- name: CreateLine :exec
+INSERT INTO line (code) VALUES (?);
+-- name: GetTicket :one
+SELECT status FROM ticket WHERE code = ?;
+-- name: SetTicket :exec
+UPDATE ticket SET status = ? WHERE code = ?;

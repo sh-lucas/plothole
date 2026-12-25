@@ -1916,7 +1916,7 @@ func TestHarnessCommonSQLAndOverlap(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module commontest\n\ngo 1.27\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"types.go", "sqlutil.go"} {
+	for _, name := range []string{"types.go", "sqlutil.go", "content.go"} {
 		src, err := renderTemplateFile("templates/runtime/"+name, "")
 		if err != nil {
 			t.Fatal(err)

@@ -32,6 +32,24 @@ func (q *Queries) CreateAccount(ctx context.Context) error {
 	return err
 }
 
+const createLine = `-- name: CreateLine :exec
+INSERT INTO line (code) VALUES (?)
+`
+
+func (q *Queries) CreateLine(ctx context.Context, code string) error {
+	_, err := q.db.ExecContext(ctx, createLine, code)
+	return err
+}
+
+const createTicket = `-- name: CreateTicket :exec
+INSERT INTO ticket (code, status) VALUES (?, 'new')
+`
+
+func (q *Queries) CreateTicket(ctx context.Context, code string) error {
+	_, err := q.db.ExecContext(ctx, createTicket, code)
+	return err
+}
+
 const dropReceipts = `-- name: DropReceipts :exec
 DELETE FROM receipt WHERE account_id = ?
 `
@@ -50,6 +68,17 @@ func (q *Queries) GetBalance(ctx context.Context, id int64) (int64, error) {
 	var balance int64
 	err := row.Scan(&balance)
 	return balance, err
+}
+
+const getTicket = `-- name: GetTicket :one
+SELECT status FROM ticket WHERE code = ?
+`
+
+func (q *Queries) GetTicket(ctx context.Context, code string) (string, error) {
+	row := q.db.QueryRowContext(ctx, getTicket, code)
+	var status string
+	err := row.Scan(&status)
+	return status, err
 }
 
 const insertEntry = `-- name: InsertEntry :exec
@@ -72,5 +101,19 @@ INSERT INTO receipt (account_id) VALUES (?)
 
 func (q *Queries) InsertReceipt(ctx context.Context, accountID int64) error {
 	_, err := q.db.ExecContext(ctx, insertReceipt, accountID)
+	return err
+}
+
+const setTicket = `-- name: SetTicket :exec
+UPDATE ticket SET status = ? WHERE code = ?
+`
+
+type SetTicketParams struct {
+	Status string
+	Code   string
+}
+
+func (q *Queries) SetTicket(ctx context.Context, arg SetTicketParams) error {
+	_, err := q.db.ExecContext(ctx, setTicket, arg.Status, arg.Code)
 	return err
 }

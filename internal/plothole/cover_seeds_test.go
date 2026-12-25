@@ -40,10 +40,11 @@ SELECT id FROM orders WHERE status = 'paid';
 		t.Fatal(err)
 	}
 
-	invs, covers, err := ParseSpec(valid)
+	spec, err := ParseSpec(valid)
 	if err != nil {
 		t.Fatalf("ParseSpec(valid): %v", err)
 	}
+	invs, covers := spec.Invariants, spec.Covers
 	if len(invs) != 2 {
 		t.Fatalf("got %d invs, want 2", len(invs))
 	}
@@ -147,7 +148,7 @@ SELECT id FROM orders WHERE 1=0;
 -- cover: alone
 SELECT id FROM orders;
 `,
-			wantSub: "no `-- name:` blocks",
+			wantSub: "no `-- name:`",
 		},
 	}
 
@@ -157,11 +158,39 @@ SELECT id FROM orders;
 			if err := os.WriteFile(p, []byte(tc.content), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			_, _, err := ParseSpec(p)
+			_, err := ParseSpec(p)
 			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
 				t.Fatalf("ParseSpec(%s) err = %v, want substring %q", tc.name, err, tc.wantSub)
 			}
 		})
+	}
+}
+
+func TestParseSpecLeaves(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "inv.sql")
+	parse := func(src string) (*Spec, error) {
+		if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return ParseSpec(p)
+	}
+	spec, err := parse("-- leaves: open_offer\n-- Somebody answers.\n-- by: Service.Accept, Service.Decline\nSELECT id FROM offer WHERE status = 'open';\n")
+	if err != nil {
+		t.Fatal(err) // a file may hold promises only
+	}
+	l := spec.Leaves[0]
+	if l.Name != "open_offer" || l.Doc != "Somebody answers." || !slices.Equal(l.By, []string{"Service.Accept", "Service.Decline"}) || !slices.Equal(l.Refs.Tables, []string{"offer"}) {
+		t.Errorf("got %+v", l)
+	}
+	for src, want := range map[string]string{
+		"-- leaves: a\n-- by:\nSELECT id FROM offer;":                              "empty -- by:",
+		"-- leaves: a\nSELECT id FROM pre.offer;":                                  "cannot reference pre",
+		"-- leaves: a\nSELECT id FROM offer;\n-- leaves: a\nSELECT id FROM offer;": "duplicate",
+		"-- name: a\nSELECT id FROM offer;\n-- leaves: a\nSELECT id FROM offer;":   "conflicts",
+	} {
+		if _, err := parse(src); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: %v, want %q", src, err, want)
+		}
 	}
 }
 

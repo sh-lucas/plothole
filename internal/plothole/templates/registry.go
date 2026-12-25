@@ -484,7 +484,7 @@ var tracks sync.Map // goroutine id -> *[]string
 func SwitchOff(id int, from, to string) { switchedOff.Store(&offRule{id, from, to}) }
 
 // Guard is the condition of an if that stops a call.
-func Guard(id int, cond bool) bool {
+func Guard[B ~bool](id int, cond B) bool {
 	if !cond {
 		return false
 	}

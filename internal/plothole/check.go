@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -72,6 +73,7 @@ type plan struct {
 	Schema           []string                        `json:"schema"`
 	Invariants       []planInv                       `json:"invariants"`
 	Covers           []planCover                     `json:"covers,omitempty"`
+	Leaves           []planLeave                     `json:"leaves,omitempty"`
 	StateTables      map[string][]string             `json:"state_tables"`
 	FocusTables      map[string][]string             `json:"focus_tables"`
 	PreTables        []string                        `json:"pre_tables"`
@@ -106,6 +108,13 @@ type plan struct {
 type planInv struct {
 	Name string `json:"name"`
 	SQL  string `json:"sql"`
+}
+
+type planLeave struct {
+	Name    string   `json:"name"`
+	SQL     string   `json:"sql"`
+	Actions []int    `json:"actions"`
+	Tables  []string `json:"tables"`
 }
 
 type planCover struct {
@@ -499,10 +508,11 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	} else if !a.usesModernc() {
 		return nil, fmt.Errorf("sqlite engine requires modernc.org/sqlite in target go.mod")
 	}
-	invs, covers, err := ParseSpec(o.InvFile)
+	spec, err := ParseSpec(o.InvFile)
 	if err != nil {
 		return nil, err
 	}
+	invs, covers := spec.Invariants, spec.Covers
 	var fileSeeds []Seed
 	if len(o.SeedFiles) > 0 {
 		fileSeeds, err = LoadSeedFiles(o.SeedFiles)
@@ -514,7 +524,10 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	// narrows what is checked and reported, not what the search can see. A table that gates an
 	// entrypoint is often referenced by another invariant only; dropping it from the abstract
 	// state would freeze it and hide paths the full run finds.
-	allInvs := invs
+	allInvs := slices.Clone(invs)
+	for _, l := range spec.Leaves { // what a promise reads is part of the state too
+		allInvs = append(allInvs, &Invariant{Name: l.Name, SQL: l.SQL, Refs: l.Refs})
+	}
 	if o.Only != "" {
 		keep := map[string]bool{}
 		for _, n := range strings.Split(o.Only, ",") {
@@ -618,7 +631,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			return nil, pgErr
 		}
 		defer pgEnv.Cleanup()
-		expandSpecViews(schema, allInvs, covers)
+		expandSpecViews(schema, allInvs, covers, spec.Leaves)
 		sg := &SeedGen{
 			S:            schema,
 			Invs:         allInvs,
@@ -657,7 +670,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			return nil, err
 		}
 		defer sdb.Close()
-		expandSpecViews(schema, allInvs, covers)
+		expandSpecViews(schema, allInvs, covers, spec.Leaves)
 		sg := &SeedGen{
 			S:            schema,
 			Invs:         allInvs,
@@ -823,6 +836,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	for _, e := range h.entries {
 		ig := newInputGen(schema, e, a.consts, colValues, o.ExplicitInputs, space.Root)
 		ig.clockEnabled = clockEnabled
+		ig.guards = o.Guards
 		ig.genNamed = a.genNamed
 		ig.fieldConsts = a.fieldConsts
 		ig.sqlDBT = sqlDBT
@@ -1069,6 +1083,28 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			clockStepMS = 1
 		}
 	}
+	for _, l := range spec.Leaves {
+		if o.Only != "" || o.Guards {
+			break
+		}
+		p := planLeave{Name: l.Name, SQL: l.SQL, Tables: slices.Clone(l.Refs.Tables)}
+		// what makes a job move on is often a row of the job: its accepted offer
+		for _, tn := range schema.Order {
+			if t := schema.Tables[tn]; !slices.Contains(p.Tables, tn) && slices.ContainsFunc(t.FKs, func(fk *FK) bool { return slices.Contains(l.Refs.Tables, fk.RefTable) }) {
+				p.Tables = append(p.Tables, tn)
+			}
+		}
+		for i, act := range actions {
+			writes := slices.ContainsFunc(l.Refs.Tables, func(t string) bool { return slices.Contains(act.WriteTables, t) })
+			if len(l.By) == 0 && act.Lead && writes || slices.ContainsFunc(l.By, func(by string) bool { return namesEntry(by, act.Entry) }) {
+				p.Actions = append(p.Actions, i)
+			}
+		}
+		if len(p.Actions) == 0 {
+			return nil, fmt.Errorf("leaves %q: no checked entrypoint is named %s", l.Name, strings.Join(l.By, ", "))
+		}
+		pl.Leaves = append(pl.Leaves, p)
+	}
 	pl.Seeds, pl.Actions, pl.ClockActionIdx, pl.ClockStepMS = seeds, actions, clockActionIdx, clockStepMS
 	if o.Timeout > 0 {
 		// the harness stops starting runs at the deadline and reports what it did; the
@@ -1097,6 +1133,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	}
 	rep := buildReportWithCovers(invs, covers, space, seeds, actions, h, res, time.Since(t0), time.Since(tb), o.Policy)
 	rep.RaceStats.IntraTx = pl.IntraTxRaces
+	rep.addLeaves(spec.Leaves, res, actions, focusColumns(space), o.Policy)
 	rep.Arguments = learned
 	if space.Fallback {
 		rep.ContextNotes = append(rep.ContextNotes, space.bootstrapNote())
@@ -1105,12 +1142,15 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	return rep, nil
 }
 
-func expandSpecViews(s *Schema, invs []*Invariant, covers []*Cover) {
+func expandSpecViews(s *Schema, invs []*Invariant, covers []*Cover, leaves []*Leave) {
 	for _, inv := range invs {
 		s.expandViews(inv.Refs)
 	}
 	for _, c := range covers {
 		s.expandViews(c.Refs)
+	}
+	for _, l := range leaves {
+		s.expandViews(l.Refs)
 	}
 }
 
@@ -1325,7 +1365,7 @@ func InspectSeedsWithOpts(w io.Writer, a *Analysis, o CheckOpts) error {
 			return err
 		}
 		defer pgEnv.Cleanup()
-		expandSpecViews(s, invs, nil)
+		expandSpecViews(s, invs, nil, nil)
 		g := &SeedGen{S: s, Invs: invs, Dialect: "postgres", Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 20000, Inserts: a.P.inserts(), ColumnValues: colValues, Inserted: insertedBy(a.Entries)}
 		if o.OnlySeedFiles {
 			sp, err = g.Space()

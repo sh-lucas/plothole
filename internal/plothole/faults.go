@@ -21,10 +21,11 @@ func (r *results) reportFaults(actions []planAction, focus map[string]map[string
 			f.Violations = append(f.Violations, v.Inv)
 		}
 		for _, row := range x.Expect {
-			if !slices.Contains(x.After, row) {
+			if x.Fault != "saved" && !slices.Contains(x.After, row) {
 				f.Missing = append(f.Missing, row)
 			}
 		}
+		f.Missing, f.Stays = append(f.Missing, x.Lacks...), x.Stays
 		// the same outcome for another statement of the same call is the same finding
 		same := slices.IndexFunc(out, func(o ReportFault) bool {
 			return o.Entry == f.Entry && o.Kind == f.Kind && slices.Equal(o.Violations, f.Violations)
@@ -37,7 +38,7 @@ func (r *results) reportFaults(actions []planAction, focus map[string]map[string
 		}
 		out = append(out, f)
 	}
-	rank := map[string]int{"invariant": 0, "swallowed": 1, "partial": 2, "saved": 3}
+	rank := map[string]int{"invariant": 0, "swallowed": 1, "partial": 2, "saved": 3, "other": 4}
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
 		if rank[a.Kind] != rank[b.Kind] {
@@ -67,6 +68,8 @@ func formatFaults(w io.Writer, r *Report) {
 			fmt.Fprintf(w, "HALF WRITTEN  %s returns an error when %s fails, but part of its writes stay\n", f.Entry, what)
 		case "saved":
 			fmt.Fprintf(w, "WRITTEN TWICE  %s returns an error when %s fails although everything was saved, and a retry writes again\n", f.Entry, what)
+		case "other":
+			fmt.Fprintf(w, "CHANGED ANYWAY  %s returns an error when %s fails, and writes something after that\n", f.Entry, what)
 		case "swallowed":
 			fmt.Fprintf(w, "SWALLOWED  %s returns success although %s failed, and the result is not the usual one\n", f.Entry, what)
 		}
@@ -81,6 +84,9 @@ func formatFaults(w io.Writer, r *Report) {
 			fmt.Fprintf(w, "  said:  %s\n", clip(f.Err, 160))
 		}
 		fmt.Fprintf(w, "  pre:   %s\n  post:  %s   (* = changed)\n", f.Pre, f.Post)
+		if len(f.Stays) > 0 {
+			fmt.Fprintf(w, "  stays: %s\n", strings.Join(f.Stays, " "))
+		}
 		if len(f.Missing) > 0 {
 			fmt.Fprintf(w, "  lacks: %s\n", strings.Join(f.Missing, " "))
 		}

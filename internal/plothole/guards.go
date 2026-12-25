@@ -41,7 +41,7 @@ type ReportGuard struct {
 	Stmt string `json:"query,omitempty"` // the query the condition belongs to
 	// Kind: caught (an invariant broke), unwatched (the database ended up different and no
 	// invariant objected), backed (something else refused the call), same (no visible difference),
-	// idle (the search never tripped it)
+	// untested (the time ran out), idle (the search never tripped it)
 	Kind       string   `json:"kind"`
 	Entry      string   `json:"entry,omitempty"`
 	Args       string   `json:"args,omitempty"`
@@ -97,18 +97,13 @@ func (a *Analysis) instrumentGuards(entries []*Entry, work, reg string, overlay 
 			var edits []edit
 			if a.inGenFile(f.Pos()) {
 				ast.Inspect(f, func(n ast.Node) bool {
-					call, ok := n.(*ast.CallExpr)
+					// the text of a query is a constant; the ones with a list of parameters copy it first
+					id, ok := n.(*ast.Ident)
 					if !ok {
 						return true
 					}
-					for _, arg := range call.Args {
-						id, ok := arg.(*ast.Ident)
-						if !ok {
-							continue
-						}
-						if c, ok := p.TypesInfo.Uses[id].(*types.Const); ok && strings.Contains(c.Val().ExactString(), "-- name: ") {
-							edits = append(edits, edit{off(id.Pos()), "zzguard.SQL("}, edit{off(id.End()), ")"})
-						}
+					if c, ok := p.TypesInfo.Uses[id].(*types.Const); ok && strings.Contains(c.Val().ExactString(), "-- name: ") {
+						edits = append(edits, edit{off(id.Pos()), "zzguard.SQL("}, edit{off(id.End()), ")"})
 					}
 					return true
 				})
@@ -123,22 +118,27 @@ func (a *Analysis) instrumentGuards(entries []*Entry, work, reg string, overlay 
 						by = append(by, e)
 					}
 					sort.Strings(by)
-					if !canRefuse(p.TypesInfo, fd) {
-						continue
-					}
-					ast.Inspect(fd.Body, func(n ast.Node) bool {
-						s, ok := n.(*ast.IfStmt)
-						if !ok || !isGuard(p.TypesInfo, s) {
+					var visit func(ft *ast.FuncType) func(n ast.Node) bool
+					visit = func(ft *ast.FuncType) func(n ast.Node) bool {
+						return func(n ast.Node) bool {
+							if lit, ok := n.(*ast.FuncLit); ok {
+								ast.Inspect(lit.Body, visit(lit.Type))
+								return false
+							}
+							s, ok := n.(*ast.IfStmt)
+							if !ok || !canRefuse(p.TypesInfo, ft) || !isGuard(p.TypesInfo, s) {
+								return true
+							}
+							ret := s.Body.List[len(s.Body.List)-1]
+							g := &guardSite{id: len(sites) + 1, pos: a.pos(s.If), entries: by,
+								cond: oneLine(string(src[off(s.Cond.Pos()):off(s.Cond.End())])),
+								exit: oneLine(string(src[off(ret.Pos()):off(ret.End())]))}
+							sites = append(sites, g)
+							edits = append(edits, edit{off(s.Cond.Pos()), "zzguard.Guard(" + strconv.Itoa(g.id) + ", "}, edit{off(s.Cond.End()), ")"})
 							return true
 						}
-						ret := s.Body.List[len(s.Body.List)-1]
-						g := &guardSite{id: len(sites) + 1, pos: a.pos(s.If), entries: by,
-							cond: oneLine(string(src[off(s.Cond.Pos()):off(s.Cond.End())])),
-							exit: oneLine(string(src[off(ret.Pos()):off(ret.End())]))}
-						sites = append(sites, g)
-						edits = append(edits, edit{off(s.Cond.Pos()), "zzguard.Guard(" + strconv.Itoa(g.id) + ", bool("}, edit{off(s.Cond.End()), "))"})
-						return true
-					})
+					}
+					ast.Inspect(fd.Body, visit(fd.Type))
 				}
 			}
 			if len(edits) == 0 {
@@ -167,13 +167,14 @@ func (a *Analysis) instrumentGuards(entries []*Entry, work, reg string, overlay 
 	return sites, nil
 }
 
-// canRefuse reports whether fd can stop a call: it returns an error, or nothing (an HTTP handler).
+// canRefuse reports whether a function can stop a call: it returns an error, or nothing (an HTTP
+// handler).
 // A function that only computes a value has branches, not rules.
-func canRefuse(info *types.Info, fd *ast.FuncDecl) bool {
-	if fd.Type.Results == nil || len(fd.Type.Results.List) == 0 {
+func canRefuse(info *types.Info, ft *ast.FuncType) bool {
+	if ft.Results == nil || len(ft.Results.List) == 0 {
 		return true
 	}
-	last := fd.Type.Results.List[len(fd.Type.Results.List)-1]
+	last := ft.Results.List[len(ft.Results.List)-1]
 	t := info.TypeOf(last.Type)
 	return t != nil && isError(t)
 }
@@ -228,6 +229,12 @@ func (r *results) reportGuards(sites []*guardSite, queries map[string]*Query, ac
 			g.Entry, g.Args, g.Err = actions[x.Action].Entry, x.Args, x.Err+x.Panic
 			g.Seed, g.Trace = r.trace(x.From, actions)
 			g.Pre, g.Post = stateView(x.Before, x.After, focus)
+			if len(x.Stays) > 0 {
+				g.Post += " and " + strings.Join(x.Stays, " ")
+			}
+			if len(x.Lacks) > 0 {
+				g.Post += " without " + strings.Join(x.Lacks, " ")
+			}
 			for _, v := range x.Viol {
 				g.Violations = append(g.Violations, v.Inv)
 			}
@@ -239,7 +246,7 @@ func (r *results) reportGuards(sites []*guardSite, queries map[string]*Query, ac
 			out = append(out, ReportGuard{Kind: "idle", Pos: s.pos, Cond: s.cond, Exit: s.exit, Entry: strings.Join(s.entries, ", ")})
 		}
 	}
-	rank := map[string]int{"unwatched": 0, "caught": 1, "backed": 2, "same": 3, "idle": 4}
+	rank := map[string]int{"unwatched": 0, "caught": 1, "backed": 2, "same": 3, "untested": 4, "idle": 5}
 	sort.SliceStable(out, func(i, j int) bool {
 		if rank[out[i].Kind] != rank[out[j].Kind] {
 			return rank[out[i].Kind] < rank[out[j].Kind]
@@ -269,6 +276,9 @@ func FormatGuards(w io.Writer, r *Report, verbose bool) {
 	fmt.Fprintf(w, "  %4d caught     without it an invariant breaks\n", count["caught"])
 	fmt.Fprintf(w, "  %4d backed     without it something else refuses the call\n", count["backed"])
 	fmt.Fprintf(w, "  %4d same       without it the calls it stopped change nothing\n", count["same"])
+	if count["untested"] > 0 {
+		fmt.Fprintf(w, "  %4d untested   the time ran out before its turn (-timeout)\n", count["untested"])
+	}
 	fmt.Fprintf(w, "  %4d idle       the search never tripped it, so nothing is known\n\n", count["idle"])
 	name := func(g ReportGuard) string {
 		if g.Stmt != "" {

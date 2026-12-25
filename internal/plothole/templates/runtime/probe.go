@@ -5,10 +5,14 @@
 package run
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"os"
+	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -218,4 +222,36 @@ func (r *plotholeRunner) diverse(from []*plotholeNode, k int, seen *[]int) []*pl
 		}
 	}
 	return out
+}
+
+var plotholeRowID = regexp.MustCompile(`_id=[^ )×]+|×\d+`)
+
+// plotholeWay names how a call worked, as path/values: the different statements it ran, in order,
+// and the column values of the rows it left that were not there. Two argument lists with the same
+// way test the same thing.
+func plotholeWay(log, before, after []string) string {
+	var ran []string
+	for _, l := range log {
+		if !slices.Contains(ran, l) {
+			ran = append(ran, l)
+		}
+	}
+	var left []string
+	for _, row := range after {
+		if slices.Contains(before, row) {
+			continue
+		}
+		table, cols, ok := strings.Cut(strings.TrimSuffix(plotholeRowID.ReplaceAllString(row, ""), ")"), "(")
+		if !ok {
+			continue
+		}
+		for _, kv := range strings.Fields(strings.ReplaceAll(cols, "×", " ×")) {
+			if v := table + "." + kv; !slices.Contains(left, v) {
+				left = append(left, v)
+			}
+		}
+	}
+	sort.Strings(left)
+	h := sha256.Sum256([]byte(strings.Join(ran, "\n")))
+	return hex.EncodeToString(h[:6]) + "/" + strings.Join(left, " ")
 }

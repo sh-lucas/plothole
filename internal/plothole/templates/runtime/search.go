@@ -141,6 +141,7 @@ func TestPlothole(t *testing.T) {
 	}
 	r.emitCoverErrors()
 	r.runIdempotency()
+	r.runLeaves()
 	r.faultRuns = r.runFaults()
 	r.runLegalPreStates()
 	raceRuns, raceStates := r.runRaces()
@@ -409,6 +410,28 @@ func (r *plotholeRunner) noteTwins(jobs []plotholeJob, results []plotholeJobResu
 	}
 }
 
+// noteViolation counts a call that broke an invariant, and keeps the first examples.
+func (r *plotholeRunner) noteViolation(o plotholeOut, action int, reach bool) {
+	emit := false
+	for _, v := range o.Viol {
+		k := fmt.Sprintf("%s|%d", v.Inv, action)
+		r.violCount[k]++
+		ek := k
+		if reach {
+			r.reachViol[k]++
+			ek = "r|" + k
+		}
+		if r.violSeen[ek] < r.maxEx {
+			r.violSeen[ek]++
+			emit = true
+		}
+	}
+	if emit {
+		o.Type, o.Action = "viol", action
+		r.enc.Encode(o)
+	}
+}
+
 func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) []*plotholeNode {
 	_ = depth
 	type jobSpan struct{ start, end int }
@@ -501,6 +524,9 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 		st.Runs++
 		if res.out.InfraErr == "" && res.out.Panic == "" && res.out.Err == "" && res.effect {
 			st.OKWrote++
+			if res.way != "" && len(st.Ways) < 12 && !slices.Contains(st.Ways, res.way) {
+				st.Ways = append(st.Ways, res.way)
+			}
 		}
 		if j.node.Reach {
 			st.ReachRuns++
@@ -555,27 +581,7 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 		}
 		if len(res.out.Viol) > 0 {
 			st.Viol++
-			emit := false
-			for _, v := range res.out.Viol {
-				k := fmt.Sprintf("%s|%d", v.Inv, j.action)
-				r.violCount[k]++
-				if j.node.Reach {
-					r.reachViol[k]++
-				}
-				ek := k
-				if j.node.Reach {
-					ek = "r|" + k
-				}
-				if r.violSeen[ek] < r.maxEx {
-					r.violSeen[ek]++
-					emit = true
-				}
-			}
-			if emit {
-				o := res.out
-				o.Type = "viol"
-				r.enc.Encode(o)
-			}
+			r.noteViolation(res.out, j.action, j.node.Reach)
 		}
 		if res.changed {
 			st.Changed++
@@ -734,6 +740,12 @@ func (r *plotholeRunner) reachShare() float64 {
 	if len(r.legal) > 0 && !r.plan.NoLegal {
 		share -= 0.3
 	}
+	if len(r.plan.Leaves) > 0 {
+		share -= 0.25
+	}
+	if r.plan.Faults {
+		share -= 0.1
+	}
 	for _, a := range r.plan.Actions {
 		if a.Idempotent {
 			share -= 0.1
@@ -849,7 +861,7 @@ func (r *plotholeRunner) runLegalPreStates() {
 }
 
 func (st *plotholeActStat) summary() map[string]any {
-	return map[string]any{"runs": st.Runs, "reach_runs": st.ReachRuns, "reach_ok": st.ReachOK, "ok_wrote": st.OKWrote, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "idem_timeouts": st.IdemTimeouts, "no_sql": st.NoSQL, "max_ran": st.MaxRan, "deep": st.Deep, "deep_err": st.DeepErr, "ok_broken": st.OKBroken, "slow": st.Slow, "errs": st.Errs, "infra_errs": st.InfraErrs, "missing": st.Missing}
+	return map[string]any{"runs": st.Runs, "reach_runs": st.ReachRuns, "reach_ok": st.ReachOK, "ok_wrote": st.OKWrote, "changed": st.Changed, "panics": st.Panics, "viol": st.Viol, "idem_timeouts": st.IdemTimeouts, "no_sql": st.NoSQL, "max_ran": st.MaxRan, "ways": st.Ways, "deep": st.Deep, "deep_err": st.DeepErr, "ok_broken": st.OKBroken, "slow": st.Slow, "errs": st.Errs, "infra_errs": st.InfraErrs, "missing": st.Missing}
 }
 
 func (r *plotholeRunner) emitSummary(reachExpanded, reachQueued, reachDepthCut, raceRuns, raceStates int) {

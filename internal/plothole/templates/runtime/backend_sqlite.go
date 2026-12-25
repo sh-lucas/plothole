@@ -18,7 +18,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,18 +50,19 @@ func plotholeDumpSum(d plotholeDumpData) string {
 // ---- driver wrapper: statement log + invariant check after every commit ----
 
 type plotholeRec struct {
-	mu      sync.Mutex
-	on      atomic.Bool
-	log     []string
-	viol    []plotholeViolation
-	invs    []plotholeInv
-	pre     map[string]bool
-	dirty   map[string]bool
-	wrote   bool
-	effect  bool // a write statement changed at least one row (or its count is unknown)
-	faultAt int  // the statement of this run that fails, 1-based
-	faulted bool
-	openTx  int
+	mu         sync.Mutex
+	on         atomic.Bool
+	log        []string
+	viol       []plotholeViolation
+	invs       []plotholeInv
+	pre        map[string]bool
+	dirty      map[string]bool
+	wrote      bool
+	effect     bool // a write statement changed at least one row (or its count is unknown)
+	faultAt    int  // the statement of this run that fails, 1-based
+	faulted    bool
+	wroteAfter bool // a write took effect after the injected failure
+	openTx     int
 	// interleaving: statements started outside a transaction by the marked (A) context are
 	// yield points; at the yieldAt-th one A pauses (closes paused) until resume is closed.
 	yieldN  int
@@ -147,6 +147,17 @@ type plotholeConn struct {
 	inTx bool
 }
 
+var plotholeJournalRe = regexp.MustCompile(`(?i)\bjournal_mode\s*(?:=\s*['"]?\w+['"]?|\(\s*['"]?\w+['"]?\s*\))`)
+
+// plotholeJournal keeps the database out of WAL mode, whatever the code asks for: states are read
+// from and written over the database file, and in WAL mode the last commits are in another file.
+func plotholeJournal(q string) string {
+	if len(q) > 1<<12 || !strings.Contains(strings.ToLower(q), "journal_mode") {
+		return q
+	}
+	return plotholeJournalRe.ReplaceAllString(q, "journal_mode")
+}
+
 func (c *plotholeConn) note(q string) string {
 	info := plotholeStmt(q, false)
 	kind, label, mayWrite := info.kind, info.label, info.mayWrite
@@ -208,6 +219,7 @@ func (c *plotholeConn) noteRows(kind string, res driver.Result) {
 	}
 	c.rec.mu.Lock()
 	c.rec.effect = true
+	c.rec.wroteAfter = c.rec.wroteAfter || c.rec.faulted
 	c.rec.mu.Unlock()
 }
 
@@ -276,6 +288,7 @@ func (c *plotholeConn) violated(sqlText string) []string {
 }
 
 func (c *plotholeConn) Prepare(q string) (driver.Stmt, error) {
+	q = plotholeJournal(q)
 	s, err := c.c.Prepare(q)
 	if err != nil {
 		return nil, err
@@ -284,6 +297,7 @@ func (c *plotholeConn) Prepare(q string) (driver.Stmt, error) {
 }
 
 func (c *plotholeConn) PrepareContext(ctx context.Context, q string) (driver.Stmt, error) {
+	q = plotholeJournal(q)
 	if p, ok := c.c.(driver.ConnPrepareContext); ok {
 		s, err := p.PrepareContext(ctx, q)
 		if err != nil {
@@ -409,6 +423,7 @@ func (c *plotholeConn) ExecContext(ctx context.Context, q string, args []driver.
 	if _, ok := c.c.(driver.ExecerContext); !ok {
 		return nil, driver.ErrSkip
 	}
+	q = plotholeJournal(q)
 	c.yield(ctx)
 	kind := c.note(q)
 	if err := c.fault(); err != nil {
@@ -426,6 +441,7 @@ func (c *plotholeConn) QueryContext(ctx context.Context, q string, args []driver
 	if _, ok := c.c.(driver.QueryerContext); !ok {
 		return nil, driver.ErrSkip
 	}
+	q = plotholeJournal(q)
 	c.yield(ctx)
 	kind := c.note(q)
 	if err := c.fault(); err != nil {
@@ -877,6 +893,7 @@ type plotholeWorker struct {
 	loadedNodeID int
 	clean        bool
 	idCache      map[string][]any
+	content      plotholeContent // of the loaded state, once a job asked for it
 }
 
 // openFiles keeps the worker's database file open, to read and write its states.
@@ -937,7 +954,7 @@ func (env *plotholeEnv) setState(wk *plotholeWorker, state plotholeDumpData) err
 			return err
 		}
 	}
-	wk.clean, wk.loadedNodeID, wk.idCache = false, -1, nil
+	wk.clean, wk.loadedNodeID, wk.idCache, wk.content = false, -1, nil, nil
 	r = wk.rec
 	r.mu.Lock()
 	r.on.Store(false)
@@ -1121,7 +1138,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 		res.out.InfraErr = "open: " + err.Error()
 		return
 	}
-	if !wk.clean || wk.loadedNodeID != j.node.ID {
+	if !wk.clean || j.node.ID < 0 || wk.loadedNodeID != j.node.ID { // the made-up nodes reuse their ids
 		if err := env.setupNode(wk, j.node); err != nil {
 			res.out.InfraErr = err.Error()
 			return
@@ -1137,11 +1154,33 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	}
 	rec.dirty = map[string]bool{}
 	rec.wrote, rec.effect = false, false
-	rec.faultAt, rec.faulted = j.fault, false
+	rec.faultAt, rec.faulted, rec.wroteAfter = j.fault, false, false
 	rec.openTx = 0
 	rec.yieldN, rec.yieldAt = 0, 0
 	rec.mu.Unlock()
 
+	inLeaves := func() (out [][]string) {
+		if !j.leaves {
+			return nil
+		}
+		for _, l := range plan.Leaves {
+			rows, err := plotholeDBIDsErr(db, l.SQL)
+			if err != nil {
+				res.leaveErr = l.Name + ": " + err.Error()
+			}
+			out = append(out, rows)
+		}
+		return out
+	}
+	res.in = inLeaves()
+	if j.content {
+		if wk.content == nil {
+			if wk.content, err = plotholeReadAll(db, env.tabs); err != nil {
+				res.out.InfraErr = err.Error()
+				return
+			}
+		}
+	}
 	act := plan.Actions[j.action]
 	res.out.Ctx = act.Ctx
 	nowStr := env.clockTime(j.node.ClockStep).Format(time.RFC3339)
@@ -1167,7 +1206,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	wrote := rec.wrote
 	res.effect = rec.effect
 	res.stmts = len(rec.log)
-	res.faulted, rec.faultAt = rec.faulted, 0
+	res.faulted, res.wroteAfter, rec.faultAt = rec.faulted, rec.wroteAfter, 0
 	openTx := rec.openTx
 	res.out.Viol = append([]plotholeViolation(nil), rec.viol...)
 	if len(res.out.Viol) > 0 || j.fault != 0 {
@@ -1184,12 +1223,26 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	wk.clean = false
 	wk.idCache = nil
 	afterKey, after := plotholeKey(db, plan)
+	res.still = inLeaves()
 	res.changed = afterKey != beforeKey
+	if j.content {
+		now, err := plotholeReadAll(db, env.tabs)
+		if err != nil {
+			res.out.InfraErr = err.Error()
+			return
+		}
+		res.delta = plotholeDiff(wk.content, now)
+	}
+	if plan.Session {
+		rec.mu.Lock()
+		res.way = plotholeWay(rec.log, before, after)
+		rec.mu.Unlock()
+	}
 	if len(res.out.Viol) > 0 || j.fault != 0 {
 		res.out.Before = before
 		res.out.After = after
 	}
-	if res.changed && needDump {
+	if (res.changed || !res.delta.empty()) && needDump {
 		res.newDBKey = afterKey
 		res.newKey = plotholeStateKey(afterKey, j.node.ClockStep, plan.ClockStepMS)
 		res.pretty = after
@@ -1240,53 +1293,49 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	return
 }
 
-// plotholeIdemSnap returns a canonical full-DB snapshot across all known tables (excluding
-// auto-updated timestamp columns like updated_at) so idempotency checks detect duplicate rows,
-// outbox/log inserts, and unbucketed numeric changes that the abstract state key omits.
-func plotholeIdemSnap(db *sql.DB, tables []string) (string, error) {
-	var parts []string
+// plotholeReadAll returns the whole content of the given tables.
+func plotholeReadAll(db *sql.DB, tables []string) (out plotholeContent, err error) {
 	for _, t := range tables {
 		rows, err := db.Query(fmt.Sprintf("SELECT * FROM %q", t))
 		if err != nil {
-			return "", fmt.Errorf("idem snap %s: %w", t, err)
+			return nil, fmt.Errorf("read %s: %w", t, err)
 		}
-		cols, err := rows.Columns()
+		all, err := rows.Columns()
 		if err != nil {
 			rows.Close()
-			return "", err
+			return nil, err
 		}
-		var keep []int
-		for i, c := range cols {
+		var cols []string
+		for _, c := range all {
 			if !plotholeIsAutoUpdatedCol(c) {
-				keep = append(keep, i)
+				cols = append(cols, c)
 			}
 		}
-		var trows []string
 		for rows.Next() {
-			vals := make([]any, len(cols))
-			ptrs := make([]any, len(cols))
+			vals := make([]any, len(all))
+			ptrs := make([]any, len(all))
 			for i := range vals {
 				ptrs[i] = &vals[i]
 			}
 			if err := rows.Scan(ptrs...); err != nil {
 				rows.Close()
-				return "", err
+				return nil, err
 			}
-			lits := make([]string, len(keep))
-			for j, idx := range keep {
-				lits[j] = plotholeLit(vals[idx])
+			r := plotholeRowData{table: t, cols: cols}
+			for i, c := range all {
+				if !plotholeIsAutoUpdatedCol(c) {
+					r.vals = append(r.vals, plotholeFormatVal(vals[i]))
+				}
 			}
-			trows = append(trows, strings.Join(lits, ","))
+			out = append(out, r)
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return "", err
-		}
+		err = rows.Err()
 		rows.Close()
-		sort.Strings(trows)
-		parts = append(parts, t+":["+strings.Join(trows, ";")+"]")
+		if err != nil {
+			return nil, err
+		}
 	}
-	return strings.Join(parts, "\n"), nil
+	return out, nil
 }
 
 func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, changed bool, ok bool) {
@@ -1308,7 +1357,7 @@ func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, ch
 	act := plan.Actions[job.action]
 	out.Ctx = act.Ctx
 	_, before := plotholeKey(db, plan)
-	beforeSnap, err := plotholeIdemSnap(db, env.tabs)
+	beforeSnap, err := plotholeReadAll(db, env.tabs)
 	if err != nil {
 		out.InfraErr = "idem snap: " + err.Error()
 		return out, false, false
@@ -1329,12 +1378,12 @@ func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, ch
 		return out, false, false
 	}
 	_, after := plotholeKey(db, plan)
-	afterSnap, err := plotholeIdemSnap(db, env.tabs)
+	afterSnap, err := plotholeReadAll(db, env.tabs)
 	if err != nil {
 		out.InfraErr = "idem snap: " + err.Error()
 		return out, false, false
 	}
-	changed = afterSnap != beforeSnap
+	changed = afterSnap.String() != beforeSnap.String()
 	if changed || len(out.Viol) > 0 {
 		out.Changed = changed
 		out.Before = before
@@ -1450,6 +1499,11 @@ func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) {
 	}
 	tmpl, err := os.ReadFile(tmplPath)
 	if err != nil {
+		os.RemoveAll(dir)
+		t.Fatal(err)
+	}
+	tmpl[18], tmpl[19] = 1, 1 // a schema file may have turned WAL on; see plotholeJournal
+	if err := os.WriteFile(tmplPath, tmpl, 0o600); err != nil {
 		os.RemoveAll(dir)
 		t.Fatal(err)
 	}

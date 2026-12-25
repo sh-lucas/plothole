@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,24 +30,49 @@ func (r *plotholeRunner) noteFired(j plotholeJob, res plotholeJobResult) {
 	if r.fired == nil {
 		r.fired = map[string][]plotholeJob{}
 	}
-	entry := r.plan.Actions[j.action].Entry
 	for _, key := range res.fired {
-		same := 0
-		for _, o := range r.fired[key] {
-			if r.plan.Actions[o.action].Entry == entry {
-				same++
-			}
-		}
-		if same < 6 && len(r.fired[key]) < 24 {
+		if len(r.fired[key]) < 400 {
 			r.fired[key] = append(r.fired[key], j)
 		}
 	}
+}
+
+// apart picks up to six calls of each entrypoint, 24 in all, from states that differ.
+func (r *plotholeRunner) apart(jobs []plotholeJob) (out []plotholeJob) {
+	byNode := map[int][]plotholeJob{}
+	var nodes []*plotholeNode
+	for _, j := range jobs {
+		if byNode[j.node.ID] == nil {
+			nodes = append(nodes, j.node)
+		}
+		byNode[j.node.ID] = append(byNode[j.node.ID], j)
+	}
+	perEntry := map[string]int{}
+	var seen []int
+	nodes = r.diverse(nodes, len(nodes), &seen)
+	for round, more := 0, true; more; round++ {
+		more = false
+		for _, n := range nodes {
+			if round >= len(byNode[n.ID]) {
+				continue
+			}
+			more = true
+			j := byNode[n.ID][round]
+			en := r.plan.Actions[j.action].Entry
+			if perEntry[en] < 6 && len(out) < 24 {
+				perEntry[en]++
+				out = append(out, j)
+			}
+		}
+	}
+	return out
 }
 
 func (r *plotholeRunner) runGuards() {
 	plotholePhase(r.plan, 1)
 	var rules []plotholeRule
 	for key, jobs := range r.fired {
+		jobs = r.apart(jobs)
 		var id int
 		if n, _ := fmt.Sscanf(key, "guard:%d", &id); n == 1 {
 			rules = append(rules, plotholeRule{id: id, jobs: jobs})
@@ -55,6 +81,11 @@ func (r *plotholeRunner) runGuards() {
 		q := strings.TrimPrefix(key, "query:")
 		for _, w := range plotholeWeaken(q, r.plan.TablePKs) {
 			rules = append(rules, plotholeRule{from: q, to: w[1], cond: w[0], jobs: jobs})
+		}
+	}
+	for _, ru := range rules {
+		for i := range ru.jobs {
+			ru.jobs[i].content = true
 		}
 	}
 	sort.Slice(rules, func(i, j int) bool {
@@ -85,27 +116,53 @@ func (r *plotholeRunner) runGuards() {
 	// Calls that store the time or something random end up different every time. They are run again
 	// a second later to find them, and compared by what the search tells states apart by.
 	time.Sleep(1100 * time.Millisecond)
-	unstable := map[pair]bool{}
+	unstable := map[pair]map[string]bool{}
 	for i, res := range r.runJobs(todo) {
 		p := pair{todo[i].node.ID, todo[i].action}
-		unstable[p] = res.sum != base[p].sum
+		if u := plotholeUnstable(base[p].delta, res.delta); !res.skipped && base[p].delta.same(res.delta, r.plan.TablePKs, u) {
+			unstable[p] = u
+		}
 	}
+	// differs tells whether the database ends up different from what the call leaves with every rule
+	// in place
 	differs := func(j plotholeJob, res plotholeJobResult) bool {
 		p := pair{j.node.ID, j.action}
-		if unstable[p] {
-			return !slices.Equal(res.pretty, base[p].pretty)
-		}
-		return res.sum != base[p].sum
+		return unstable[p] != nil && !res.delta.same(base[p].delta, r.plan.TablePKs, unstable[p])
 	}
+	// what an entrypoint breaks with every rule in place says nothing about the rule switched off
+	broken := map[string]bool{}
+	for k := range r.reachViol {
+		inv, action, _ := strings.Cut(k, "|")
+		if i, err := strconv.Atoi(action); err == nil {
+			broken[inv+"|"+r.plan.Actions[i].Entry] = true
+		}
+	}
+	breaksAnyway := func(inv string, action int) bool { return broken[inv+"|"+r.plan.Actions[action].Entry] }
 	var follow []int
 	for i, a := range r.plan.Actions {
 		if a.Lead && len(follow) < 150 {
 			follow = append(follow, i)
 		}
 	}
+	if len(follow) == 0 { // nothing was learned
+		for i, a := range r.plan.Actions {
+			if len(a.WriteTables) > 0 && len(follow) < 150 {
+				follow = append(follow, i)
+			}
+		}
+	}
+	emit := func(ru plotholeRule, o plotholeOut) {
+		o.Type, o.K, o.Cond, o.Log = "guard", ru.id, ru.cond, nil
+		if ru.id == 0 {
+			o.Cover = plotholeStmt(ru.from, true).label
+		}
+		r.enc.Encode(o)
+	}
 	for _, ru := range rules {
-		if plotholeLate(r.plan) {
-			break
+		cut := plotholeLate(r.plan) // some of what this rule needs did not run
+		if cut {
+			emit(ru, plotholeOut{Fault: "untested", Action: -1})
+			continue
 		}
 		zzplothole.SwitchOff(ru.id, ru.from, ru.to)
 		best, rank := plotholeOut{Fault: "same", Action: -1}, 0
@@ -119,18 +176,21 @@ func (r *plotholeRunner) runGuards() {
 		for i, res := range results {
 			b := base[pair{ru.jobs[i].node.ID, ru.jobs[i].action}]
 			if res.skipped || b.skipped {
+				cut = cut || res.missing == "" // else its references have no row here
 				continue
 			}
 			res.out.Before, res.out.After = ru.jobs[i].node.pretty, res.pretty
 			res.out.Viol = slices.DeleteFunc(res.out.Viol, func(v plotholeViolation) bool {
-				return slices.ContainsFunc(b.out.Viol, func(o plotholeViolation) bool { return o.Inv == v.Inv })
+				return breaksAnyway(v.Inv, ru.jobs[i].action) || slices.ContainsFunc(b.out.Viol, func(o plotholeViolation) bool { return o.Inv == v.Inv })
 			})
+			u := unstable[pair{ru.jobs[i].node.ID, ru.jobs[i].action}]
+			res.out.Stays, res.out.Lacks = res.delta.lacks(b.delta, r.plan, u), b.delta.lacks(res.delta, r.plan, u)
 			switch {
 			case len(res.out.Viol) > 0:
 				take(4, "caught", res.out)
-			case res.out.done() && (res.effect || b.effect) && (!b.out.done() || differs(ru.jobs[i], res)):
+			case res.out.done() && differs(ru.jobs[i], res):
 				take(2, "unwatched", res.out)
-			case !res.out.done() && !b.out.done() && res.out.Err+res.out.Panic != b.out.Err+b.out.Panic:
+			case !res.out.done() && !b.out.done() && !plotholeSyntaxErr(res.out.Err) && res.out.Err+res.out.Panic != b.out.Err+b.out.Panic:
 				take(1, "backed", res.out)
 			}
 		}
@@ -138,8 +198,7 @@ func (r *plotholeRunner) runGuards() {
 			var next []plotholeJob
 			from := 0
 			for i, res := range results {
-				b := base[pair{ru.jobs[i].node.ID, ru.jobs[i].action}]
-				if from == 3 || res.skipped || !res.out.done() || !res.changed || len(res.newDump) == 0 || b.out.done() && !differs(ru.jobs[i], res) || len(res.bad) > 0 {
+				if from == 3 || res.skipped || !res.out.done() || !res.changed || len(res.newDump) == 0 || !differs(ru.jobs[i], res) || len(res.bad) > 0 {
 					continue
 				}
 				from++
@@ -150,24 +209,30 @@ func (r *plotholeRunner) runGuards() {
 				}
 			}
 			for k, res := range r.runJobs(next) {
-				if !res.skipped && len(res.out.Viol) > 0 {
+				cut = cut || res.skipped && res.missing == ""
+				viol := slices.DeleteFunc(res.out.Viol, func(v plotholeViolation) bool { return breaksAnyway(v.Inv, next[k].action) })
+				if len(viol) > 0 {
 					o := best
-					o.Viol = res.out.Viol
+					o.Viol = viol
 					o.Then = r.plan.Actions[next[k].action].Entry + res.out.Args
 					take(3, "caught", o)
 				}
 			}
 		}
-		best.Type, best.K, best.Cond, best.Log = "guard", ru.id, ru.cond, nil
-		if ru.id == 0 {
-			best.Cover = plotholeStmt(ru.from, true).label
+		if cut && rank < 3 {
+			best = plotholeOut{Fault: "untested", Action: -1}
 		}
-		r.enc.Encode(best)
+		emit(ru, best)
 	}
 	zzplothole.SwitchOff(0, "", "")
 }
 
-var plotholeSQLWord = regexp.MustCompile(`(?s)--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'|"[^"]*"|[A-Za-z_]\w*|[()]|;`)
+func plotholeSyntaxErr(msg string) bool { return strings.Contains(msg, "syntax error") }
+
+var (
+	plotholeSQLWord  = regexp.MustCompile(`(?s)--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'|"[^"]*"|[A-Za-z_]\w*|[()]|;`)
+	plotholeSQLTable = regexp.MustCompile(`(?i)\b(?:FROM|JOIN|UPDATE|INTO)\s+(?:ONLY\s+|OR\s+\w+\s+)?(?:"?\w+"?\.)?"?(\w+)"?`)
+)
 
 // plotholeWeaken returns, for each condition of the statement's own WHERE, its text and the
 // statement with that condition always true. What says which rows the statement is about stays:
@@ -184,9 +249,9 @@ scan:
 	for _, m := range plotholeSQLWord.FindAllStringIndex(q, -1) {
 		w := strings.ToUpper(q[m[0]:m[1]])
 		switch {
-		case w == "(":
+		case w == "(" || w == "CASE":
 			depth++
-		case w == ")":
+		case w == ")" || w == "END" && depth > 0:
 			depth--
 		case depth > 0:
 		case start < 0:
@@ -212,24 +277,26 @@ scan:
 	}
 	spans = append(spans, span{mark, end})
 	keys := map[string]bool{}
-	for _, cols := range pks {
-		if len(cols) == 1 {
-			keys[strings.ToLower(cols[0])] = true
+	for _, m := range plotholeSQLTable.FindAllStringSubmatch(q, -1) {
+		for t, cols := range pks {
+			if strings.EqualFold(t, m[1]) {
+				for _, c := range cols {
+					keys[strings.ToLower(c)] = true
+				}
+			}
 		}
 	}
-	lookup := func(s span) (col string) {
-		if m := plotholeKeyLookup.FindStringSubmatch(strings.TrimSpace(q[s.a:s.b])); m != nil {
-			col = strings.ToLower(m[1])
-		}
-		return col
-	}
-	byKey := slices.ContainsFunc(spans, func(s span) bool { return keys[lookup(s)] })
+	byKey := slices.ContainsFunc(spans, func(s span) bool {
+		col, _, _ := plotholeSelector(q[s.a:s.b])
+		return keys[col]
+	})
 	for _, s := range spans {
 		cond := strings.TrimSpace(q[s.a:s.b])
 		if cond == "" || strings.Contains(cond, "--") {
 			continue
 		}
-		if col := lookup(s); col != "" && (!byKey || keys[col]) {
+		col, literal, join := plotholeSelector(cond)
+		if join || keys[col] || col != "" && !literal && !byKey {
 			continue
 		}
 		out = append(out, [2]string{strings.Join(strings.Fields(cond), " "), q[:s.a] + " (" + cond + " OR TRUE) " + q[s.b:]})
@@ -237,4 +304,35 @@ scan:
 	return out
 }
 
-var plotholeKeyLookup = regexp.MustCompile(`(?i)^(?:"?\w+"?\.)?"?(\w+)"?\s*=\s*(?:CAST\(\s*)?(?:\?\d*|\$\d+(?:::\w+)?|@\w+|:\w+)(?:\s+AS\s+\w+\s*\))?$`)
+const (
+	plotholeColRe   = `(?:"?\w+"?\.)?"?([A-Za-z_]\w*)"?`
+	plotholeParamRe = `(?:CAST\(\s*)?(?:\?\d*|\$\d+(?:::\w+(?:\[\])?)?|@\w+|:\w+)(?:\s+AS\s+\w+\s*\))?`
+	plotholeLitRe   = `(?:\d+|'(?:[^']|'')*')`
+)
+
+var (
+	plotholeColEq  = regexp.MustCompile(`(?i)^` + plotholeColRe + `\s*=\s*(?:` + plotholeParamRe + `|(` + plotholeLitRe + `))$`)
+	plotholeEqCol  = regexp.MustCompile(`(?i)^(?:` + plotholeParamRe + `|(` + plotholeLitRe + `))\s*=\s*` + plotholeColRe + `$`)
+	plotholeColAny = regexp.MustCompile(`(?is)^` + plotholeColRe + `\s*(?:=\s*ANY\s*\(\s*` + plotholeParamRe + `\s*\)|IN\s*\((?:\s*(?:/\*.*?\*/)?\s*` + plotholeParamRe + `\s*,?)+\))$`)
+	plotholeColIn  = regexp.MustCompile(`(?is)^` + plotholeColRe + `\s*IN\s*\((?:\s*` + plotholeLitRe + `\s*,?)+\)$`)
+	plotholeJoin   = regexp.MustCompile(`(?i)^"?\w+"?\."?[A-Za-z_]\w*"?\s*=\s*"?\w+"?\."?[A-Za-z_]\w*"?$`)
+)
+
+// plotholeSelector returns the column a condition compares with a value, and whether the value is
+// written in the statement. join says that it relates two tables instead.
+func plotholeSelector(cond string) (col string, literal, join bool) {
+	cond = strings.TrimSpace(cond)
+	if m := plotholeColEq.FindStringSubmatch(cond); m != nil {
+		return strings.ToLower(m[1]), m[2] != "", false
+	}
+	if m := plotholeEqCol.FindStringSubmatch(cond); m != nil {
+		return strings.ToLower(m[2]), m[1] != "", false
+	}
+	if m := plotholeColAny.FindStringSubmatch(cond); m != nil {
+		return strings.ToLower(m[1]), false, false
+	}
+	if m := plotholeColIn.FindStringSubmatch(cond); m != nil {
+		return strings.ToLower(m[1]), true, false
+	}
+	return "", false, plotholeJoin.MatchString(cond)
+}

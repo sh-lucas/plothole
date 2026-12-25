@@ -58,6 +58,8 @@ type rOut struct {
 	Cond    string                     `json:"cond"`
 	Then    string                     `json:"then"`
 	Expect  []string                   `json:"expect"`
+	Lacks   []string                   `json:"lacks"`
+	Stays   []string                   `json:"stays"`
 }
 
 type results struct {
@@ -73,6 +75,7 @@ type results struct {
 	idems     []*rOut
 	faults    []*rOut
 	guards    []*rOut
+	leaves    []*rOut
 	faultRuns int
 	covers    map[string]*rOut
 	coverErrs map[string]string
@@ -93,6 +96,7 @@ type Report struct {
 	Races         []ReportRace         `json:"races"`
 	Idempotency   []ReportIdempotency  `json:"idempotency,omitempty"`
 	Faults        []ReportFault        `json:"faults,omitempty"`
+	Leaves        []ReportLeave        `json:"leaves,omitempty"`
 	FaultRuns     int                  `json:"fault_runs,omitempty"`
 	Guards        []ReportGuard        `json:"guards,omitempty"`
 	Entrypoints   int                  `json:"entrypoints,omitempty"` // checked, in the guards report
@@ -209,7 +213,8 @@ type ReportFault struct {
 	Entry string `json:"entry"`
 	// Kind: invariant (a rule is broken only then), partial (returns an error, but part of the
 	// writes stayed), saved (returns an error although everything was saved), swallowed (returns
-	// success although the result is not the one it reaches when nothing fails)
+	// success although the result is not the one it reaches when nothing fails), other (returns an
+	// error, and wrote something of its own after the failure: maybe on purpose)
 	Kind       string                     `json:"kind"`
 	Violations []string                   `json:"violations,omitempty"`
 	Statement  string                     `json:"statement"`
@@ -224,6 +229,7 @@ type ReportFault struct {
 	Pre        string                     `json:"pre"`
 	Post       string                     `json:"post"`
 	Missing    []string                   `json:"missing,omitempty"` // rows the call leaves when nothing fails
+	Stays      []string                   `json:"stays,omitempty"`   // rows it leaves in tables pre and post do not show
 }
 
 type ReportIdempotency struct {
@@ -316,6 +322,11 @@ func (r *Report) EvaluatePolicy(p PolicyCfg) {
 			}
 		}
 	}
+	for _, l := range r.Leaves {
+		if want["stuck"] && l.Kind == "stuck" && !ignored[l.Name] {
+			addReason("rows that cannot leave: " + l.Name)
+		}
+	}
 	if len(r.Idempotency) > 0 && want["idempotency"] {
 		for _, id := range r.Idempotency {
 			if !id.StateChanged && len(id.Violations) > 0 {
@@ -390,6 +401,9 @@ func loadResults(path string) (*results, error) {
 		case "guard":
 			oo := o
 			r.guards = append(r.guards, &oo)
+		case "leave":
+			oo := o
+			r.leaves = append(r.leaves, &oo)
 		case "fault":
 			oo := o
 			r.faults = append(r.faults, &oo)
@@ -1096,6 +1110,7 @@ func FormatText(w io.Writer, r *Report) error {
 		fmt.Fprintln(w)
 	}
 
+	formatLeaves(w, r)
 	formatFaults(w, r)
 
 	if len(r.Idempotency) > 0 {
@@ -1301,6 +1316,12 @@ func (r *results) probeResults(n int) []probeRes {
 		out[i] = probeRes{runs: num(st, "runs"), wrote: num(st, "ok_wrote"), noSQL: num(st, "no_sql"), maxRan: num(st, "max_ran"), slow: num(st, "slow") > 0}
 		out[i].ok = out[i].runs - bad
 		out[i].deepErr, _ = st["deep_err"].(string)
+		ways, _ := st["ways"].([]any)
+		for _, w := range ways {
+			if s, ok := w.(string); ok {
+				out[i].ways = append(out[i].ways, s)
+			}
+		}
 		ids, _ := st["deep"].([]any)
 		for _, id := range ids {
 			if f, ok := id.(float64); ok {

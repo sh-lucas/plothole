@@ -328,7 +328,7 @@ func (c *Config) applyDefaultsAndValidate() error {
 	if c.Policy.FailOn == nil {
 		c.Policy.FailOn = []string{"reachable", "race", "partial", "idempotency", "fault"}
 	}
-	validFailOn := map[string]bool{"reachable": true, "race": true, "legal": true, "partial": true, "idempotency": true, "fault": true, "weak": true, "uncovered": true}
+	validFailOn := map[string]bool{"reachable": true, "race": true, "legal": true, "partial": true, "idempotency": true, "fault": true, "stuck": true, "weak": true, "uncovered": true}
 	for i, f := range c.Policy.FailOn {
 		f = strings.ToLower(strings.TrimSpace(f))
 		if !validFailOn[f] {

@@ -1,7 +1,6 @@
 package plothole
 
 import (
-	"bufio"
 	"fmt"
 	"os"
 	"strings"
@@ -24,142 +23,130 @@ type Cover struct {
 	Refs *SQLRefs
 }
 
-// ParseInvariants reads `-- name: X` blocks; comment lines right after the name are the doc.
-func ParseInvariants(path string) ([]*Invariant, error) {
-	invs, _, err := ParseSpec(path)
-	return invs, err
+// Leave is a promise that nothing gets stuck: each row the query returns, in any state the code
+// reaches, can be made to leave the result by one successful call.
+type Leave struct {
+	Name string
+	Doc  string
+	SQL  string
+	By   []string // entrypoints that must be able to do it; any of them is enough. Empty: any entrypoint
+	Refs *SQLRefs
 }
 
-// ParseSpec reads both `-- name: X` (invariants) and `-- cover: Y` (reachability milestones)
-// blocks from path. Comment lines immediately following a header become Doc, except `-- for:`
-// inside a `-- cover:` block which lists target invariant names (or `*`).
-func ParseSpec(path string) ([]*Invariant, []*Cover, error) {
-	f, err := os.Open(path)
+// Spec is what an invariants file declares.
+type Spec struct {
+	Invariants []*Invariant
+	Covers     []*Cover
+	Leaves     []*Leave
+}
+
+// ParseInvariants reads `-- name: X` blocks; comment lines right after the name are the doc.
+func ParseInvariants(path string) ([]*Invariant, error) {
+	spec, err := ParseSpec(path)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	defer f.Close()
+	return spec.Invariants, nil
+}
 
-	var invs []*Invariant
-	var covers []*Cover
-	coverSeen := map[string]bool{}
-
-	var curInv *Invariant
-	var curCover *Cover
-	var body []string
-
-	flush := func() error {
-		if curInv != nil {
-			curInv.SQL = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.Join(body, "\n")), ";"))
-			curInv.Refs = Refs(curInv.SQL)
-			if curInv.SQL != "" {
-				invs = append(invs, curInv)
-			}
-			curInv = nil
-			body = nil
-			return nil
-		}
-		if curCover != nil {
-			curCover.SQL = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.Join(body, "\n")), ";"))
-			if curCover.SQL == "" {
-				return fmt.Errorf("%s: cover %q has empty SQL", path, curCover.Name)
-			}
-			curCover.Refs = Refs(curCover.SQL)
-			if len(curCover.Refs.Pre) > 0 {
-				return fmt.Errorf("%s: cover %q cannot reference pre.* tables (cover evaluates a valid reachable state, not a transition)", path, curCover.Name)
-			}
-			covers = append(covers, curCover)
-			curCover = nil
-			body = nil
-		}
-		return nil
+// ParseSpec reads the `-- name: X` (invariants), `-- cover: Y` (states the search must reach) and
+// `-- leaves: Z` (rows that must not get stuck) blocks of path. Comment lines right after a header
+// are its doc, except `-- for: invariant, ...` in a cover and `-- by: entrypoint, ...` in a leaves.
+func ParseSpec(path string) (*Spec, error) {
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
 	}
-
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 1<<20)
-	for sc.Scan() {
-		line := sc.Text()
+	type block struct {
+		kind, name, doc string
+		list            []string // for, by
+		body            []string
+	}
+	var blocks []*block
+	var cur *block
+	for _, line := range strings.Split(strings.ReplaceAll(string(src), "\r\n", "\n"), "\n") {
 		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "-- name:") {
-			if err := flush(); err != nil {
-				return nil, nil, err
+		header := ""
+		for _, k := range []string{"name", "cover", "leaves"} {
+			if strings.HasPrefix(t, "-- "+k+":") {
+				header = k
 			}
-			fields := strings.Fields(strings.TrimPrefix(t, "-- name:"))
+		}
+		if header != "" {
+			fields := strings.Fields(strings.TrimPrefix(t, "-- "+header+":"))
 			if len(fields) == 0 {
-				return nil, nil, fmt.Errorf("%s: empty -- name: header", path)
+				return nil, fmt.Errorf("%s: empty -- %s: header", path, header)
 			}
-			curInv = &Invariant{Name: fields[0]}
-			body = nil
+			cur = &block{kind: header, name: fields[0]}
+			blocks = append(blocks, cur)
 			continue
 		}
-		if strings.HasPrefix(t, "-- cover:") {
-			if err := flush(); err != nil {
-				return nil, nil, err
-			}
-			fields := strings.Fields(strings.TrimPrefix(t, "-- cover:"))
-			if len(fields) == 0 {
-				return nil, nil, fmt.Errorf("%s: empty -- cover: header", path)
-			}
-			name := fields[0]
-			if coverSeen[name] {
-				return nil, nil, fmt.Errorf("%s: duplicate -- cover: %q", path, name)
-			}
-			coverSeen[name] = true
-			curCover = &Cover{Name: name}
-			body = nil
+		if cur == nil {
 			continue
 		}
-		if curInv == nil && curCover == nil {
-			continue
-		}
-		if strings.HasPrefix(t, "--") && len(body) == 0 {
-			if curCover != nil && strings.HasPrefix(t, "-- for:") {
-				raw := strings.TrimSpace(strings.TrimPrefix(t, "-- for:"))
-				var targets []string
-				for _, part := range strings.Split(raw, ",") {
-					p := strings.TrimSpace(part)
-					if p != "" {
-						targets = append(targets, p)
+		if strings.HasPrefix(t, "--") && len(cur.body) == 0 {
+			directive := map[string]string{"cover": "-- for:", "leaves": "-- by:"}[cur.kind]
+			if directive != "" && strings.HasPrefix(t, directive) {
+				n := len(cur.list)
+				for _, part := range strings.Split(strings.TrimPrefix(t, directive), ",") {
+					if p := strings.TrimSpace(part); p != "" {
+						cur.list = append(cur.list, p)
 					}
 				}
-				if len(targets) == 0 {
-					return nil, nil, fmt.Errorf("%s: cover %q: empty -- for: directive", path, curCover.Name)
+				if len(cur.list) == n {
+					return nil, fmt.Errorf("%s: %s %q: empty %s directive", path, cur.kind, cur.name, directive)
 				}
-				curCover.For = append(curCover.For, targets...)
 				continue
 			}
-			docPart := strings.TrimSpace(strings.TrimPrefix(t, "--"))
-			if curInv != nil {
-				curInv.Doc = strings.TrimSpace(curInv.Doc + " " + docPart)
-			} else {
-				curCover.Doc = strings.TrimSpace(curCover.Doc + " " + docPart)
+			cur.doc = strings.TrimSpace(cur.doc + " " + strings.TrimSpace(strings.TrimPrefix(t, "--")))
+			continue
+		}
+		cur.body = append(cur.body, line)
+	}
+	spec := &Spec{}
+	kindOf := map[string]string{}
+	for _, b := range blocks {
+		sql := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.Join(b.body, "\n")), ";"))
+		if b.kind == "name" {
+			if sql != "" {
+				spec.Invariants = append(spec.Invariants, &Invariant{Name: b.name, Doc: b.doc, SQL: sql, Refs: Refs(sql)})
+				kindOf[b.name] = "invariant"
 			}
 			continue
 		}
-		body = append(body, line)
-	}
-	if err := sc.Err(); err != nil {
-		return nil, nil, err
-	}
-	if err := flush(); err != nil {
-		return nil, nil, err
-	}
-	if len(invs) == 0 {
-		return nil, nil, fmt.Errorf("%s: no `-- name:` blocks", path)
-	}
-	invNames := make(map[string]bool, len(invs))
-	for _, inv := range invs {
-		invNames[inv.Name] = true
-	}
-	for _, c := range covers {
-		if invNames[c.Name] {
-			return nil, nil, fmt.Errorf("%s: cover %q conflicts with invariant of the same name", path, c.Name)
+		if sql == "" {
+			return nil, fmt.Errorf("%s: %s %q has empty SQL", path, b.kind, b.name)
 		}
+		refs := Refs(sql)
+		if len(refs.Pre) > 0 {
+			return nil, fmt.Errorf("%s: %s %q cannot reference pre.* tables (it is about one state, not a transition)", path, b.kind, b.name)
+		}
+		if kindOf[b.name] == b.kind {
+			return nil, fmt.Errorf("%s: duplicate -- %s: %q", path, b.kind, b.name)
+		}
+		if b.kind == "cover" {
+			spec.Covers = append(spec.Covers, &Cover{Name: b.name, Doc: b.doc, SQL: sql, For: b.list, Refs: refs})
+		} else {
+			spec.Leaves = append(spec.Leaves, &Leave{Name: b.name, Doc: b.doc, SQL: sql, By: b.list, Refs: refs})
+		}
+		if kindOf[b.name] == "" {
+			kindOf[b.name] = b.kind
+		}
+	}
+	if len(spec.Invariants)+len(spec.Leaves) == 0 {
+		return nil, fmt.Errorf("%s: no `-- name:` or `-- leaves:` blocks", path)
+	}
+	for _, b := range blocks {
+		if b.kind != "name" && kindOf[b.name] != b.kind {
+			return nil, fmt.Errorf("%s: %s %q conflicts with %s of the same name", path, b.kind, b.name, kindOf[b.name])
+		}
+	}
+	for _, c := range spec.Covers {
 		for _, target := range c.For {
-			if target != "*" && !invNames[target] {
-				return nil, nil, fmt.Errorf("%s: cover %q references unknown invariant %q in -- for:", path, c.Name, target)
+			if target != "*" && kindOf[target] != "invariant" {
+				return nil, fmt.Errorf("%s: cover %q references unknown invariant %q in -- for:", path, c.Name, target)
 			}
 		}
 	}
-	return invs, covers, nil
+	return spec, nil
 }

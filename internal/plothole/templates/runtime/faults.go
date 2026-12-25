@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 )
 
 // errPlotholeFault is what the statement chosen to fail answers.
@@ -19,7 +20,7 @@ const plotholeFaultTrace = -1 // job.fault: run normally, but keep the statement
 
 type plotholeFaultJob struct {
 	job   plotholeJob
-	clean plotholeJobResult
+	clean int
 }
 
 // runFaults repeats calls that work, making one statement fail at a time. The error path is code
@@ -45,14 +46,15 @@ func (r *plotholeRunner) runFaults() (runs int) {
 			}
 			perEntry[en]++
 			perAction[ef.action]++
-			traces = append(traces, plotholeJob{node: n, action: ef.action, fault: plotholeFaultTrace})
+			traces = append(traces, plotholeJob{node: n, action: ef.action, fault: plotholeFaultTrace, content: true})
 		}
 	}
 	clean := r.runJobs(traces)
+	began := time.Now()
 	paths := map[string]int{}
 	var jobs []plotholeFaultJob
 	for i, res := range clean {
-		if res.skipped || !res.changed || res.out.Err+res.out.Panic+res.out.InfraErr != "" || len(res.out.Viol) > 0 {
+		if res.skipped || res.delta.empty() || res.out.Err+res.out.Panic+res.out.InfraErr != "" || len(res.out.Viol) > 0 {
 			continue
 		}
 		sig := r.plan.Actions[traces[i].action].Entry + "|" + strings.Join(res.out.Log, "|")
@@ -66,7 +68,7 @@ func (r *plotholeRunner) runFaults() (runs int) {
 			}
 			j := traces[i]
 			j.fault = k
-			jobs = append(jobs, plotholeFaultJob{j, res})
+			jobs = append(jobs, plotholeFaultJob{j, i})
 		}
 	}
 	fmt.Fprintf(os.Stderr, "plothole: failures: %d runs over %d paths\n", len(jobs), len(paths))
@@ -75,16 +77,47 @@ func (r *plotholeRunner) runFaults() (runs int) {
 		list[i] = jobs[i].job
 	}
 	results := r.runJobs(list)
+	// what the calls leave that is never the same: found by running them again a second later
+	used := map[int]int{}
+	var once []plotholeJob
+	for _, j := range jobs {
+		if _, ok := used[j.clean]; !ok {
+			used[j.clean] = len(once)
+			once = append(once, traces[j.clean])
+		}
+	}
+	if len(once) > 0 {
+		time.Sleep(1100*time.Millisecond - time.Since(began))
+	}
+	second := r.runJobs(once)
+	unstable := make([]map[string]bool, len(once))
+	for c, k := range used {
+		if !second[k].skipped {
+			unstable[k] = plotholeUnstable(clean[c].delta, second[k].delta)
+		}
+	}
+	// usual tells whether run i left what the call leaves when nothing fails; ok is false when that
+	// cannot be told
+	usual := func(i int) (same, ok bool) {
+		c, k := jobs[i].clean, used[jobs[i].clean]
+		if unstable[k] == nil || !clean[c].delta.same(second[k].delta, r.plan.TablePKs, unstable[k]) {
+			return false, false
+		}
+		return results[i].delta.same(clean[c].delta, r.plan.TablePKs, unstable[k]), true
+	}
 	// everything was saved and the caller was told it failed: that matters when the retry that
 	// follows does it again
 	var retries []plotholeJob
 	again := map[int]int{}
 	for i, res := range results {
-		if !res.skipped && res.faulted && res.changed && res.out.Err+res.out.InfraErr+res.out.Panic != "" && len(res.newDump) > 0 && res.newDBKey == jobs[i].clean.newDBKey {
+		if res.skipped || !res.faulted || res.out.Err+res.out.InfraErr+res.out.Panic == "" || len(res.newDump) == 0 {
+			continue
+		}
+		if same, ok := usual(i); same && ok {
 			n := *list[i].node
 			n.ID, n.dump, n.bad = -2-i, res.newDump, res.bad
 			again[i] = len(retries)
-			retries = append(retries, plotholeJob{node: &n, action: list[i].action})
+			retries = append(retries, plotholeJob{node: &n, action: list[i].action, content: true})
 		}
 	}
 	retried := r.runJobs(retries)
@@ -98,17 +131,22 @@ func (r *plotholeRunner) runFaults() (runs int) {
 		o.Err += o.InfraErr // losing the connection is the point here
 		o.InfraErr = ""
 		failed := o.Err != "" || o.Panic != ""
+		same, known := usual(i)
 		switch {
 		case len(o.Viol) > 0:
 			o.Fault = "invariant"
-		case failed && res.changed && res.newDBKey == jobs[i].clean.newDBKey:
-			if k, ok := again[i]; !ok || retried[k].skipped || !retried[k].out.done() || !retried[k].effect || retried[k].sum == results[i].sum {
+		case !known:
+			continue
+		case failed && same:
+			if k, ok := again[i]; !ok || retried[k].skipped || !retried[k].out.done() || retried[k].delta.empty() {
 				continue
 			}
 			o.Fault = "saved"
-		case failed && res.changed:
+		case failed && !res.delta.empty() && res.wroteAfter:
+			o.Fault = "other"
+		case failed && !res.delta.empty():
 			o.Fault = "partial"
-		case !failed && res.newDBKey != jobs[i].clean.newDBKey:
+		case !failed && !same:
 			o.Fault = "swallowed"
 		default:
 			continue
@@ -121,7 +159,9 @@ func (r *plotholeRunner) runFaults() (runs int) {
 			continue
 		}
 		o.Type, o.K = "fault", list[i].fault
-		o.Expect = jobs[i].clean.pretty
+		c := clean[jobs[i].clean]
+		u := unstable[used[jobs[i].clean]]
+		o.Expect, o.Lacks, o.Stays = c.out.After, c.delta.lacks(res.delta, r.plan, u), res.delta.lacks(plotholeDelta{}, r.plan, u)
 		r.enc.Encode(o)
 	}
 	return runs

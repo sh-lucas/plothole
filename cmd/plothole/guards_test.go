@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"maps"
 	"slices"
 	"testing"
 
@@ -46,5 +47,41 @@ func TestGuards(t *testing.T) {
 		if g.Stmt != "" && g.Cond == "id = ?" {
 			t.Errorf("%s: %q says which row, it is not a rule", g.Stmt, g.Cond)
 		}
+	}
+}
+
+// testdata/rules has a rule of each kind, and branches that are not rules.
+func TestGuardsToldApart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs a harness")
+	}
+	bin := buildPlothole(t)
+	out, stderr, code := runPlothole(bin, "guards", "-c", "../../testdata/rules/plothole.yaml", "-format", "json", "-timeout", "60s")
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, stderr)
+	}
+	var rep plothole.Report
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, g := range rep.Guards {
+		name := g.Stmt
+		if name == "" {
+			name = "go"
+		}
+		got[name+": "+g.Cond] = g.Kind
+	}
+	want := map[string]string{
+		`go: st != "open"`: "unwatched", // and not caught by flag_never_set, which Flag breaks anyway
+		`go: st == "done"`: "same",      // without it the same value is written again
+		`go: bool == ""`:   "unwatched",
+		`go: n == 0`:       "same",
+		`go: !allowed(st)`: "idle",
+		"Pay: CASE WHEN status = 'done' AND flag = 0 THEN 1 ELSE 0 END = 1": "unwatched",
+		"Reopen: status = 'done'": "unwatched",
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("rules:\n got %q\nwant %q", got, want)
 	}
 }

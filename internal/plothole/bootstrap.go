@@ -113,6 +113,11 @@ func (g *SeedGen) Bootstrap(db *sql.DB, created map[string]bool) (Seed, []string
 		}
 		if ok {
 			filled = append(filled, name)
+			if vals := rb.shared(t); vals != nil {
+				if stmt := rb.insert(t, 3, 3, vals); accepts(stmt) == nil {
+					seed.Stmts = append(seed.Stmts, stmt)
+				}
+			}
 		}
 	}
 	// tables that point at each other: the first row gets its optional references now that the
@@ -135,6 +140,27 @@ func (g *SeedGen) Bootstrap(db *sql.DB, created map[string]bool) (Seed, []string
 		}
 	}
 	return seed, filled, nil
+}
+
+// shared returns the references of one more row for a table that links two others: the second of
+// one also gets the first of the other. Two workers then serve city 1 and one serves city 2, so
+// "another candidate" and "nobody else" both exist.
+func (rb *rowBuilder) shared(t *Table) map[string]string {
+	var links []*Column
+	for _, c := range t.Columns {
+		if c.FKTable != "" && c.NotNull && c.FKTable != t.Name {
+			links = append(links, c)
+		} else if c.NotNull && !c.PK && !c.Default.Valid && !c.Computed {
+			return nil // it carries something of its own
+		}
+	}
+	if len(links) != 2 || links[0].FKTable == links[1].FKTable {
+		return nil
+	}
+	return map[string]string{
+		links[0].Name: rb.refValue(links[0].FKTable, links[0].FKColumn, 2, 0),
+		links[1].Name: rb.refValue(links[1].FKTable, links[1].FKColumn, 1, 0),
+	}
 }
 
 // rowShapes returns the column overrides to try for row k of t, plainest first.
@@ -242,7 +268,7 @@ func (g *SeedGen) addBootstrap(db *sql.DB, seeds []Seed, sp *SeedSpace) ([]Seed,
 func (sp *SeedSpace) bootstrapNote() string {
 	from := "an empty database"
 	if len(sp.Bootstrap) > 0 {
-		from = "two rows in each table the invariants do not judge or no checked entrypoint inserts into (" + strings.Join(sp.Bootstrap, ", ") + ")"
+		from = "two or three rows in each table the invariants do not judge or no checked entrypoint inserts into (" + strings.Join(sp.Bootstrap, ", ") + ")"
 	}
 	why := "no combination of synthetic rows satisfied the schema and the invariants"
 	if sp.Refused != "" {

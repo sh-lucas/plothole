@@ -22,6 +22,7 @@ type inputGen struct {
 	strs         []string        // per entry: domain values mentioned by the entry's code
 	now          string
 	clockEnabled bool
+	guards       bool                    // the check is about the rules that refuse calls: keep calls that are refused
 	consts       []*types.Const          // module string constants reachable from the entry
 	colDomain    map[string][]string     // snake_case column name -> CHECK IN / configured values (text columns)
 	fieldConsts  map[*types.Var][]string // Go struct field -> constants module code compares it with

@@ -15,7 +15,17 @@ type Entry struct {
 	Amount    int64
 }
 
+type Line struct {
+	ID   int64
+	Code string
+}
+
 type Receipt struct {
 	ID        int64
 	AccountID int64
+}
+
+type Ticket struct {
+	Code   string
+	Status string
 }
