@@ -55,9 +55,20 @@ type ReportGuard struct {
 	Post       string   `json:"post,omitempty"`
 }
 
-// instrumentGuards writes copies of the module's files in which every guard reachable from the
-// entrypoints can be switched off, and every query text goes through the registry.
-func (a *Analysis) instrumentGuards(entries []*Entry, work, reg string, overlay map[string]string) ([]*guardSite, error) {
+// slowHashes are slow on purpose. A login with a wrong password spends 50 ms of CPU on one, and a
+// search makes thousands of those with the same few passwords.
+var slowHashes = map[string]bool{
+	"golang.org/x/crypto/bcrypt.CompareHashAndPassword": true,
+	"golang.org/x/crypto/bcrypt.GenerateFromPassword":   true,
+	"golang.org/x/crypto/argon2.IDKey":                  true,
+	"golang.org/x/crypto/argon2.Key":                    true,
+	"golang.org/x/crypto/scrypt.Key":                    true,
+}
+
+// instrument writes copies of the module's files in which password hashes are remembered. With
+// guards, every guard reachable from the entrypoints can also be switched off, and every query text
+// goes through the registry.
+func (a *Analysis) instrument(entries []*Entry, guards bool, work, reg string, overlay map[string]string) ([]*guardSite, error) {
 	reachedBy := map[token.Pos]map[string]bool{} // declaration -> entrypoints
 	for _, e := range entries {
 		for _, fn := range e.Reach {
@@ -96,7 +107,18 @@ func (a *Analysis) instrumentGuards(entries []*Entry, work, reg string, overlay 
 				text string
 			}
 			var edits []edit
-			if a.inGenFile(f.Pos()) {
+			ast.Inspect(f, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+						if fn, ok := p.TypesInfo.Uses[sel.Sel].(*types.Func); ok && slowHashes[fn.FullName()] {
+							edits = append(edits, edit{off(sel.Pos()), "zzguard.Remember("}, edit{off(sel.End()), ")"})
+						}
+					}
+				}
+				return true
+			})
+			if !guards {
+			} else if a.inGenFile(f.Pos()) {
 				ast.Inspect(f, func(n ast.Node) bool {
 					// the text of a query is a constant; the ones with a list of parameters copy it first
 					id, ok := n.(*ast.Ident)

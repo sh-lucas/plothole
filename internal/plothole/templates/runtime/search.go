@@ -603,7 +603,7 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 				// reached rows, so later steps continue from the state the trace really leads to
 				// and every reported trace replays.
 				ex.Key, ex.dbKey, ex.pretty, ex.focus, ex.root = strings.Join(res.pretty, " "), res.newDBKey, res.pretty, res.focus, res.root
-				ex.dump, ex.bad = res.newDump, res.bad
+				ex.dump, ex.bad, ex.rows = res.newDump, res.bad, res.rows
 				ex.novel = !r.seenFocus[ex.focus]
 				r.seenFocus[ex.focus] = true
 				ex.prio = 1
@@ -614,7 +614,7 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 				n := &plotholeNode{
 					ID: len(r.nodes), Parent: j.node.ID, Action: j.action, Args: res.out.Args, Ctx: res.out.Ctx,
 					Depth: j.node.Depth + 1, Key: strings.Join(res.pretty, " "), Reach: j.node.Reach, ClockStep: j.node.ClockStep,
-					dbKey: res.newDBKey, pretty: res.pretty, focus: res.focus, root: res.root, novel: !r.seenFocus[res.focus], dump: res.newDump, bad: res.bad,
+					dbKey: res.newDBKey, pretty: res.pretty, focus: res.focus, root: res.root, novel: !r.seenFocus[res.focus], dump: res.newDump, bad: res.bad, rows: res.rows,
 				}
 				r.seenFocus[res.focus] = true
 				n.prio = 2
@@ -715,6 +715,7 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 				novel:     false,
 				prio:      1,
 				dump:      n.dump,
+				rows:      n.rows,
 				bad:       badCopy,
 			}
 			r.seen[nextKey] = cn

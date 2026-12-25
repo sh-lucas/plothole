@@ -1,6 +1,8 @@
 package plothole
 
 import (
+	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,6 +107,21 @@ func TestOneOfEach(t *testing.T) {
 	t.Error("no step offers a photo of each kind")
 }
 
+// The code may ask for some of the kinds only, those of a list it keeps.
+func TestOneOfEachOfAListInTheCode(t *testing.T) {
+	photo := &argShape{kind: "struct", fields: []*argShape{{kind: "string", name: "Kind", like: []any{"side", "front", "back"}}}}
+	list := &argShape{kind: "slice", elem: photo}
+	ig := newInputGen(nil, nil, nil, nil, nil, "")
+	ig.textSets = [][]string{{"front", "back"}}
+	want := []any{map[string]any{"Kind": "front"}, map[string]any{"Kind": "back"}}
+	for _, v := range list.steps(ig, []any{map[string]any{"Kind": "x"}}, nil) {
+		if sameJSON(v.v, want) {
+			return
+		}
+	}
+	t.Error("no step offers a photo of each kind in the list")
+}
+
 // The rows a promise is about are legal, but no search starts with them.
 func TestPromiseRowsAreLegal(t *testing.T) {
 	s, db, err := LoadSchema([]string{`CREATE TABLE job (id INTEGER PRIMARY KEY, status TEXT NOT NULL CHECK (status IN ('open','paid')));`})
@@ -126,6 +143,38 @@ func TestPromiseRowsAreLegal(t *testing.T) {
 	for _, sd := range seeds {
 		if paid := strings.Contains(strings.Join(sd.Stmts, " "), "'paid'"); paid && sd.Initial {
 			t.Errorf("%s starts with a paid job", sd.Name)
+		}
+	}
+}
+
+// A column that shares the argument's name lends its values only when the code does not say
+// otherwise about that very field.
+func TestCodeBeatsSameNamedColumn(t *testing.T) {
+	f := types.NewField(token.NoPos, nil, "Kind", types.Typ[types.String], false)
+	for _, tc := range []struct {
+		consts []string
+		kind   string
+	}{{nil, "enum"}, {[]string{"a"}, "enum"}, {[]string{"front", "back"}, "string"}} {
+		ig := newInputGen(nil, nil, nil, map[string][]string{"note.kind": {"a", "b"}}, nil, "")
+		ig.fieldConsts = map[*types.Var][]string{f: tc.consts}
+		sh := &argShape{kind: "string", name: "Kind"}
+		ig.describeScalar(sh, f, "Kind")
+		if sh.kind != tc.kind || tc.kind == "string" && sh.like[0] != "front" {
+			t.Errorf("code compares with %q: %s %v %v", tc.consts, sh.kind, sh.vals, sh.like)
+		}
+	}
+}
+
+// Only a table that every query just adds to is a history.
+func TestOnlyInserts(t *testing.T) {
+	p := &Project{Queries: map[string]*Query{}}
+	for i, d := range []*DML{{Kind: "INSERT", Table: "log"}, {Kind: "INSERT", Table: "job"},
+		{Kind: "UPDATE", Table: "job"}, {Kind: "INSERT", Table: "stock", Upsert: true}} {
+		p.Queries[string(rune('a'+i))] = &Query{DML: d}
+	}
+	for table, want := range map[string]bool{"log": true, "job": false, "stock": false, "nobody": false} {
+		if p.onlyInserts(table) != want {
+			t.Errorf("onlyInserts(%s) = %v", table, !want)
 		}
 	}
 }

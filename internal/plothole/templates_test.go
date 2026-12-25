@@ -130,6 +130,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -146,6 +147,32 @@ func TestPlotholeInvokePairPanicReturnsNotOK(t *testing.T) {
 	}
 	if !strings.Contains(errStr, "boom") {
 		t.Fatalf("expected panic text in errStr, got %q", errStr)
+	}
+}
+
+func TestPlotholeRemember(t *testing.T) {
+	calls := 0
+	hash := func(pw []byte, cost int) ([]byte, error) {
+		calls++
+		if cost > 9 {
+			return nil, errors.New("cost")
+		}
+		return append([]byte{byte(calls)}, pw...), nil
+	}
+	a, err := zzplothole.Remember(hash)([]byte("x"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a[1] = '!' // the caller owns what it got
+	b, _ := zzplothole.Remember(hash)([]byte("x"), 1)
+	if calls != 1 || string(b) != "\x01x" {
+		t.Fatalf("second answer %q after %d calls", b, calls)
+	}
+	if c, _ := zzplothole.Remember(hash)([]byte("y"), 1); string(c) != "\x02y" {
+		t.Fatalf("another password got %q", c)
+	}
+	if _, err := zzplothole.Remember(hash)([]byte("x"), 10); err == nil {
+		t.Fatal("lost the error")
 	}
 }
 `)
@@ -169,7 +196,7 @@ func TestPlotholeInvokePairPanicReturnsNotOK(t *testing.T) {
 			if out, err := buildCmd.CombinedOutput(); err != nil {
 				t.Fatalf("rendered %s runtime compile failed: %v\n%s", engine, err, out)
 			}
-			runCmd := exec.Command(bin, "-test.run", "^TestPlotholeInvokePairPanicReturnsNotOK$")
+			runCmd := exec.Command(bin, "-test.run", "^TestPlothole(InvokePairPanicReturnsNotOK|Remember)$")
 			if out, err := runCmd.CombinedOutput(); err != nil {
 				t.Fatalf("rendered %s runtime panic test failed: %v\n%s", engine, err, out)
 			}

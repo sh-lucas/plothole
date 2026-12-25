@@ -118,6 +118,7 @@ type plotholeNode struct {
 	root      string
 	novel     bool
 	prio      int
+	rows      map[string]int // of the tables in plan.MaxRows, when a call led here
 	dump      plotholeDumpData
 	bad       map[string]bool
 	facts     []int        // see plotholeRunner.factsOf
@@ -166,6 +167,8 @@ type plotholeJob struct {
 	content bool // compare the whole database before and after (res.delta)
 }
 
+const plotholeBulk = 20 // rows over the limit that one call may add
+
 type plotholeJobResult struct {
 	out          plotholeOut
 	resolvedArgs []json.RawMessage
@@ -189,6 +192,7 @@ type plotholeJobResult struct {
 	focus        string
 	root         string
 	tooBig       bool
+	rows         map[string]int
 	coverHits    map[string][]string
 	coverErrs    map[string]string
 	in, still    [][]string // rows of each plan.Leaves query before and after the call

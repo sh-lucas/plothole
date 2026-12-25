@@ -1188,10 +1188,14 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 			return
 		}
 		res.newDump = dmp
+		res.rows = map[string]int{}
 		for t, mx := range plan.MaxRows {
 			var n int
 			_ = wk.inspectPool.QueryRow(bg, fmt.Sprintf("SELECT COUNT(*) FROM public.%s", plotholePGQuoteIdent(t))).Scan(&n)
-			if n > mx {
+			res.rows[t] = n
+			// one call may bring many rows, as the photos of a finished job: only the next one that
+			// adds to them is one too many
+			if n > mx && (j.node.rows[t] >= mx || n > mx+plotholeBulk) {
 				res.tooBig = true
 			}
 		}

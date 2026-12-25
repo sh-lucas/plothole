@@ -36,6 +36,7 @@ type Analysis struct {
 	// (d.Version == "A", switch d.Kind { case "x": }); keyed by *types.Var so unrelated structs
 	// (including stdlib types like http.Request.Method) never collide on bare field names.
 	fieldConsts map[*types.Var][]string
+	textSets    [][]string          // the lists of texts kept in package variables, smallest first
 	fieldBlank  map[*types.Var]bool // fields the code compares with "": leaving them out is a choice
 	// boxed records which module types the program itself turns into each interface
 	boxed map[string]bool

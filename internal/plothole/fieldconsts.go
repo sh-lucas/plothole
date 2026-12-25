@@ -6,6 +6,7 @@ import (
 	"go/types"
 	"slices"
 	"sort"
+	"strings"
 
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
@@ -71,6 +72,15 @@ func (a *Analysis) collectFieldConsts() (map[*types.Var][]string, map[*types.Var
 			break
 		}
 	}
+	for _, l := range global {
+		if len(l) > 1 && len(l) <= 40 {
+			a.textSets = append(a.textSets, l)
+		}
+	}
+	sort.Slice(a.textSets, func(i, j int) bool {
+		x, y := a.textSets[i], a.textSets[j]
+		return len(x) < len(y) || len(x) == len(y) && strings.Join(x, " ") < strings.Join(y, " ")
+	})
 	set := func(v ssa.Value) []string { return literalTexts(v, global, 0) }
 	for _, fn := range fns {
 		for _, b := range fn.Blocks {

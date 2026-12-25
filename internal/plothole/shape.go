@@ -7,6 +7,7 @@ import (
 	"math"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -175,8 +176,12 @@ func (ig *inputGen) describeScalar(sh *argShape, field *types.Var, name string) 
 	if sh.kind != "string" || len(sh.like) > 0 {
 		return
 	}
-	if d := ig.declaredStringAlts(name); len(d) > 0 {
-		sh.kind, sh.vals = "enum", d
+	// A column with the argument's name lends its closed set of values, unless the code compares
+	// this very field with something else: then the column is another one that shares the name.
+	declared := ig.declaredStringAlts(name)
+	foreign := field != nil && slices.ContainsFunc(ig.fieldConsts[field], func(c string) bool { return c != "" && !slices.Contains(declared, any(c)) })
+	if len(declared) > 0 && !foreign {
+		sh.kind, sh.vals = "enum", declared
 		return
 	}
 	add := func(v any) {
@@ -192,6 +197,9 @@ func (ig *inputGen) describeScalar(sh *argShape, field *types.Var, name string) 
 			add(c)
 		}
 		sh.blank = ig.fieldBlank[field]
+	}
+	for _, v := range declared {
+		add(v)
 	}
 	if v, alt, ok := formatValue(name); ok {
 		add(sh.hint.text(v, 1))
@@ -519,6 +527,11 @@ func (sh *argShape) steps(ig *inputGen, cur any, words []string) []variant {
 				add(true, num(1_000_000_000), " huge")
 			}
 		case "string":
+			for _, w := range words { // the error shows how it should look
+				if strings.Contains(w, "/") {
+					add(false, w, "=%q", w)
+				}
+			}
 			for _, v := range sh.like {
 				add(false, v, "=%q", v)
 			}
@@ -526,7 +539,9 @@ func (sh *argShape) steps(ig *inputGen, cur any, words []string) []variant {
 				add(false, another(v), "=%q", another(v)) // storing what is already there changes nothing
 			}
 			for _, w := range words {
-				add(false, w, "=%q", w)
+				if !strings.Contains(w, "/") {
+					add(false, w, "=%q", w)
+				}
 			}
 			for _, l := range sh.live {
 				add(false, map[string]any{"$id": l.tab, "col": l.col, "i": 0}, " = the stored %s.%s", l.tab, l.col)
@@ -550,7 +565,7 @@ func (sh *argShape) steps(ig *inputGen, cur any, words []string) []variant {
 				if len(s) > 0 {
 					one = s[0]
 				}
-				for _, e := range sh.elem.oneOfEach(one) {
+				for _, e := range sh.elem.oneOfEach(one, ig.textSets) {
 					add(false, e.list, " with one item per %s", e.what)
 				}
 				if len(s) == 0 {
@@ -579,43 +594,71 @@ type eachList struct {
 }
 
 // oneOfEach returns lists that hold a copy of item for every value the code knows for it, or for
-// one of its fields: a photo of each kind, a price for each currency.
-func (sh *argShape) oneOfEach(item any) []eachList {
-	values := func(f *argShape) []any {
+// one of its fields: a photo of each kind, a price for each currency. The code may ask for some of
+// the kinds only, and then it keeps those in a list of its own, one of sets.
+func (sh *argShape) oneOfEach(item any, sets [][]string) (all []eachList) {
+	m, _ := item.(map[string]any)
+	try := func(f *argShape, what string, with func(v any) any) {
+		known := f.like
 		if f.kind == "enum" {
-			return f.vals
+			known = f.vals
+		} else if f.kind != "string" {
+			return
 		}
-		if f.kind == "string" {
-			return f.like
+		has := map[any]bool{}
+		for _, v := range known {
+			if s, ok := v.(string); ok {
+				has[s] = true
+			}
 		}
-		return nil
+		groups := [][]any{}
+		for _, set := range sets {
+			var g []any
+			for _, v := range set {
+				if has[v] {
+					g = append(g, v)
+				}
+			}
+			if len(g) == len(set) && len(set) < len(known) {
+				groups = append(groups, g)
+			}
+		}
+		for i, g := range append(groups, known) {
+			if len(g) < 2 {
+				continue
+			}
+			var out []any
+			for _, v := range g {
+				out = append(out, with(f.wrapped(v)))
+			}
+			l := eachList{out, what}
+			if i < len(groups) {
+				l.what = fmt.Sprintf("%s of the %d that start with %v", what, len(g), g[0])
+			}
+			all = append(all, l)
+		}
 	}
-	if vs := values(sh); len(vs) > 1 {
-		var out []any
-		for _, v := range vs {
-			out = append(out, sh.wrapped(v))
+	try(sh, "value", func(v any) any { return v })
+	if sh.kind == "struct" && m != nil {
+		for _, f := range sh.fields {
+			try(f, f.name, func(v any) any {
+				e := deepCopyJSON(m).(map[string]any)
+				e[f.name] = v
+				return e
+			})
 		}
-		return []eachList{{out, "value"}}
-	}
-	m, ok := item.(map[string]any)
-	if sh.kind != "struct" || !ok {
-		return nil
-	}
-	var all []eachList
-	for _, f := range sh.fields {
-		vs := values(f)
-		if len(vs) < 2 {
-			continue
-		}
-		var out []any
-		for _, v := range vs {
-			e := deepCopyJSON(m).(map[string]any)
-			e[f.name] = f.wrapped(v)
-			out = append(out, e)
-		}
-		all = append(all, eachList{out, f.name})
 	}
 	return all
+}
+
+// names reports whether the text mentions a value that sh, or a field of it, may take.
+func (sh *argShape) names(low string) bool {
+	for _, v := range append(sh.like[:len(sh.like):len(sh.like)], sh.vals...) {
+		if s, ok := v.(string); ok && len(s) > 4 && strings.Contains(low, strings.ToLower(s)) {
+			return true
+		}
+	}
+	return sh.elem != nil && sh.elem.names(low) || slices.ContainsFunc(sh.fields, func(f *argShape) bool { return f.names(low) })
 }
 
 func (sh *argShape) wrappedNil() any {

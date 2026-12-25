@@ -441,10 +441,8 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string, guards
 		return nil, err
 	}
 	h.overlay[filepath.Join(regDir, "run", "plan_gen_test.go")] = planGenLocal
-	if guards {
-		if h.guards, err = a.instrumentGuards(entries, work, a.P.ModulePath+"/zzplothole", h.overlay); err != nil {
-			return nil, err
-		}
+	if h.guards, err = a.instrument(entries, guards, work, a.P.ModulePath+"/zzplothole", h.overlay); err != nil {
+		return nil, err
 	}
 	ov, err := json.MarshalIndent(map[string]any{"Replace": h.overlay}, "", "  ")
 	if err != nil {
@@ -839,7 +837,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		ig.clockEnabled = clockEnabled
 		ig.guards = o.Guards
 		ig.genNamed = a.genNamed
-		ig.fieldConsts, ig.fieldBlank = a.fieldConsts, a.fieldBlank
+		ig.fieldConsts, ig.fieldBlank, ig.textSets = a.fieldConsts, a.fieldBlank, a.textSets
 		ig.sqlDBT = sqlDBT
 		ig.pgxPoolT = pgxPoolT
 		rawActs := ig.actions(e, o.ArgVariants)
@@ -932,6 +930,12 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	}
 	for _, t := range parents {
 		maxRows[t] = 3
+	}
+	// a history gets a row with every step: with room for four rows no order gets past its fourth
+	for t := range maxRows {
+		if t != space.Root && a.P.onlyInserts(t) {
+			maxRows[t] = 12
+		}
 	}
 	tablePKs, tableFKs := map[string][]string{}, map[string]map[string]string{}
 	for _, tname := range schema.Order {
@@ -1473,6 +1477,21 @@ func hasImplicitSideEffects(schemaFiles []string) bool {
 		}
 	}
 	return false
+}
+
+// onlyInserts reports whether the queries add rows to table and never change or remove one.
+func (p *Project) onlyInserts(table string) bool {
+	found := false
+	for _, q := range p.Queries {
+		if q.DML == nil || !strings.EqualFold(q.DML.Table, table) {
+			continue
+		}
+		if q.DML.Kind != "INSERT" || q.DML.Upsert {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 func (p *Project) inserts() []*DML {

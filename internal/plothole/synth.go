@@ -118,7 +118,7 @@ type synthesizer struct {
 
 const (
 	synthBeam   = 4
-	synthRounds = 10
+	synthRounds = 30
 	synthPerEnt = 40
 	synthWays   = 5  // rounds that look for new ways
 	synthFresh  = 12 // argument lists kept because they work in a new way, per entrypoint
@@ -310,13 +310,24 @@ func (s *synthEntry) mutations(c *candidate, risky bool, errText string, limit i
 		return &candidate{args: args, ctx: c.ctx, label: joinLabel(c, label), risky: isRisky}
 	}
 	broadcast := map[string]bool{}
+	shown := slices.ContainsFunc(words, func(w string) bool { return strings.Contains(w, "/") })
 	for _, sp := range all {
 		if sp.sh.kind == "struct" && !sp.sh.optional {
 			continue
 		}
-		g := &group{hot: mentioned(low, sp.sh.name)}
+		g := &group{hot: mentioned(low, sp.sh.name) || sp.sh.kind != "struct" && sp.sh.names(low) || shown && sp.sh.kind == "string"}
 		star, paths := siblings(all, sp)
-		for _, v := range sp.sh.steps(s.ig, sp.v, words) {
+		steps := sp.sh.steps(s.ig, sp.v, words)
+		if g.hot && sp.sh.kind == "slice" { // "photo missing: front": first what brings a front photo in
+			has := textsIn(sp.v, nil)
+			brings := func(v variant) bool {
+				return slices.ContainsFunc(textsIn(v.v, nil), func(t string) bool {
+					return len(t) > 3 && strings.Contains(low, strings.ToLower(t)) && !slices.Contains(has, t)
+				})
+			}
+			sort.SliceStable(steps, func(i, j int) bool { return brings(steps[i]) && !brings(steps[j]) })
+		}
+		for _, v := range steps {
 			if v.risky && !risky {
 				continue
 			}
@@ -444,6 +455,25 @@ func (s *synthEntry) withoutRefs(c *candidate, missing map[string]any) []*candid
 		} {
 			if s.add(v) != nil {
 				out = append(out, v)
+			}
+		}
+	}
+	return out
+}
+
+// textsIn lists the texts inside v.
+func textsIn(v any, out []string) []string {
+	switch v := v.(type) {
+	case string:
+		return append(out, v)
+	case []any:
+		for _, e := range v {
+			out = textsIn(e, out)
+		}
+	case map[string]any:
+		if v["$id"] == nil {
+			for _, e := range v {
+				out = textsIn(e, out)
 			}
 		}
 	}

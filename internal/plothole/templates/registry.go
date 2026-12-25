@@ -467,6 +467,41 @@ func Assign(dst reflect.Value, src any) error {
 	return nil
 }
 
+// ---- password hashes ----
+
+var (
+	remembered      sync.Map // function and arguments -> []reflect.Value
+	rememberedCount atomic.Int64
+)
+
+// Remember returns f, a function that is slow on purpose and depends on nothing but its arguments,
+// answering from memory the second time. A new hash of the same password gets the same salt, so
+// two runs of the same call also leave the same row.
+func Remember[F any](f F) F {
+	fn := reflect.ValueOf(f)
+	return reflect.MakeFunc(fn.Type(), func(args []reflect.Value) []reflect.Value {
+		var key strings.Builder
+		fmt.Fprintf(&key, "%x", fn.Pointer())
+		for _, a := range args {
+			fmt.Fprintf(&key, "|%x", a.Interface())
+		}
+		out, ok := remembered.Load(key.String())
+		if !ok {
+			out = fn.Call(args)
+			if rememberedCount.Add(1) < 20000 {
+				remembered.Store(key.String(), out)
+			}
+		}
+		res := slices.Clone(out.([]reflect.Value))
+		for i, v := range res {
+			if b, ok := v.Interface().([]byte); ok && b != nil { // the caller may write over it
+				res[i] = reflect.ValueOf(bytes.Clone(b))
+			}
+		}
+		return res
+	}).Interface().(F)
+}
+
 // ---- rules that can be switched off (plothole guards) ----
 
 type offRule struct {

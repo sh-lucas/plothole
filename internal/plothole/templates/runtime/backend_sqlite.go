@@ -886,7 +886,8 @@ type plotholeWorker struct {
 	db           *sql.DB
 	files        []*os.File // the database file and, when invariants compare with it, its pre copy
 	buf          []byte
-	stamp        uint32 // change counter of the last state written over the file
+	base         plotholeDumpData // the state written over the file last
+	stamp        uint32           // change counter of the last state written over the file
 	dsn          string
 	rec          *plotholeRec
 	w            int
@@ -954,7 +955,7 @@ func (env *plotholeEnv) setState(wk *plotholeWorker, state plotholeDumpData) err
 			return err
 		}
 	}
-	wk.clean, wk.loadedNodeID, wk.idCache, wk.content = false, -1, nil, nil
+	wk.clean, wk.loadedNodeID, wk.idCache, wk.content, wk.base = false, -1, nil, nil, state
 	r = wk.rec
 	r.mu.Lock()
 	r.on.Store(false)
@@ -1003,7 +1004,8 @@ func (env *plotholeEnv) overwrite(wk *plotholeWorker, state plotholeDumpData) er
 	return nil
 }
 
-// state reads the current state back. No transaction may be open.
+// state reads the current state back. No transaction may be open. A call changes few pages: the
+// others are shared with the state it started from, or thousands of states would not fit in memory.
 func (env *plotholeEnv) state(wk *plotholeWorker) (plotholeDumpData, error) {
 	fi, err := wk.files[0].Stat()
 	if err != nil {
@@ -1020,8 +1022,16 @@ func (env *plotholeEnv) state(wk *plotholeWorker) (plotholeDumpData, error) {
 	copy(buf[24:28], env.tmpl[24:28])
 	copy(buf[92:96], env.tmpl[92:96])
 	out := plotholeDumpData{{n: size / ps}}
+	base := wk.base[min(1, len(wk.base)):]
 	for n := 0; n < size/ps; n++ {
 		page := buf[n*ps : (n+1)*ps]
+		for len(base) > 0 && base[0].n < n {
+			base = base[1:]
+		}
+		if len(base) > 0 && base[0].n == n && bytes.Equal(page, base[0].data) {
+			out = append(out, base[0])
+			continue
+		}
 		if (n+1)*ps > len(env.tmpl) || !bytes.Equal(page, env.tmpl[n*ps:(n+1)*ps]) {
 			out = append(out, plotholePage{n, bytes.Clone(page)})
 		}
@@ -1258,10 +1268,14 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 		if dumpErr != nil {
 			res.tooBig = true // cannot be continued from
 		}
+		res.rows = map[string]int{}
 		for t, mx := range plan.MaxRows {
 			var n int
 			db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM %q", t)).Scan(&n)
-			if n > mx {
+			res.rows[t] = n
+			// one call may bring many rows, as the photos of a finished job: only the next one that
+			// adds to them is one too many
+			if n > mx && (j.node.rows[t] >= mx || n > mx+plotholeBulk) {
 				res.tooBig = true
 			}
 		}
