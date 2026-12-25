@@ -39,6 +39,7 @@ type plotholeRunner struct {
 	violCount        map[string]int
 	reachViol        map[string]int
 	effective        map[int][]plotholeEff
+	touched          map[int][]plotholeEff // calls that wrote only what the state does not show
 	seenFocus        map[string]bool
 	seenRoot         map[string]bool
 	entryChanged     map[string]bool
@@ -86,6 +87,7 @@ func newPlotholeRunner(plan *plotholePlan, env *plotholeEnv, enc *json.Encoder, 
 		violCount:        map[string]int{},
 		reachViol:        map[string]int{},
 		effective:        map[int][]plotholeEff{},
+		touched:          map[int][]plotholeEff{},
 		seenFocus:        map[string]bool{},
 		seenRoot:         map[string]bool{},
 		entryChanged:     map[string]bool{},
@@ -589,6 +591,9 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 				r.effective[j.node.ID] = append(r.effective[j.node.ID], plotholeEff{j.action, res.yields})
 			}
 		}
+		if !res.changed && res.effect && res.out.done() && len(res.out.Viol) == 0 && j.node.Reach {
+			r.touched[j.node.ID] = append(r.touched[j.node.ID], plotholeEff{j.action, res.yields})
+		}
 		var afterNode *plotholeNode
 		if grow && res.changed && res.newKey != "" && !res.tooBig {
 			if ex := r.seen[res.newKey]; ex != nil && !ex.Reach && !r.expanded[res.newKey] {
@@ -752,7 +757,7 @@ func (r *plotholeRunner) reachShare() float64 {
 			break
 		}
 	}
-	return share
+	return max(share, 0.35) // the later phases start from what this one finds
 }
 
 // runReachability executes Phase 1. Small spaces are searched breadth first until nothing is left.

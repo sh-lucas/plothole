@@ -67,6 +67,7 @@ type plan struct {
 	PGPrefix         string                          `json:"pg_prefix,omitempty"`
 	TopoTables       []string                        `json:"topo_tables,omitempty"`
 	TablePKs         map[string][]string             `json:"table_pks,omitempty"`
+	TableFKs         map[string]map[string]string    `json:"table_fks,omitempty"`
 	IntraTxRaces     bool                            `json:"intra_tx_races,omitempty"`
 	DisableRacePrune bool                            `json:"disable_race_prune,omitempty"`
 	LockTimeout      string                          `json:"lock_timeout,omitempty"`
@@ -526,7 +527,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	// state would freeze it and hide paths the full run finds.
 	allInvs := slices.Clone(invs)
 	for _, l := range spec.Leaves { // what a promise reads is part of the state too
-		allInvs = append(allInvs, &Invariant{Name: l.Name, SQL: l.SQL, Refs: l.Refs})
+		allInvs = append(allInvs, &Invariant{Name: l.Name, SQL: l.SQL, Refs: l.Refs, Promise: true})
 	}
 	if o.Only != "" {
 		keep := map[string]bool{}
@@ -838,7 +839,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		ig.clockEnabled = clockEnabled
 		ig.guards = o.Guards
 		ig.genNamed = a.genNamed
-		ig.fieldConsts = a.fieldConsts
+		ig.fieldConsts, ig.fieldBlank = a.fieldConsts, a.fieldBlank
 		ig.sqlDBT = sqlDBT
 		ig.pgxPoolT = pgxPoolT
 		rawActs := ig.actions(e, o.ArgVariants)
@@ -932,17 +933,26 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	for _, t := range parents {
 		maxRows[t] = 3
 	}
-	tablePKs := map[string][]string{}
+	tablePKs, tableFKs := map[string][]string{}, map[string]map[string]string{}
 	for _, tname := range schema.Order {
 		if tb := schema.Tables[tname]; tb != nil && !tb.View {
 			for _, pkc := range tb.PKCols() {
 				tablePKs[tname] = append(tablePKs[tname], pkc.Name)
+			}
+			for _, fk := range tb.FKs {
+				if len(fk.Cols) == 1 {
+					if tableFKs[tname] == nil {
+						tableFKs[tname] = map[string]string{}
+					}
+					tableFKs[tname][fk.Cols[0]] = fk.RefTable
+				}
 			}
 		}
 	}
 	pl := plan{
 		Engine:           engine,
 		TablePKs:         tablePKs,
+		TableFKs:         tableFKs,
 		DisableRacePrune: hasImplicitSideEffects(files),
 		Faults:           o.Faults,
 		Guards:           o.Guards,
@@ -1003,7 +1013,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	}
 	var learned []ReportArguments
 	if (o.Synthesize || o.ArgsOnly) && len(synths) > 0 {
-		budget := 90 * time.Second
+		budget := 5 * time.Minute
 		if o.Timeout > 0 {
 			budget = min(budget, o.Timeout*2/5)
 		}
@@ -1094,14 +1104,21 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 				p.Tables = append(p.Tables, tn)
 			}
 		}
+		var writers []int
 		for i, act := range actions {
 			writes := slices.ContainsFunc(l.Refs.Tables, func(t string) bool { return slices.Contains(act.WriteTables, t) })
+			if writes {
+				writers = append(writers, i)
+			}
 			if len(l.By) == 0 && act.Lead && writes || slices.ContainsFunc(l.By, func(by string) bool { return namesEntry(by, act.Entry) }) {
 				p.Actions = append(p.Actions, i)
 			}
 		}
-		if len(p.Actions) == 0 {
+		if len(p.Actions) == 0 && len(l.By) > 0 {
 			return nil, fmt.Errorf("leaves %q: no checked entrypoint is named %s", l.Name, strings.Join(l.By, ", "))
+		}
+		if len(p.Actions) == 0 { // no call is known to work: try what there is
+			p.Actions = writers
 		}
 		pl.Leaves = append(pl.Leaves, p)
 	}
@@ -1144,12 +1161,15 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 
 func expandSpecViews(s *Schema, invs []*Invariant, covers []*Cover, leaves []*Leave) {
 	for _, inv := range invs {
+		s.resolveBare(inv.Refs)
 		s.expandViews(inv.Refs)
 	}
 	for _, c := range covers {
+		s.resolveBare(c.Refs)
 		s.expandViews(c.Refs)
 	}
 	for _, l := range leaves {
+		s.resolveBare(l.Refs)
 		s.expandViews(l.Refs)
 	}
 }

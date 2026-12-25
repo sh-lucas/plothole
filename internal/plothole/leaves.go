@@ -14,7 +14,7 @@ type ReportLeave struct {
 	// Kind: leaves (every row left), stuck (rows left in some states and not in this one), never
 	// (no row left in any state), unseen (no reached state had such a row), cut (out of time)
 	Kind    string   `json:"kind"`
-	States  int      `json:"states"`            // reached states where the query had rows
+	States  int      `json:"states"`            // reached states with such rows in which the calls were tried
 	Stuck   int      `json:"stuck,omitempty"`   // of those tried, how many kept some row
 	Rows    []string `json:"rows,omitempty"`    // the rows that stay, in the state shown
 	Seed    string   `json:"seed,omitempty"`    // how the state shown is reached
@@ -69,7 +69,15 @@ func formatLeaves(w io.Writer, r *Report) {
 			fmt.Fprintf(w, "LEAVES (unseen)  %s — no reached state had such a row, so nothing was checked\n", l.Name)
 			continue
 		case "cut":
-			fmt.Fprintf(w, "LEAVES (unfinished)  %s — the time budget ran out after %d states, and each row left in those\n", l.Name, l.States)
+			fmt.Fprintf(w, "LEAVES (unfinished)  %s — the time budget ran out ", l.Name)
+			switch {
+			case l.States == 0:
+				fmt.Fprintln(w, "before any state was tried")
+			case l.Stuck == 0:
+				fmt.Fprintf(w, "after %d states, and each row left in those\n", l.States)
+			default:
+				fmt.Fprintf(w, "after %d states, and no call was found yet that makes such a row leave (plothole args)\n", l.States)
+			}
 			continue
 		case "never":
 			fmt.Fprintf(w, "NEVER LEAVES  %s — %s never made a row leave, in %d reached states: either nothing can, or no working arguments were found (plothole args)\n", l.Name, by, l.States)

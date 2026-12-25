@@ -57,6 +57,7 @@ type plotholePlan struct {
 	TopoTables       []string                        `json:"topo_tables,omitempty"`
 	Guards           bool                            `json:"guards,omitempty"` // switch off the rules of the code one by one instead of checking
 	TablePKs         map[string][]string             `json:"table_pks,omitempty"`
+	TableFKs         map[string]map[string]string    `json:"table_fks,omitempty"` // table -> column -> table it refers to
 	IntraTxRaces     bool                            `json:"intra_tx_races,omitempty"`
 	DisableRacePrune bool                            `json:"disable_race_prune,omitempty"`
 	LockTimeout      string                          `json:"lock_timeout,omitempty"`
@@ -147,6 +148,7 @@ type plotholeOut struct {
 	Cover    string                     `json:"cover,omitempty"`
 	Rows     []string                   `json:"rows,omitempty"`
 	Cond     string                     `json:"cond,omitempty"`   // guard: the condition of a query that was switched off
+	Known    bool                       `json:"known,omitempty"`  // guard: other calls of the entrypoint break that invariant with every rule in place
 	Then     string                     `json:"then,omitempty"`   // guard: the later call that broke the invariant
 	Fault    string                     `json:"fault,omitempty"`  // what a failing statement (the K-th) led to
 	Expect   []string                   `json:"expect,omitempty"` // the state the call reaches when nothing fails

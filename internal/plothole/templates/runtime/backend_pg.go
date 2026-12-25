@@ -119,15 +119,17 @@ func (r *plotholeRec) noteRows(kind string, tag pgconn.CommandTag, err error) {
 	}
 	verb, _, _ := strings.Cut(tag.String(), " ")
 	r.mu.Lock()
-	r.wroteAfter = r.wroteAfter || r.faulted
+	some := true
 	switch verb {
 	case "INSERT", "UPDATE", "DELETE", "MERGE", "COPY":
-		r.effect = r.effect || tag.RowsAffected() > 0
+		some = tag.RowsAffected() > 0
+		r.effect = r.effect || some
 	case "TRUNCATE":
 		r.effect = true
 	default: // WITH x AS (UPDATE ...) SELECT counts the rows of the SELECT; CALL and DO count none
 		r.uncounted = true
 	}
+	r.wroteAfter = r.wroteAfter || r.faulted && some
 	r.mu.Unlock()
 }
 
@@ -409,11 +411,11 @@ func plotholePGSafeDB(name, prefix string) bool {
 // ---- state inspection, dump/restore/reset, $id resolution ----
 
 func plotholePGIDs(ctx context.Context, pool *pgxpool.Pool, q string) []string {
-	out, _ := plotholePGIDsErr(ctx, pool, q)
+	out, _ := plotholePGIDsErr(ctx, pool, q, 5)
 	return out
 }
 
-func plotholePGIDsErr(ctx context.Context, pool *pgxpool.Pool, q string) ([]string, error) {
+func plotholePGIDsErr(ctx context.Context, pool *pgxpool.Pool, q string, limit int) ([]string, error) {
 	rows, err := pool.Query(ctx, q)
 	if err != nil {
 		return nil, err
@@ -424,7 +426,7 @@ func plotholePGIDsErr(ctx context.Context, pool *pgxpool.Pool, q string) ([]stri
 		return nil, nil
 	}
 	var out []string
-	for rows.Next() && len(out) < 5 {
+	for rows.Next() && len(out) < limit {
 		vals, err := rows.Values()
 		if err != nil {
 			return out, err
@@ -442,7 +444,7 @@ func plotholePGIDsErr(ctx context.Context, pool *pgxpool.Pool, q string) ([]stri
 
 func (env *plotholeEnv) evalCovers(ctx context.Context, pool *pgxpool.Pool, covers []plotholeCover) (hits map[string][]string, errs map[string]string) {
 	for _, c := range covers {
-		rows, err := plotholePGIDsErr(ctx, pool, c.SQL)
+		rows, err := plotholePGIDsErr(ctx, pool, c.SQL, 5)
 		if err != nil {
 			if errs == nil {
 				errs = map[string]string{}
@@ -1094,7 +1096,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 			return nil
 		}
 		for _, l := range plan.Leaves {
-			rows, err := plotholePGIDsErr(bg, wk.inspectPool, l.SQL)
+			rows, err := plotholePGIDsErr(bg, wk.inspectPool, l.SQL, plotholeLeaveRows)
 			if err != nil {
 				res.leaveErr = l.Name + ": " + err.Error()
 			}
@@ -1103,6 +1105,9 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 		return out
 	}
 	res.in = inLeaves()
+	if j.action < 0 { // only that was asked
+		return
+	}
 	if j.content {
 		if wk.content == nil {
 			if wk.content, err = plotholePGReadAll(bg, wk.inspectPool, plan.TopoTables); err != nil {

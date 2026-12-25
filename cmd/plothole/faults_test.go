@@ -29,6 +29,7 @@ func TestStatementFailures(t *testing.T) {
 		"Late partial InsertReceipt ",
 		"Quiet swallowed InsertReceipt ",
 		"Send other SetTicket ",
+		"Touch swallowed InsertReceipt ",
 		"Twice saved GetBalance ",
 	}
 	if !slices.Equal(got, want) {
@@ -36,7 +37,7 @@ func TestStatementFailures(t *testing.T) {
 	}
 	for _, f := range rep.Faults {
 		if f.Kind == "swallowed" && !strings.Contains(strings.Join(f.Missing, " "), "receipt(") {
-			t.Errorf("Quiet lost a receipt, and the finding only says %q", f.Missing)
+			t.Errorf("%s lost a write to receipt, and the finding only says %q", f.Entry, f.Missing)
 		}
 	}
 	for _, h := range rep.Holds {

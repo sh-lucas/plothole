@@ -152,7 +152,7 @@ var plotholeJournalRe = regexp.MustCompile(`(?i)\bjournal_mode\s*(?:=\s*['"]?\w+
 // plotholeJournal keeps the database out of WAL mode, whatever the code asks for: states are read
 // from and written over the database file, and in WAL mode the last commits are in another file.
 func plotholeJournal(q string) string {
-	if len(q) > 1<<12 || !strings.Contains(strings.ToLower(q), "journal_mode") {
+	if !strings.Contains(strings.ToLower(q), "journal_mode") {
 		return q
 	}
 	return plotholeJournalRe.ReplaceAllString(q, "journal_mode")
@@ -621,11 +621,11 @@ func (s *plotholeDrvStmt) QueryContext(ctx context.Context, args []driver.NamedV
 // ---- state handling ----
 
 func plotholeDBIDs(db *sql.DB, q string) []string {
-	out, _ := plotholeDBIDsErr(db, q)
+	out, _ := plotholeDBIDsErr(db, q, 5)
 	return out
 }
 
-func plotholeDBIDsErr(db *sql.DB, q string) ([]string, error) {
+func plotholeDBIDsErr(db *sql.DB, q string, limit int) ([]string, error) {
 	rows, err := db.Query(q)
 	if err != nil {
 		return nil, err
@@ -639,7 +639,7 @@ func plotholeDBIDsErr(db *sql.DB, q string) ([]string, error) {
 		return nil, nil
 	}
 	var out []string
-	for rows.Next() && len(out) < 5 {
+	for rows.Next() && len(out) < limit {
 		vals := make([]any, len(cols))
 		ptrs := make([]any, len(cols))
 		for i := range vals {
@@ -658,7 +658,7 @@ func plotholeDBIDsErr(db *sql.DB, q string) ([]string, error) {
 
 func (env *plotholeEnv) evalCovers(db *sql.DB, covers []plotholeCover) (hits map[string][]string, errs map[string]string) {
 	for _, c := range covers {
-		rows, err := plotholeDBIDsErr(db, c.SQL)
+		rows, err := plotholeDBIDsErr(db, c.SQL, 5)
 		if err != nil {
 			if errs == nil {
 				errs = map[string]string{}
@@ -1164,7 +1164,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 			return nil
 		}
 		for _, l := range plan.Leaves {
-			rows, err := plotholeDBIDsErr(db, l.SQL)
+			rows, err := plotholeDBIDsErr(db, l.SQL, plotholeLeaveRows)
 			if err != nil {
 				res.leaveErr = l.Name + ": " + err.Error()
 			}
@@ -1173,6 +1173,9 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 		return out
 	}
 	res.in = inLeaves()
+	if j.action < 0 { // only that was asked
+		return
+	}
 	if j.content {
 		if wk.content == nil {
 			if wk.content, err = plotholeReadAll(db, env.tabs); err != nil {

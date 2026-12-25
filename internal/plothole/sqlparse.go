@@ -1,6 +1,7 @@
 package plothole
 
 import (
+	"slices"
 	"sort"
 	"strings"
 )
@@ -661,9 +662,10 @@ func parseDMLTokens(ts []tok) *DML {
 type SQLRefs struct {
 	Tables  []string            // in order of appearance
 	Alias   map[string]string   // alias -> table
-	Columns map[string][]string // table -> referenced columns (qualified refs only)
+	Columns map[string][]string // table -> referenced columns
 	Root    string              // first FROM table
 	Pre     []string            // tables read as pre.<table> (state before the request)
+	bare    []string            // columns written without their table, see resolveBare
 }
 
 func Refs(sql string) *SQLRefs {
@@ -716,5 +718,27 @@ func Refs(sql string) *SQLRefs {
 		}
 		sort.Strings(r.Columns[t])
 	}
+	for i, t := range ts {
+		if t.k != "i" || isSQLKeyword(t.v) || i > 0 && (ts[i-1].v == "." || ts[i-1].is("as")) || i+1 < len(ts) && (ts[i+1].v == "." || ts[i+1].v == "(") {
+			continue
+		}
+		if c := strings.ToLower(t.v); !slices.Contains(r.bare, c) {
+			r.bare = append(r.bare, c)
+		}
+	}
 	return r
+}
+
+// resolveBare adds the columns written without their table, as in WHERE status = 'paid', to the
+// tables of the query that have them.
+func (s *Schema) resolveBare(r *SQLRefs) {
+	for _, c := range r.bare {
+		for _, t := range r.Tables {
+			if tb := s.Tables[t]; tb != nil && tb.ByName[c] != nil && !slices.Contains(r.Columns[t], c) {
+				r.Columns[t] = append(r.Columns[t], c)
+				sort.Strings(r.Columns[t])
+			}
+		}
+	}
+	r.bare = nil
 }

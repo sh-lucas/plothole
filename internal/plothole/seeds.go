@@ -1052,6 +1052,9 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 	}
 	checkAt := make([][]*Invariant, len(cts))
 	for _, inv := range g.Invs {
+		if inv.Promise {
+			continue
+		}
 		lv := 0
 		for _, t := range inv.Refs.Tables {
 			if l, ok := level[t]; ok && l > lv {
@@ -1072,8 +1075,27 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 	type legalState struct {
 		idx   []int
 		stmts []seedStmt
+		busy  bool // has rows of a promise
 	}
 	var legal []legalState
+	// busy tells whether the rows on the connection include some that a promise is about
+	busy := func() (bool, error) {
+		for _, inv := range g.Invs {
+			if !inv.Promise {
+				continue
+			}
+			r, err := conn.QueryContext(ctx, inv.SQL)
+			if err != nil {
+				return false, fmt.Errorf("leaves %s: %w", inv.Name, err)
+			}
+			some := r.Next()
+			r.Close()
+			if some {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
 	// checked is run once per state that passed everything else. On Postgres it fires the deferred
 	// constraints, which otherwise only run at the COMMIT this enumeration never does, and drops
 	// the completion rows the schema refuses.
@@ -1134,7 +1156,11 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 			if ok, err := checked(); err != nil || !ok {
 				return err
 			}
-			legal = append(legal, legalState{idx: append([]int(nil), idx...), stmts: append([]seedStmt(nil), stmts...)})
+			has, err := busy()
+			if err != nil {
+				return err
+			}
+			legal = append(legal, legalState{idx: append([]int(nil), idx...), stmts: append([]seedStmt(nil), stmts...), busy: has})
 			return nil
 		}
 		ct := cts[i]
@@ -1227,7 +1253,11 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 				}
 				if fresh {
 					stale = 0
-					legal = append(legal, legalState{idx: append([]int(nil), cur...), stmts: append([]seedStmt(nil), stmts...)})
+					has, err := busy()
+					if err != nil {
+						return false, err
+					}
+					legal = append(legal, legalState{idx: append([]int(nil), cur...), stmts: append([]seedStmt(nil), stmts...), busy: has})
 				} else {
 					stale++
 				}
@@ -1352,6 +1382,9 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 	}
 	init := g.rootInit(g.S.Tables[root])
 	isInitial := func(ls legalState) bool {
+		if ls.busy { // a promise is about rows that calls bring in
+			return false
+		}
 		for i, ct := range cts {
 			if ct.Depth >= 1 && len(dims[i][ls.idx[i]].rows) > 0 {
 				return false

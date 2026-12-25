@@ -25,6 +25,7 @@ type argShape struct {
 	elem     *argShape
 	vals     []any     // enum: the closed set of values
 	like     []any     // open values the code or schema suggests, best first
+	blank    bool      // the code asks whether it is empty
 	live     []liveCol // columns of the entrypoint's tables a value can be read from
 	hint     colHint   // bounds from CHECK constraints and validate tags
 	tab, col string    // id: the column it points at
@@ -190,6 +191,7 @@ func (ig *inputGen) describeScalar(sh *argShape, field *types.Var, name string) 
 		for _, c := range ig.fieldConsts[field] {
 			add(c)
 		}
+		sh.blank = ig.fieldBlank[field]
 	}
 	if v, alt, ok := formatValue(name); ok {
 		add(sh.hint.text(v, 1))
@@ -530,7 +532,7 @@ func (sh *argShape) steps(ig *inputGen, cur any, words []string) []variant {
 				add(false, map[string]any{"$id": l.tab, "col": l.col, "i": 0}, " = the stored %s.%s", l.tab, l.col)
 			}
 			add(false, "123", "=%q", "123")
-			add(true, "", " empty")
+			add(!sh.blank, "", " empty")
 			add(true, "   ", " blank")
 		case "time":
 			for _, h := range []int{0, 1, 2, 24, 48, -24, -48} {
@@ -543,6 +545,13 @@ func (sh *argShape) steps(ig *inputGen, cur any, words []string) []variant {
 				add(false, append(append([]any{}, s...), next), " with %d items", len(s)+1)
 				if flipped := sh.elem.flip(next); flipped != nil {
 					add(false, append(append([]any{}, s...), flipped), " with %d different items", len(s)+1)
+				}
+				one := next
+				if len(s) > 0 {
+					one = s[0]
+				}
+				for _, e := range sh.elem.oneOfEach(one) {
+					add(false, e.list, " with one item per %s", e.what)
 				}
 				if len(s) == 0 {
 					second := sh.elem.good(ig, 1, &clock)
@@ -562,6 +571,51 @@ func (sh *argShape) steps(ig *inputGen, cur any, words []string) []variant {
 		out = append(out, variant{sh.wrappedNil(), " absent", false})
 	}
 	return out
+}
+
+type eachList struct {
+	list []any
+	what string
+}
+
+// oneOfEach returns lists that hold a copy of item for every value the code knows for it, or for
+// one of its fields: a photo of each kind, a price for each currency.
+func (sh *argShape) oneOfEach(item any) []eachList {
+	values := func(f *argShape) []any {
+		if f.kind == "enum" {
+			return f.vals
+		}
+		if f.kind == "string" {
+			return f.like
+		}
+		return nil
+	}
+	if vs := values(sh); len(vs) > 1 {
+		var out []any
+		for _, v := range vs {
+			out = append(out, sh.wrapped(v))
+		}
+		return []eachList{{out, "value"}}
+	}
+	m, ok := item.(map[string]any)
+	if sh.kind != "struct" || !ok {
+		return nil
+	}
+	var all []eachList
+	for _, f := range sh.fields {
+		vs := values(f)
+		if len(vs) < 2 {
+			continue
+		}
+		var out []any
+		for _, v := range vs {
+			e := deepCopyJSON(m).(map[string]any)
+			e[f.name] = f.wrapped(v)
+			out = append(out, e)
+		}
+		all = append(all, eachList{out, f.name})
+	}
+	return all
 }
 
 func (sh *argShape) wrappedNil() any {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -39,7 +40,7 @@ func (r *plotholeRunner) runFaults() (runs int) {
 		if !n.Reach || len(n.bad) > 0 {
 			continue
 		}
-		for _, ef := range r.effective[n.ID] {
+		for _, ef := range append(slices.Clone(r.effective[n.ID]), r.touched[n.ID]...) {
 			en := r.plan.Actions[ef.action].Entry
 			if perEntry[en] >= 24 || perAction[ef.action] >= 2 {
 				continue
@@ -100,10 +101,10 @@ func (r *plotholeRunner) runFaults() (runs int) {
 	// cannot be told
 	usual := func(i int) (same, ok bool) {
 		c, k := jobs[i].clean, used[jobs[i].clean]
-		if unstable[k] == nil || !clean[c].delta.same(second[k].delta, r.plan.TablePKs, unstable[k]) {
+		if unstable[k] == nil || !r.compare(unstable[k]).same(clean[c].delta, second[k].delta) {
 			return false, false
 		}
-		return results[i].delta.same(clean[c].delta, r.plan.TablePKs, unstable[k]), true
+		return r.compare(unstable[k]).same(results[i].delta, clean[c].delta), true
 	}
 	// everything was saved and the caller was told it failed: that matters when the retry that
 	// follows does it again
@@ -132,6 +133,8 @@ func (r *plotholeRunner) runFaults() (runs int) {
 		o.InfraErr = ""
 		failed := o.Err != "" || o.Panic != ""
 		same, known := usual(i)
+		c := clean[jobs[i].clean]
+		cmp := r.compare(unstable[used[jobs[i].clean]])
 		switch {
 		case len(o.Viol) > 0:
 			o.Fault = "invariant"
@@ -142,8 +145,8 @@ func (r *plotholeRunner) runFaults() (runs int) {
 				continue
 			}
 			o.Fault = "saved"
-		case failed && !res.delta.empty() && res.wroteAfter:
-			o.Fault = "other"
+		case failed && !res.delta.empty() && res.wroteAfter && !cmp.shares(res.delta, c.delta):
+			o.Fault = "other" // nothing of the usual work stayed: it wrote something else instead
 		case failed && !res.delta.empty():
 			o.Fault = "partial"
 		case !failed && !same:
@@ -159,12 +162,14 @@ func (r *plotholeRunner) runFaults() (runs int) {
 			continue
 		}
 		o.Type, o.K = "fault", list[i].fault
-		c := clean[jobs[i].clean]
-		u := unstable[used[jobs[i].clean]]
-		o.Expect, o.Lacks, o.Stays = c.out.After, c.delta.lacks(res.delta, r.plan, u), res.delta.lacks(plotholeDelta{}, r.plan, u)
+		o.Expect, o.Lacks, o.Stays = c.out.After, cmp.lacks(c.delta, res.delta, r.plan), cmp.lacks(res.delta, plotholeDelta{}, r.plan)
 		r.enc.Encode(o)
 	}
 	return runs
+}
+
+func (r *plotholeRunner) compare(unstable map[string]bool) plotholeCompare {
+	return plotholeCompare{r.plan.TablePKs, r.plan.TableFKs, unstable}
 }
 
 // runJobs runs jobs on all workers, in place of the breadth-first expansion.

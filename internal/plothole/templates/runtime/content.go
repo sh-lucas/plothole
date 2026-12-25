@@ -6,6 +6,7 @@ package run
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -93,13 +94,18 @@ func plotholeUnstable(a, b plotholeDelta) map[string]bool {
 	return out
 }
 
-// view renders the change for comparison: the unstable columns only say whether they have a value,
-// and the numbers the database gave to new rows are replaced by their order, since a sequence
-// moves on even when the insert that used it was undone.
-func (d plotholeDelta) view(pks map[string][]string, unstable map[string]bool) (add, del []string) {
-	ids := map[string][]int{} // table -> numbers of its new rows
+// plotholeCompare decides whether two changes made from the same state left the same thing behind.
+type plotholeCompare struct {
+	pks      map[string][]string
+	fks      map[string]map[string]string // table -> column -> table it refers to
+	unstable map[string]bool              // see plotholeUnstable
+}
+
+// newIDs returns the numbers the database gave to the new rows of each table, in order.
+func (c plotholeCompare) newIDs(d plotholeDelta) map[string][]int {
+	ids := map[string][]int{}
 	for _, r := range d.add {
-		if pk := pks[r.table]; len(pk) == 1 {
+		if pk := c.pks[r.table]; len(pk) == 1 {
 			if i := slices.Index(r.cols, pk[0]); i >= 0 {
 				if n, err := strconv.Atoi(r.vals[i]); err == nil && !plotholeHasRow(d.del, r.table, pk[0], r.vals[i]) {
 					ids[r.table] = append(ids[r.table], n)
@@ -107,45 +113,10 @@ func (d plotholeDelta) view(pks map[string][]string, unstable map[string]bool) (
 			}
 		}
 	}
-	isNew := map[int]bool{}
 	for _, l := range ids {
 		sort.Ints(l)
-		for _, n := range l {
-			isNew[n] = true
-		}
 	}
-	render := func(r plotholeRowData, added bool) string {
-		var b strings.Builder
-		b.WriteString(r.table + "(")
-		for i, c := range r.cols {
-			v := r.vals[i]
-			if unstable[r.table+"."+c] && v != "NULL" {
-				v = "…"
-			} else if n, err := strconv.Atoi(v); err == nil && added && isNew[n] {
-				if pk := pks[r.table]; len(pk) == 1 && pk[0] == c {
-					if k := slices.Index(ids[r.table], n); k >= 0 {
-						v = "new" + strconv.Itoa(k+1)
-					}
-				} else if strings.HasSuffix(strings.ToLower(c), "id") {
-					v = "new"
-				}
-			}
-			if i > 0 {
-				b.WriteByte(' ')
-			}
-			b.WriteString(c + "=" + v)
-		}
-		return b.String() + ")"
-	}
-	for _, r := range d.add {
-		add = append(add, render(r, true))
-	}
-	for _, r := range d.del {
-		del = append(del, render(r, false))
-	}
-	sort.Strings(add)
-	sort.Strings(del)
-	return add, del
+	return ids
 }
 
 func plotholeHasRow(rows []plotholeRowData, table, col, val string) bool {
@@ -155,32 +126,144 @@ func plotholeHasRow(rows []plotholeRowData, table, col, val string) bool {
 	})
 }
 
-// same reports whether two changes leave the same thing behind.
-func (d plotholeDelta) same(o plotholeDelta, pks map[string][]string, unstable map[string]bool) bool {
-	a1, d1 := d.view(pks, unstable)
-	a2, d2 := o.view(pks, unstable)
-	return slices.Equal(a1, a2) && slices.Equal(d1, d2)
+var plotholeDigits = regexp.MustCompile(`\d+`)
+
+// extra returns the rows d added and deleted that have no equal in o. A sequence moves on even
+// when the insert that used it was undone, so a new row may have another number in o: its number
+// is matched by order, there and in what refers to it, a text such as {"order_id":7} included.
+func (c plotholeCompare) extra(d, o plotholeDelta) (add, del []plotholeRowData) {
+	mine, other := c.newIDs(d), c.newIDs(o)
+	to := map[string]map[int]int{}
+	for t, l := range mine {
+		to[t] = map[int]int{}
+		for i := range min(len(l), len(other[t])) {
+			to[t][l[i]] = other[t][i]
+		}
+	}
+	renamed := func(tables []string, a, b string) bool {
+		x, err1 := strconv.Atoi(a)
+		y, err2 := strconv.Atoi(b)
+		return err1 == nil && err2 == nil && slices.ContainsFunc(tables, func(t string) bool { n, ok := to[t][x]; return ok && n == y })
+	}
+	var all []string
+	for t := range to {
+		all = append(all, t)
+	}
+	cell := func(table, col, a, b string) bool {
+		if a == b || c.unstable[table+"."+col] && a != "NULL" && b != "NULL" {
+			return true
+		}
+		if pk := c.pks[table]; len(pk) == 1 && pk[0] == col {
+			return renamed([]string{table}, a, b)
+		}
+		if t := c.fks[table][col]; t != "" {
+			return renamed([]string{t}, a, b)
+		}
+		if _, err := strconv.Atoi(a); err == nil { // a number is a reference only if its name says so
+			return (strings.HasSuffix(strings.ToLower(col), "_id") || strings.HasSuffix(col, "Id") || strings.HasSuffix(col, "ID")) && renamed(all, a, b)
+		}
+		if plotholeDigits.ReplaceAllString(a, "0") != plotholeDigits.ReplaceAllString(b, "0") {
+			return false
+		}
+		na, nb := plotholeDigits.FindAllString(a, -1), plotholeDigits.FindAllString(b, -1)
+		for i := range na {
+			if na[i] != nb[i] && !renamed(all, na[i], nb[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	without := func(rows, others []plotholeRowData) (out []plotholeRowData) {
+		used := make([]bool, len(others))
+		for i, r := range rows {
+			equal := func(k int) bool {
+				if used[k] || others[k].table != r.table || len(others[k].vals) != len(r.vals) {
+					return false
+				}
+				for j, v := range r.vals {
+					if !cell(r.table, r.cols[j], v, others[k].vals[j]) {
+						return false
+					}
+				}
+				return true
+			}
+			k := i // the usual place first
+			if k >= len(others) || !equal(k) {
+				for k = 0; k < len(others) && !equal(k); k++ {
+				}
+			}
+			if k < len(others) {
+				used[k] = true
+			} else {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+	return without(d.add, o.add), without(d.del, o.del)
 }
 
-// lacks returns the rows d left that o did not, only for tables the state shown to the user does
-// not have.
-func (d plotholeDelta) lacks(o plotholeDelta, plan *plotholePlan, unstable map[string]bool) (out []string) {
-	hidden := func(x plotholeDelta) plotholeDelta {
-		return plotholeDelta{add: slices.DeleteFunc(slices.Clone(x.add), func(r plotholeRowData) bool { return len(plan.StateTables[r.table]) > 0 })}
+// same reports whether two changes leave the same thing behind.
+func (c plotholeCompare) same(d, o plotholeDelta) bool {
+	if len(d.add) != len(o.add) || len(d.del) != len(o.del) {
+		return false
 	}
-	mine, _ := hidden(d).view(plan.TablePKs, unstable)
-	other, _ := hidden(o).view(plan.TablePKs, unstable)
-	for _, r := range mine {
-		if i := slices.Index(other, r); i >= 0 {
-			other = slices.Delete(other, i, i+1)
-			continue
+	add, del := c.extra(d, o)
+	return len(add)+len(del) == 0
+}
+
+// shares reports whether d left something that o leaves too.
+func (c plotholeCompare) shares(d, o plotholeDelta) bool {
+	add, del := c.extra(d, o)
+	return len(add) < len(d.add) || len(d.add) == 0 && len(del) < len(d.del)
+}
+
+// lacks describes what d changed and o did not, only in tables the state shown to the user does
+// not have.
+func (c plotholeCompare) lacks(d, o plotholeDelta, plan *plotholePlan) (out []string) {
+	ids := c.newIDs(d)
+	render := func(r plotholeRowData) string {
+		var b strings.Builder
+		b.WriteString(r.table + "(")
+		for i, col := range r.cols {
+			v := r.vals[i]
+			if c.unstable[r.table+"."+col] && v != "NULL" {
+				v = "…"
+			} else if n, err := strconv.Atoi(v); err == nil {
+				if pk := c.pks[r.table]; len(pk) == 1 && pk[0] == col {
+					if k := slices.Index(ids[r.table], n); k >= 0 {
+						v = "new" + strconv.Itoa(k+1)
+					}
+				} else if slices.Contains(ids[c.fks[r.table][col]], n) {
+					v = "new"
+				}
+			}
+			if i > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(col + "=" + v)
 		}
-		if len(r) > 160 {
-			r = strings.ToValidUTF8(r[:160], "") + "…"
+		if b.Len() > 160 {
+			return strings.ToValidUTF8(b.String()[:160], "") + "…"
 		}
-		if out = append(out, r); len(out) == 6 {
-			return append(out, fmt.Sprintf("and %d more", len(mine)-len(out)))
+		return b.String() + ")"
+	}
+	add, del := c.extra(d, o)
+	changed := map[string]int{} // an updated row is in both lists: its new version says it all
+	for _, r := range add {
+		changed[r.table]++
+		if len(plan.StateTables[r.table]) == 0 {
+			out = append(out, render(r))
 		}
+	}
+	for _, r := range del {
+		if changed[r.table]--; changed[r.table] < 0 && len(plan.StateTables[r.table]) == 0 {
+			out = append(out, "the removal of "+render(r))
+		}
+	}
+	sort.Strings(out)
+	if len(out) > 6 {
+		out = append(out[:6], fmt.Sprintf("and %d more", len(out)-6))
 	}
 	return out
 }

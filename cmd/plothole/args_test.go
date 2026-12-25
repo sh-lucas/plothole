@@ -18,7 +18,7 @@ func TestLearnsArgumentsPG(t *testing.T) {
 	}
 	rep := checkJSON(t, buildPlothole(t), "pg_ledger/plothole.yaml")
 	for inv, how := range map[string]string{
-		"no_self_posting":    "same as",
+		"no_self_posting":    "Lines",
 		"memo_not_blank":     "Memo",
 		"user_not_overdrawn": "",
 	} {

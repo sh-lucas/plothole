@@ -48,8 +48,9 @@ type ReportGuard struct {
 	Seed       string   `json:"seed,omitempty"`
 	Trace      []string `json:"trace,omitempty"`
 	Violations []string `json:"violations,omitempty"`
-	Then       string   `json:"then,omitempty"` // the later call that broke the invariant
-	Err        string   `json:"err,omitempty"`  // backed: what refused it
+	Known      bool     `json:"known,omitempty"` // other calls of the entrypoint break it with every rule in place
+	Then       string   `json:"then,omitempty"`  // the later call that broke the invariant
+	Err        string   `json:"err,omitempty"`   // backed: what refused it
 	Pre        string   `json:"pre,omitempty"`
 	Post       string   `json:"post,omitempty"`
 }
@@ -235,6 +236,7 @@ func (r *results) reportGuards(sites []*guardSite, queries map[string]*Query, ac
 			if len(x.Lacks) > 0 {
 				g.Post += " without " + strings.Join(x.Lacks, " ")
 			}
+			g.Known = x.Known
 			for _, v := range x.Viol {
 				g.Violations = append(g.Violations, v.Inv)
 			}
@@ -296,6 +298,9 @@ func FormatGuards(w io.Writer, r *Report, verbose bool) {
 			fmt.Fprintf(w, "UNWATCHED  %s\n  reach: %s\n  call:  %s\n  pre:   %s\n  post:  %s   (* = changed)\n", name(g), reach, callString(g.Entry, g.Args, nil), g.Pre, g.Post)
 		case g.Kind == "caught":
 			by := "by " + strings.Join(g.Violations, ", ")
+			if g.Known {
+				by += ", which " + g.Entry + " also breaks with every rule in place"
+			}
 			if g.Then != "" {
 				by += " once " + g.Then + " follows"
 			}

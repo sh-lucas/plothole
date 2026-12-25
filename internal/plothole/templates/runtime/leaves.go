@@ -16,7 +16,10 @@ import (
 
 // runLeaves looks for rows nothing can move. An invariant says what must not happen; this says what
 // must stay possible, and finds the opposite bug: a valid operation the code refuses.
-const plotholeLeaveChunk = 150 // states tried together
+const (
+	plotholeLeaveChunk = 150  // most states tried together
+	plotholeLeaveRows  = 1000 // most rows read of a query
+)
 
 func (r *plotholeRunner) runLeaves() {
 	if len(r.plan.Leaves) == 0 || len(r.plan.Actions) == 0 {
@@ -25,7 +28,7 @@ func (r *plotholeRunner) runLeaves() {
 	plotholePhase(r.plan, 0.6)
 	var live []*plotholeNode
 	for _, n := range r.nodes {
-		if n.Reach && len(n.bad) == 0 {
+		if n.Reach && len(n.bad) == 0 && len(n.dump) > 0 {
 			live = append(live, n)
 		}
 	}
@@ -37,15 +40,17 @@ func (r *plotholeRunner) runLeaves() {
 	for _, n := range live {
 		picked[n.ID] = true
 	}
-	for _, n := range live[:len(live):len(live)] {
+	var roots []*plotholeNode
+	for _, n := range live {
 		if root := r.rootOf(n); !picked[root.ID] {
 			picked[root.ID] = true
-			live = append(live, root)
+			roots = append(roots, root)
 		}
 	}
+	live = append(roots, live...) // first: without its root a state cannot be judged
 	look := make([]plotholeJob, len(live))
 	for i, n := range live {
-		look[i] = plotholeJob{node: n, leaves: true}
+		look[i] = plotholeJob{node: n, action: -1, leaves: true}
 	}
 	found := r.runJobs(look)
 	at0 := map[int][][]string{} // rows of each query, by initial state
@@ -63,7 +68,9 @@ func (r *plotholeRunner) runLeaves() {
 			rows []string
 		}
 		var states []at
+		unread := false
 		for i, res := range found {
+			unread = unread || res.skipped
 			if res.leaveErr != "" && o.Err == "" {
 				o.Err = res.leaveErr
 			}
@@ -72,8 +79,11 @@ func (r *plotholeRunner) runLeaves() {
 				continue
 			}
 			rows := slices.DeleteFunc(slices.Clone(res.in[li]), func(row string) bool { return slices.Contains(at0[root][li], row) })
-			// 5 rows is where the reading of ids stops: with that many, which one left is unknown
-			if len(rows) > 0 && len(res.in[li]) < 5 {
+			// The first column says what the row is about. A job with two pending offers is in the
+			// list twice, and one of them leaves when it is there once.
+			slices.Sort(rows)
+			rows = slices.Compact(rows)
+			if len(rows) > 0 && len(res.in[li]) < plotholeLeaveRows {
 				states = append(states, at{live[i], rows})
 			}
 		}
@@ -92,12 +102,12 @@ func (r *plotholeRunner) runLeaves() {
 		cut, ran, began := false, 0, time.Now()
 		var worst map[string]int
 		var kept []string
-		for from := 0; from < len(nodes) && !cut; from += plotholeLeaveChunk {
+		for from, size := 0, 10; from < len(nodes) && !cut; from, size = from+size, min(size*2, plotholeLeaveChunk) {
 			if from > 0 && time.Now().After(until) {
 				cut = true
 				break
 			}
-			chunk := nodes[from:min(from+plotholeLeaveChunk, len(nodes))]
+			chunk := nodes[from:min(from+size, len(nodes))]
 			left := make([]map[string]bool, len(chunk))
 			said := make([]map[string]int, len(chunk))
 			for i := range chunk {
@@ -133,7 +143,7 @@ func (r *plotholeRunner) runLeaves() {
 						said[i][r.plan.Actions[jobs[k].action].Entry+": breaks "+res.out.Viol[0].Inv]++
 					case res.still != nil && li < len(res.still):
 						for _, row := range byNode[chunk[i].ID].rows {
-							if !slices.Contains(res.still[li], row) {
+							if plotholeCount(res.still[li], row) < plotholeCount(res.in[li], row) {
 								left[i][row] = true
 								worked[jobs[k].action]++
 							}
@@ -162,11 +172,11 @@ func (r *plotholeRunner) runLeaves() {
 			}
 		}
 		switch {
-		case len(states) == 0:
+		case len(states) == 0 && !unread:
 			o.Fault = "unseen"
 		case moved > 0 && stuck >= 0:
 			o.Fault = "stuck"
-		case cut:
+		case cut || len(states) == 0:
 			o.Fault = "cut"
 		case moved == 0:
 			o.Fault = "never"
@@ -189,6 +199,15 @@ func (r *plotholeRunner) runLeaves() {
 		fmt.Fprintf(os.Stderr, "plothole: leaves %s: %s, %d of %d states stuck (%d reached), %d calls from %d kinds, %.1fs\n", l.Name, o.Fault, o.B, o.K, len(states), ran, len(calls), time.Since(began).Seconds())
 		r.enc.Encode(o)
 	}
+}
+
+func plotholeCount(rows []string, row string) (n int) {
+	for _, x := range rows {
+		if x == row {
+			n++
+		}
+	}
+	return n
 }
 
 func (r *plotholeRunner) rootOf(n *plotholeNode) *plotholeNode {

@@ -12,6 +12,9 @@ type Invariant struct {
 	Doc  string
 	SQL  string
 	Refs *SQLRefs
+	// Promise: the query of a `-- leaves:` block. Its tables are part of the state, but its rows
+	// are legal.
+	Promise bool
 }
 
 // Cover is a reachability milestone query: covered iff some valid reachable state returns >= 1 row.

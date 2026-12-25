@@ -25,6 +25,7 @@ type inputGen struct {
 	guards       bool                    // the check is about the rules that refuse calls: keep calls that are refused
 	consts       []*types.Const          // module string constants reachable from the entry
 	colDomain    map[string][]string     // snake_case column name -> CHECK IN / configured values (text columns)
+	fieldBlank   map[*types.Var]bool     // fields the module compares with ""
 	fieldConsts  map[*types.Var][]string // Go struct field -> constants module code compares it with
 	colHints     map[string]colHint      // snake_case column name -> what its CHECK constraints allow
 	genNamed     []*types.Named

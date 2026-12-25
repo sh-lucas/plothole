@@ -4,6 +4,7 @@ package shop
 import (
 	"context"
 	"database/sql"
+	"strings"
 
 	"faults/internal/db"
 )
@@ -12,7 +13,7 @@ type Shop struct{ d *sql.DB }
 
 // New turns on WAL mode, as most services with SQLite do.
 func New(d *sql.DB) *Shop {
-	d.Exec("PRAGMA journal_mode=WAL")
+	d.Exec("PRAGMA journal_mode=WAL;" + strings.Repeat(" -- as in a long setup script\n", 200))
 	return &Shop{d: d}
 }
 
@@ -89,4 +90,15 @@ func (s *Shop) Void(ctx context.Context, id int64) (int64, error) {
 		return 0, err
 	}
 	return db.New(s.d).GetBalance(ctx, id)
+}
+
+// Touch leaves the balance as it was. What it changes is where no invariant looks, and it hides
+// that the receipt is missing.
+func (s *Shop) Touch(ctx context.Context, id int64) error {
+	q := db.New(s.d)
+	if err := q.AddBalance(ctx, db.AddBalanceParams{Balance: 0, ID: id}); err != nil {
+		return err
+	}
+	_ = q.InsertReceipt(ctx, id)
+	return nil
 }

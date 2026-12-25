@@ -56,6 +56,7 @@ type rOut struct {
 	Rows    []string                   `json:"rows"`
 	Fault   string                     `json:"fault"`
 	Cond    string                     `json:"cond"`
+	Known   bool                       `json:"known"`
 	Then    string                     `json:"then"`
 	Expect  []string                   `json:"expect"`
 	Lacks   []string                   `json:"lacks"`
@@ -323,7 +324,7 @@ func (r *Report) EvaluatePolicy(p PolicyCfg) {
 		}
 	}
 	for _, l := range r.Leaves {
-		if want["stuck"] && l.Kind == "stuck" && !ignored[l.Name] {
+		if want["stuck"] && (l.Kind == "stuck" || l.Kind == "never") && !ignored[l.Name] {
 			addReason("rows that cannot leave: " + l.Name)
 		}
 	}

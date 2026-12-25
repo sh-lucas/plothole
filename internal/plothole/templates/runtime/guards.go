@@ -119,7 +119,7 @@ func (r *plotholeRunner) runGuards() {
 	unstable := map[pair]map[string]bool{}
 	for i, res := range r.runJobs(todo) {
 		p := pair{todo[i].node.ID, todo[i].action}
-		if u := plotholeUnstable(base[p].delta, res.delta); !res.skipped && base[p].delta.same(res.delta, r.plan.TablePKs, u) {
+		if u := plotholeUnstable(base[p].delta, res.delta); !res.skipped && r.compare(u).same(base[p].delta, res.delta) {
 			unstable[p] = u
 		}
 	}
@@ -127,9 +127,10 @@ func (r *plotholeRunner) runGuards() {
 	// in place
 	differs := func(j plotholeJob, res plotholeJobResult) bool {
 		p := pair{j.node.ID, j.action}
-		return unstable[p] != nil && !res.delta.same(base[p].delta, r.plan.TablePKs, unstable[p])
+		return unstable[p] != nil && !r.compare(unstable[p]).same(res.delta, base[p].delta)
 	}
-	// what an entrypoint breaks with every rule in place says nothing about the rule switched off
+	// an invariant that the entrypoint breaks with other arguments, every rule in place, is a
+	// weaker witness: it watches this rule too, but a check that already fails would not show it
 	broken := map[string]bool{}
 	for k := range r.reachViol {
 		inv, action, _ := strings.Cut(k, "|")
@@ -181,13 +182,19 @@ func (r *plotholeRunner) runGuards() {
 			}
 			res.out.Before, res.out.After = ru.jobs[i].node.pretty, res.pretty
 			res.out.Viol = slices.DeleteFunc(res.out.Viol, func(v plotholeViolation) bool {
-				return breaksAnyway(v.Inv, ru.jobs[i].action) || slices.ContainsFunc(b.out.Viol, func(o plotholeViolation) bool { return o.Inv == v.Inv })
+				return slices.ContainsFunc(b.out.Viol, func(o plotholeViolation) bool { return o.Inv == v.Inv })
 			})
 			u := unstable[pair{ru.jobs[i].node.ID, ru.jobs[i].action}]
-			res.out.Stays, res.out.Lacks = res.delta.lacks(b.delta, r.plan, u), b.delta.lacks(res.delta, r.plan, u)
+			cmp := r.compare(u)
+			res.out.Stays, res.out.Lacks = cmp.lacks(res.delta, b.delta, r.plan), cmp.lacks(b.delta, res.delta, r.plan)
+			fresh := slices.DeleteFunc(slices.Clone(res.out.Viol), func(v plotholeViolation) bool { return breaksAnyway(v.Inv, ru.jobs[i].action) })
 			switch {
+			case len(fresh) > 0:
+				res.out.Viol = fresh
+				take(5, "caught", res.out)
 			case len(res.out.Viol) > 0:
-				take(4, "caught", res.out)
+				res.out.Known = true
+				take(3, "caught", res.out)
 			case res.out.done() && differs(ru.jobs[i], res):
 				take(2, "unwatched", res.out)
 			case !res.out.done() && !b.out.done() && !plotholeSyntaxErr(res.out.Err) && res.out.Err+res.out.Panic != b.out.Err+b.out.Panic:
@@ -215,7 +222,7 @@ func (r *plotholeRunner) runGuards() {
 					o := best
 					o.Viol = viol
 					o.Then = r.plan.Actions[next[k].action].Entry + res.out.Args
-					take(3, "caught", o)
+					take(4, "caught", o)
 				}
 			}
 		}
