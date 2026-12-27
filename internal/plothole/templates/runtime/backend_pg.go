@@ -1195,7 +1195,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 			res.rows[t] = n
 			// one call may bring many rows, as the photos of a finished job: only the next one that
 			// adds to them is one too many
-			if n > mx && (j.node.rows[t] >= mx || n > mx+plotholeBulk) {
+			if plotholeTooBig(n, j.node.rows[t], mx) {
 				res.tooBig = true
 			}
 		}

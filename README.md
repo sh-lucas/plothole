@@ -119,6 +119,7 @@ plothole check -c plothole.yaml -format json
 | Flag | Description |
 |---|---|
 | `-c FILE` | Path to `plothole.yaml` (default: `./plothole.yaml` or `./plothole.yml`) |
+| `-entries RE` | Regexp of entrypoints to include (overrides `entries.include`) |
 | `-only LIST` | Comma-separated subset of invariant names to check and report (the explored state space still comes from every invariant) |
 | `-format FMT` | Output format override: `text` or `json` |
 | `-reach N` | Reachability search depth from initial states (`0` disables) |

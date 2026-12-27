@@ -169,6 +169,13 @@ type plotholeJob struct {
 
 const plotholeBulk = 20 // rows over the limit that one call may add
 
+// plotholeTooBig reports whether a table with mx allowed rows grew past its bound. One call may
+// bring up to plotholeBulk extra rows at once (as the photos of a finished job); later calls from
+// that state stay allowed as long as they do not add more rows to that table.
+func plotholeTooBig(n, prev, mx int) bool {
+	return n > mx && (n > prev && prev >= mx || n > mx+plotholeBulk)
+}
+
 type plotholeJobResult struct {
 	out          plotholeOut
 	resolvedArgs []json.RawMessage

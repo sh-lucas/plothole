@@ -332,7 +332,7 @@ func (c *Config) applyDefaultsAndValidate() error {
 	for i, f := range c.Policy.FailOn {
 		f = strings.ToLower(strings.TrimSpace(f))
 		if !validFailOn[f] {
-			return fmt.Errorf("policy.fail_on: invalid value %q (valid: reachable, race, legal, partial, idempotency, fault, weak, uncovered)", f)
+			return fmt.Errorf("policy.fail_on: invalid value %q (valid: reachable, race, legal, partial, idempotency, fault, stuck, weak, uncovered)", f)
 		}
 		c.Policy.FailOn[i] = f
 	}

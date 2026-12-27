@@ -485,11 +485,18 @@ func Remember[F any](f F) F {
 		for _, a := range args {
 			fmt.Fprintf(&key, "|%x", a.Interface())
 		}
-		out, ok := remembered.Load(key.String())
+		k := key.String()
+		out, ok := remembered.Load(k)
 		if !ok {
-			out = fn.Call(args)
-			if rememberedCount.Add(1) < 20000 {
-				remembered.Store(key.String(), out)
+			computed := fn.Call(args)
+			if rememberedCount.Load() < 20000 {
+				actual, loaded := remembered.LoadOrStore(k, computed)
+				if !loaded {
+					rememberedCount.Add(1)
+				}
+				out = actual
+			} else {
+				out = computed
 			}
 		}
 		res := slices.Clone(out.([]reflect.Value))

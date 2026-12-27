@@ -272,6 +272,7 @@ func (s *Schema) expandViews(refs *SQLRefs) {
 			continue
 		}
 		under := Refs(t.ViewSQL)
+		s.resolveBare(under)
 		for _, u := range under.Tables {
 			ut := s.Tables[u]
 			if ut == nil || u == t.Name {

@@ -1275,7 +1275,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 			res.rows[t] = n
 			// one call may bring many rows, as the photos of a finished job: only the next one that
 			// adds to them is one too many
-			if n > mx && (j.node.rows[t] >= mx || n > mx+plotholeBulk) {
+			if plotholeTooBig(n, j.node.rows[t], mx) {
 				res.tooBig = true
 			}
 		}
@@ -1566,7 +1566,7 @@ func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) {
 func (env *plotholeEnv) defaultWorkers() int { return 8 }
 func (env *plotholeEnv) maxYields() int      { return 8 }
 
-func (env *plotholeEnv) inspectLoadedSeed(wk *plotholeWorker, initial bool, pendingCovers []plotholeCover) plotholeSeedLoad {
+func (env *plotholeEnv) inspectLoadedSeed(wk *plotholeWorker, name string, initial bool, pendingCovers []plotholeCover) (plotholeSeedLoad, string) {
 	db := wk.db
 	dbKey, pretty := plotholeKey(db, env.plan)
 	rootKey, _ := plotholeKeyOf(db, env.plan, env.plan.RootTables, false)
@@ -1591,7 +1591,10 @@ func (env *plotholeEnv) inspectLoadedSeed(wk *plotholeWorker, initial bool, pend
 			}
 		}
 	}
-	dump, _ := env.state(wk)
+	dump, err := env.state(wk)
+	if err != nil {
+		return plotholeSeedLoad{}, name + ": state: " + err.Error()
+	}
 	return plotholeSeedLoad{
 		dbKey:     dbKey,
 		pretty:    pretty,
@@ -1602,7 +1605,7 @@ func (env *plotholeEnv) inspectLoadedSeed(wk *plotholeWorker, initial bool, pend
 		coverHits: coverHits,
 		coverErrs: coverErrs,
 		rowCounts: rowCounts,
-	}
+	}, ""
 }
 
 func (env *plotholeEnv) loadSeed(w int, s plotholeSeed, pendingCovers []plotholeCover) (plotholeSeedLoad, string, error) {
@@ -1624,7 +1627,8 @@ func (env *plotholeEnv) loadSeed(w int, s plotholeSeed, pendingCovers []plothole
 	if fkErr := plotholeFKCheck(db); fkErr != "" {
 		return plotholeSeedLoad{}, s.Name + ": foreign_key_check: " + fkErr, nil
 	}
-	return env.inspectLoadedSeed(wk, s.Initial, pendingCovers), "", nil
+	sl, se := env.inspectLoadedSeed(wk, s.Name, s.Initial, pendingCovers)
+	return sl, se, nil
 }
 
 func (env *plotholeEnv) loadSeedHook(w int, name string, fn zzplothole.SeedFn, pendingCovers []plotholeCover) (plotholeSeedLoad, string, error) {
@@ -1635,12 +1639,27 @@ func (env *plotholeEnv) loadSeedHook(w int, name string, fn zzplothole.SeedFn, p
 	if err := env.prepare(wk); err != nil {
 		return plotholeSeedLoad{}, "", fmt.Errorf("seed hook reset %d: %w", w, err)
 	}
+	wk.rec.mu.Lock()
+	wk.rec.openTx = 0
+	wk.rec.mu.Unlock()
 	seedCtx := env.clockCtx(context.Background(), 0)
-	if errStr := plotholeInvokeSeed(seedCtx, env.plan.TimeoutMS, fn, wk.db, nil); errStr != "" {
+	leakedTx := false
+	checked := func(ctx context.Context, db *sql.DB, pg any) error {
+		err := fn(ctx, db, pg)
+		wk.rec.mu.Lock()
+		leakedTx = wk.rec.openTx > 0
+		wk.rec.mu.Unlock()
+		return err
+	}
+	if errStr := plotholeInvokeSeed(seedCtx, env.plan.TimeoutMS, checked, wk.db, nil); errStr != "" {
 		return plotholeSeedLoad{}, "hook:" + name + ": " + errStr, nil
+	}
+	if leakedTx {
+		return plotholeSeedLoad{}, "hook:" + name + ": left a transaction open (missing Commit)", nil
 	}
 	if fkErr := plotholeFKCheck(wk.db); fkErr != "" {
 		return plotholeSeedLoad{}, "hook:" + name + ": foreign_key_check: " + fkErr, nil
 	}
-	return env.inspectLoadedSeed(wk, true, pendingCovers), "", nil
+	sl, se := env.inspectLoadedSeed(wk, "hook:"+name, true, pendingCovers)
+	return sl, se, nil
 }

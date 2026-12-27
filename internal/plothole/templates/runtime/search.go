@@ -220,7 +220,7 @@ func (r *plotholeRunner) hasNewCoverHit(hits map[string][]string) bool {
 
 func (r *plotholeRunner) bumpMaxRows(counts map[string]int) {
 	for t, n := range counts {
-		if mx, ok := r.plan.MaxRows[t]; ok && n > mx {
+		if mx, ok := r.plan.MaxRows[t]; ok && n >= mx {
 			r.plan.MaxRows[t] = n + 2
 		}
 	}
@@ -244,6 +244,7 @@ func (r *plotholeRunner) addLoadedSeed(seedName string, initial, explicit bool, 
 		focus:  sl.focus,
 		novel:  true,
 		root:   sl.root,
+		rows:   sl.rowCounts,
 		dump:   sl.dump,
 		bad:    sl.bad,
 	}

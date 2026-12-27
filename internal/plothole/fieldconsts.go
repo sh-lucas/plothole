@@ -140,11 +140,15 @@ func (a *Analysis) collectFieldConsts() (map[*types.Var][]string, map[*types.Var
 			}
 		}
 	}
-	for hop := 0; hop < 4; hop++ {
+	for grew := true; grew; {
+		grew = false
 		for from, tos := range flows {
 			for to := range tos {
 				for c := range texts[to] {
-					note(from, c)
+					if !texts[from][c] {
+						note(from, c)
+						grew = true
+					}
 				}
 			}
 		}

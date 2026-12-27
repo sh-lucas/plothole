@@ -107,16 +107,6 @@ func (a *Analysis) instrument(entries []*Entry, guards bool, work, reg string, o
 				text string
 			}
 			var edits []edit
-			ast.Inspect(f, func(n ast.Node) bool {
-				if call, ok := n.(*ast.CallExpr); ok {
-					if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
-						if fn, ok := p.TypesInfo.Uses[sel.Sel].(*types.Func); ok && slowHashes[fn.FullName()] {
-							edits = append(edits, edit{off(sel.Pos()), "zzguard.Remember("}, edit{off(sel.End()), ")"})
-						}
-					}
-				}
-				return true
-			})
 			if !guards {
 			} else if a.inGenFile(f.Pos()) {
 				ast.Inspect(f, func(n ast.Node) bool {
@@ -164,6 +154,17 @@ func (a *Analysis) instrument(entries []*Entry, guards bool, work, reg string, o
 					ast.Inspect(fd.Body, visit(fd.Type))
 				}
 			}
+			// Run after guards so equal-offset wrappers nest as Guard(..., Remember(...)...).
+			ast.Inspect(f, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+						if fn, ok := p.TypesInfo.Uses[sel.Sel].(*types.Func); ok && slowHashes[fn.FullName()] {
+							edits = append(edits, edit{off(sel.Pos()), "zzguard.Remember("}, edit{off(sel.End()), ")"})
+						}
+					}
+				}
+				return true
+			})
 			if len(edits) == 0 {
 				continue
 			}
