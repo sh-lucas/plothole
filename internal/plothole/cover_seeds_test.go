@@ -1808,4 +1808,117 @@ SELECT id FROM account WHERE status NOT IN ('open', 'ready', 'done', 'archived')
 			t.Fatalf("expected SeedErrors containing 'pg seed boom', got %v", rep.SeedErrors)
 		}
 	})
+
+	t.Run("plothole_seed_hook_uncommitted_tx_pg", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			hookSrc string
+		}{
+			{
+				name: "pgxpool",
+				hookSrc: `//go:build plothole
+
+package svc
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func PlotholeSeed(ctx context.Context, pool *pgxpool.Pool) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, "INSERT INTO account (id, status, balance) VALUES (1, 'open', 100)")
+	return err // forgot tx.Commit(ctx)
+}
+`,
+			},
+			{
+				name: "sqldb",
+				hookSrc: `//go:build plothole
+
+package svc
+
+import (
+	"context"
+	"database/sql"
+)
+
+func PlotholeSeed(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO account (id, status, balance) VALUES (1, 'open', 100)")
+	return err // forgot tx.Commit()
+}
+`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				hDir := setupCoverAndSeedsPGModule(t, tc.hookSrc)
+				invPath := filepath.Join(hDir, "inv.sql")
+				if err := os.WriteFile(invPath, []byte(`
+-- name: account_status_ok
+SELECT id FROM account WHERE status NOT IN ('open', 'ready', 'done', 'archived');
+
+-- cover: reached_done
+SELECT id FROM account WHERE status = 'done';
+`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				// Include a follow-up seed file on worker 0 to prove a leaked tx does not lock subsequent resets.
+				followSeed := filepath.Join(hDir, "seed.sql")
+				if err := os.WriteFile(followSeed, []byte(`
+-- name: after_leak
+INSERT INTO app_config (key, enabled) VALUES ('feature', TRUE);
+INSERT INTO account (id, status, balance) VALUES (1, 'open', 100);
+INSERT INTO audit_item (id, state) VALUES (1, 'draft');
+`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				hp, err := LoadProject(hDir)
+				if err != nil {
+					t.Fatalf("LoadProject(pg hook uncommitted %s): %v", tc.name, err)
+				}
+				ha, err := Analyze(hp)
+				if err != nil {
+					t.Fatalf("Analyze(pg hook uncommitted %s): %v", tc.name, err)
+				}
+				rep, err := RunCheck(ha, CheckOpts{
+					Engine:        "postgres",
+					Postgres:      PostgresCfg{DSNEnv: "PLOTHOLE_PG_DSN", MaxWorkers: 1, LockTimeout: "2s"},
+					InvFile:       invPath,
+					SeedFiles:     []string{followSeed},
+					OnlySeedFiles: true,
+					MaxRuns:       500,
+					MaxSeeds:      20,
+					Reach:         4,
+					ReachMax:      30,
+					NoLegal:       true,
+					ArgVariants:   2,
+					Workers:       1,
+					Timeout:       45 * time.Second,
+					Policy:        PolicyCfg{FailOn: []string{"reachable"}},
+				})
+				if err != nil {
+					t.Fatalf("RunCheck(pg hook uncommitted %s): %v", tc.name, err)
+				}
+				if !rep.HasInfraError() || len(rep.SeedErrors) == 0 || !strings.Contains(rep.SeedErrors[0], "missing Commit") {
+					t.Fatalf("expected SeedErrors containing 'missing Commit', got seedErrs=%v harnessErrs=%v", rep.SeedErrors, rep.HarnessErrors)
+				}
+				if len(rep.HarnessErrors) > 0 {
+					t.Fatalf("expected no harness errors after leaked hook tx cleanup, got %v", rep.HarnessErrors)
+				}
+				c := findCover(t, rep.Covers, "reached_done")
+				if !c.Covered || c.Seed != "file:after_leak" {
+					t.Fatalf("expected follow-up seed file:after_leak to still run cleanly and cover reached_done, got %+v", c)
+				}
+			})
+		}
+	})
 }

@@ -859,10 +859,63 @@ func (env *plotholeEnv) closeWorker(wk *plotholeWorker) {
 		wk.sqlDB.Close()
 	}
 	if wk.appPool != nil {
-		wk.appPool.Close()
+		if wk.appPool.Stat().AcquiredConns() == 0 {
+			wk.appPool.Close()
+		} else {
+			wk.appPool.Reset()
+		}
 	}
 	if wk.inspectPool != nil {
 		wk.inspectPool.Close()
+	}
+}
+
+func (env *plotholeEnv) hasOpenTx(ctx context.Context, wk *plotholeWorker) bool {
+	var n int
+	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err := wk.inspectPool.QueryRow(qctx, `
+		SELECT COUNT(*)
+		FROM pg_stat_activity
+		WHERE datname = current_database()
+		  AND pid <> pg_backend_pid()
+		  AND state LIKE '%transaction%'`).Scan(&n)
+	return err == nil && n > 0
+}
+
+func (env *plotholeEnv) terminateOpenTx(ctx context.Context, wk *plotholeWorker) {
+	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, _ = wk.inspectPool.Exec(tctx, `
+		SELECT pg_terminate_backend(pid)
+		FROM pg_stat_activity
+		WHERE datname = current_database()
+		  AND pid <> pg_backend_pid()
+		  AND state LIKE '%transaction%'`)
+	for range 50 {
+		if !env.hasOpenTx(tctx, wk) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if wk.appPool != nil {
+		if wk.appPool.Stat().AcquiredConns() > 0 {
+			cfg := wk.appPool.Config()
+			wk.appPool.Reset()
+			if fresh, err := pgxpool.NewWithConfig(context.Background(), cfg); err == nil {
+				wk.appPool = fresh
+			}
+		} else {
+			wk.appPool.Reset()
+		}
+	}
+	if wk.sqlDB != nil && wk.sqlDB.Stats().InUse > 0 && wk.appPool != nil {
+		old := wk.sqlDB
+		sqlDBCfg := wk.appPool.Config().ConnConfig.Copy()
+		fresh := stdlib.OpenDB(*sqlDBCfg)
+		fresh.SetMaxOpenConns(4)
+		wk.sqlDB = fresh
+		_ = old.Close()
 	}
 }
 
@@ -912,13 +965,7 @@ func (env *plotholeEnv) reset(wk *plotholeWorker) error {
 	defer cancel()
 
 	if hadTx {
-		_, _ = wk.inspectPool.Exec(ctx, `
-			SELECT pg_terminate_backend(pid)
-			FROM pg_stat_activity
-			WHERE datname = current_database()
-			  AND pid <> pg_backend_pid()
-			  AND state LIKE '%transaction%'`)
-		wk.appPool.Reset()
+		env.terminateOpenTx(ctx, wk)
 	}
 
 	var b strings.Builder
@@ -1625,9 +1672,19 @@ func (env *plotholeEnv) loadSeedHook(w int, name string, fn zzplothole.SeedFn, p
 		return plotholeSeedLoad{}, "", fmt.Errorf("seed hook reset %d: %w", w, err)
 	}
 	seedCtx := env.clockCtx(bg, 0)
-	if errStr := plotholeInvokeSeed(seedCtx, env.plan.TimeoutMS, fn, wk.sqlDB, wk.appPool); errStr != "" {
-		wk.appPool.Reset()
+	leakedTx := false
+	checked := func(ctx context.Context, db *sql.DB, pg any) error {
+		err := fn(ctx, db, pg)
+		leakedTx = env.hasOpenTx(bg, wk)
+		return err
+	}
+	if errStr := plotholeInvokeSeed(seedCtx, env.plan.TimeoutMS, checked, wk.sqlDB, wk.appPool); errStr != "" {
+		env.terminateOpenTx(bg, wk)
 		return plotholeSeedLoad{}, "hook:" + name + ": " + errStr, nil
+	}
+	if leakedTx {
+		env.terminateOpenTx(bg, wk)
+		return plotholeSeedLoad{}, "hook:" + name + ": left a transaction open (missing Commit)", nil
 	}
 	sl, se := env.inspectLoadedSeed(bg, wk.inspectPool, "hook:"+name, true, pendingCovers)
 	return sl, se, nil
