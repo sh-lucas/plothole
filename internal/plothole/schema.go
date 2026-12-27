@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -21,10 +22,16 @@ type Column struct {
 	IsEnum   bool     // true for native Postgres ENUM columns
 	FKTable  string
 	FKColumn string
+	Hint     colHint // bounds, lengths and patterns from CHECK constraints
+	Always   bool    // GENERATED ALWAYS AS IDENTITY: an explicit value needs OVERRIDING SYSTEM VALUE
+	Computed bool    // GENERATED ALWAYS AS (expr): never written
 }
 
 type FK struct {
 	ID       int
+	Name     string // constraint name (Postgres)
+	OnDelete string // NO ACTION, CASCADE, SET NULL...
+	OnUpdate string
 	Cols     []string
 	RefTable string
 	RefCols  []string
@@ -36,12 +43,15 @@ type Table struct {
 	ByName  map[string]*Column
 	FKs     []*FK
 	View    bool
+	ViewSQL string // the view's defining query
 }
 
 type Schema struct {
 	Tables map[string]*Table
 	Order  []string
 	SQL    []string // statements to recreate it (files' contents)
+	// Triggers holds every trigger with the code it runs
+	Triggers []triggerDef
 }
 
 var reCheckIn = regexp.MustCompile(`(?is)CHECK\s*\(\s*"?(\w+)"?\s+IN\s*\(([^()]*)\)\s*\)`)
@@ -122,6 +132,9 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 	rows.Close()
 	for _, d := range defs {
 		t := &Table{Name: strings.ToLower(d.name), ByName: map[string]*Column{}, View: d.typ == "view"}
+		if t.View {
+			t.ViewSQL = d.sql
+		}
 		cr, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%q)`, d.name))
 		if err != nil {
 			return nil, nil, err
@@ -143,6 +156,7 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 				c.Domain = append(c.Domain, cd.vals...)
 			}
 		}
+		t.addCheckHints(d.sql)
 		if !t.View {
 			fr, err := db.Query(fmt.Sprintf(`PRAGMA foreign_key_list(%q)`, d.name))
 			if err != nil {
@@ -153,6 +167,8 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 				refTable string
 				from     string
 				to       string
+				onDelete string
+				onUpdate string
 			}
 			byID := map[int][]fkPart{}
 			for fr.Next() {
@@ -169,6 +185,8 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 					refTable: strings.ToLower(table),
 					from:     strings.ToLower(from),
 					to:       strings.ToLower(to.String),
+					onDelete: strings.ToUpper(b),
+					onUpdate: strings.ToUpper(a),
 				})
 			}
 			fr.Close()
@@ -180,7 +198,7 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 			for _, id := range ids {
 				parts := byID[id]
 				sort.Slice(parts, func(i, j int) bool { return parts[i].seq < parts[j].seq })
-				fk := &FK{ID: id, RefTable: parts[0].refTable}
+				fk := &FK{ID: id, RefTable: parts[0].refTable, OnDelete: parts[0].onDelete, OnUpdate: parts[0].onUpdate}
 				for _, p := range parts {
 					fk.Cols = append(fk.Cols, p.from)
 					fk.RefCols = append(fk.RefCols, p.to)
@@ -192,6 +210,20 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 		s.Order = append(s.Order, t.Name)
 	}
 	sort.Strings(s.Order)
+	tr, err := db.Query(`SELECT tbl_name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL ORDER BY name`)
+	if err != nil {
+		return nil, nil, err
+	}
+	for tr.Next() {
+		var d triggerDef
+		if err := tr.Scan(&d.Table, &d.Body); err != nil {
+			tr.Close()
+			return nil, nil, err
+		}
+		d.Table = strings.ToLower(d.Table)
+		s.Triggers = append(s.Triggers, d)
+	}
+	tr.Close()
 	// Resolve omitted FK target columns against referenced PKs and populate single-column FK shortcuts.
 	for _, name := range s.Order {
 		t := s.Tables[name]
@@ -222,6 +254,41 @@ func LoadSchema(files []string) (_ *Schema, _ *sql.DB, err error) {
 		}
 	}
 	return s, db, nil
+}
+
+// expandViews adds to refs the tables behind every view it reads (transitively), so an invariant
+// over a view is about the rows the view is computed from.
+func (s *Schema) expandViews(refs *SQLRefs) {
+	if s == nil || refs == nil {
+		return
+	}
+	has := map[string]bool{}
+	for _, t := range refs.Tables {
+		has[t] = true
+	}
+	for i := 0; i < len(refs.Tables); i++ { // grows while expanding
+		t := s.Tables[refs.Tables[i]]
+		if t == nil || !t.View || t.ViewSQL == "" {
+			continue
+		}
+		under := Refs(t.ViewSQL)
+		s.resolveBare(under)
+		for _, u := range under.Tables {
+			ut := s.Tables[u]
+			if ut == nil || u == t.Name {
+				continue
+			}
+			if !has[u] {
+				has[u] = true
+				refs.Tables = append(refs.Tables, u)
+			}
+			for _, c := range under.Columns[u] {
+				if ut.ByName[c] != nil && !slices.Contains(refs.Columns[u], c) {
+					refs.Columns[u] = append(refs.Columns[u], c)
+				}
+			}
+		}
+	}
 }
 
 // PKCols returns the table's primary key columns ordered by PKOrder (1-based).
@@ -261,6 +328,19 @@ func (c *Column) IsUUID() bool {
 // IsTextLike reports whether a column holds text/string or enum values.
 func (c *Column) IsTextLike() bool {
 	return c.IsEnum || strings.Contains(c.Type, "TEXT") || strings.Contains(c.Type, "CHAR")
+}
+
+// IsNumeric reports whether a column holds a plain number.
+func (c *Column) IsNumeric() bool {
+	if c.IsTextLike() || c.IsUUID() || strings.Contains(c.Type, "INTERVAL") || strings.Contains(c.Type, "POINT") || strings.HasSuffix(c.Type, "[]") {
+		return false
+	}
+	for _, k := range []string{"INT", "REAL", "NUM", "DEC", "FLOA", "DOUB", "MONEY"} {
+		if strings.Contains(c.Type, k) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsState says whether a column has a closed domain (CHECK IN / ENUM) — the "machine" and flag columns.

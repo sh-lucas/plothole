@@ -6,12 +6,13 @@ package run
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 
@@ -31,6 +33,14 @@ type plotholeTableDump struct {
 }
 
 type plotholeDumpData = []plotholeTableDump
+
+func plotholeDumpSum(d plotholeDumpData) string {
+	h := sha256.New()
+	for _, t := range d {
+		fmt.Fprintf(h, "%v\n", t)
+	}
+	return string(h.Sum(nil))
+}
 
 type plotholePGSeq struct {
 	Table string
@@ -69,6 +79,11 @@ type plotholeRec struct {
 	pre          map[string]bool
 	dirty        map[string]bool
 	wrote        bool
+	effect       bool // a write statement changed at least one row
+	faultAt      int  // the statement of this run that loses its connection, 1-based
+	faulted      bool
+	wroteAfter   bool // a write took effect after the injected failure
+	uncounted    bool // a write statement did not say how many rows it changed
 	inTx         map[uint32]bool
 	pidsA        map[uint32]bool
 	pidsB        map[uint32]bool
@@ -93,6 +108,28 @@ func (r *plotholeRec) setInTx(pid uint32, v bool) {
 	} else {
 		delete(r.inTx, pid)
 	}
+	r.mu.Unlock()
+}
+
+// noteRows records whether a write statement touched any row: an UPDATE that matches nothing ran,
+// but exercised nothing.
+func (r *plotholeRec) noteRows(kind string, tag pgconn.CommandTag, err error) {
+	if err != nil || kind != "write" {
+		return
+	}
+	verb, _, _ := strings.Cut(tag.String(), " ")
+	r.mu.Lock()
+	some := true
+	switch verb {
+	case "INSERT", "UPDATE", "DELETE", "MERGE", "COPY":
+		some = tag.RowsAffected() > 0
+		r.effect = r.effect || some
+	case "TRUNCATE":
+		r.effect = true
+	default: // WITH x AS (UPDATE ...) SELECT counts the rows of the SELECT; CALL and DO count none
+		r.uncounted = true
+	}
+	r.wroteAfter = r.wroteAfter || r.faulted && some
 	r.mu.Unlock()
 }
 
@@ -160,7 +197,8 @@ func (t *plotholePGTracer) yield(ctx context.Context, pid uint32, kind string) {
 }
 
 func (t *plotholePGTracer) noteSQL(sqlText string) string {
-	kind, label, mayWrite := plotholeStmtKind(sqlText, true)
+	info := plotholeStmt(sqlText, true)
+	kind, label, mayWrite := info.kind, info.label, info.mayWrite
 	r := t.rec
 	if r == nil {
 		return kind
@@ -170,10 +208,8 @@ func (t *plotholePGTracer) noteSQL(sqlText string) string {
 		r.wrote = true
 	}
 	if kind == "write" {
-		for _, m := range plotholeWriteRe.FindAllStringSubmatch(sqlText, -1) {
-			if tb := strings.ToLower(m[1]); plotholeKnown[tb] {
-				r.dirty[tb] = true
-			}
+		for _, tb := range info.writes {
+			r.dirty[tb] = true
 		}
 	}
 	if r.on.Load() {
@@ -181,6 +217,22 @@ func (t *plotholePGTracer) noteSQL(sqlText string) string {
 	}
 	r.mu.Unlock()
 	return kind
+}
+
+// fault drops the connection when the statement just noted is the one chosen to fail: a server
+// error inside a transaction would already undo it, a lost connection also fails outside of one.
+func (t *plotholePGTracer) fault(conn *pgx.Conn, pid uint32) {
+	r := t.rec
+	r.mu.Lock()
+	hit := r.faultAt > 0 && !r.faulted && len(r.log) == r.faultAt
+	if hit {
+		r.faulted = true
+		r.inTx[pid] = false
+	}
+	r.mu.Unlock()
+	if hit && conn != nil && conn.PgConn() != nil {
+		conn.PgConn().Conn().Close()
+	}
 }
 
 func (t *plotholePGTracer) check() {
@@ -225,9 +277,10 @@ func (t *plotholePGTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, 
 		pid = conn.PgConn().PID()
 	}
 	t.trackPID(ctx, pid)
-	kind, _, _ := plotholeStmtKind(data.SQL, true)
+	kind := plotholeStmt(data.SQL, true).kind
 	t.yield(ctx, pid, kind)
 	t.noteSQL(data.SQL)
+	t.fault(conn, pid)
 	return context.WithValue(ctx, plotholeQueryMetaKey{}, plotholeQueryMeta{kind: kind, pid: pid})
 }
 
@@ -239,6 +292,7 @@ func (t *plotholePGTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, da
 	if !ok {
 		return
 	}
+	t.rec.noteRows(meta.kind, data.CommandTag, data.Err)
 	switch meta.kind {
 	case "begin":
 		if data.Err == nil {
@@ -277,6 +331,7 @@ func (t *plotholePGTracer) TraceBatchQuery(ctx context.Context, conn *pgx.Conn, 
 		return
 	}
 	kind := t.noteSQL(data.SQL)
+	t.rec.noteRows(kind, data.CommandTag, data.Err)
 	if meta, ok := ctx.Value(plotholeBatchMetaKey{}).(*plotholeBatchMeta); ok && kind == "write" {
 		meta.hasWrite = true
 	}
@@ -317,6 +372,7 @@ func (t *plotholePGTracer) TraceCopyFromStart(ctx context.Context, conn *pgx.Con
 		t.rec.log = append(t.rec.log, "COPY "+tbl)
 	}
 	t.rec.mu.Unlock()
+	t.fault(conn, pid)
 	return context.WithValue(ctx, plotholeCopyMetaKey{}, pid)
 }
 
@@ -325,6 +381,7 @@ func (t *plotholePGTracer) TraceCopyFromEnd(ctx context.Context, conn *pgx.Conn,
 		return
 	}
 	if pid, ok := ctx.Value(plotholeCopyMetaKey{}).(uint32); ok {
+		t.rec.noteRows("write", data.CommandTag, data.Err)
 		if data.Err == nil && !t.rec.isInTx(pid) {
 			t.check()
 		}
@@ -354,11 +411,11 @@ func plotholePGSafeDB(name, prefix string) bool {
 // ---- state inspection, dump/restore/reset, $id resolution ----
 
 func plotholePGIDs(ctx context.Context, pool *pgxpool.Pool, q string) []string {
-	out, _ := plotholePGIDsErr(ctx, pool, q)
+	out, _ := plotholePGIDsErr(ctx, pool, q, 5)
 	return out
 }
 
-func plotholePGIDsErr(ctx context.Context, pool *pgxpool.Pool, q string) ([]string, error) {
+func plotholePGIDsErr(ctx context.Context, pool *pgxpool.Pool, q string, limit int) ([]string, error) {
 	rows, err := pool.Query(ctx, q)
 	if err != nil {
 		return nil, err
@@ -369,7 +426,7 @@ func plotholePGIDsErr(ctx context.Context, pool *pgxpool.Pool, q string) ([]stri
 		return nil, nil
 	}
 	var out []string
-	for rows.Next() && len(out) < 5 {
+	for rows.Next() && len(out) < limit {
 		vals, err := rows.Values()
 		if err != nil {
 			return out, err
@@ -387,7 +444,7 @@ func plotholePGIDsErr(ctx context.Context, pool *pgxpool.Pool, q string) ([]stri
 
 func (env *plotholeEnv) evalCovers(ctx context.Context, pool *pgxpool.Pool, covers []plotholeCover) (hits map[string][]string, errs map[string]string) {
 	for _, c := range covers {
-		rows, err := plotholePGIDsErr(ctx, pool, c.SQL)
+		rows, err := plotholePGIDsErr(ctx, pool, c.SQL, 5)
 		if err != nil {
 			if errs == nil {
 				errs = map[string]string{}
@@ -508,7 +565,7 @@ func plotholePGDiscoverInsertCols(ctx context.Context, pool *pgxpool.Pool) (map[
 	return out, rows.Err()
 }
 
-func plotholePGAdvanceSeqs(ctx context.Context, pool *pgxpool.Pool, seqs []plotholePGSeq, uuidCols []plotholePGUUIDCol) error {
+func plotholePGAdvanceSeqs(ctx context.Context, pool plotholePGExec, seqs []plotholePGSeq, uuidCols []plotholePGUUIDCol) error {
 	for _, s := range seqs {
 		var maxVal *int64
 		q := fmt.Sprintf(`SELECT MAX(%s)::bigint FROM public.%s`, plotholePGQuoteIdent(s.Col), plotholePGQuoteIdent(s.Table))
@@ -655,6 +712,7 @@ type plotholeWorker struct {
 	loadedNodeID int
 	clean        bool
 	idCache      map[string][]any
+	content      plotholeContent // of the loaded state, once a job asked for it
 }
 
 type plotholeEnv struct {
@@ -669,6 +727,10 @@ type plotholeEnv struct {
 	seqs       []plotholePGSeq
 	uuidCols   []plotholePGUUIDCol
 	insertCols map[string][]string
+	replica    bool   // the role may disable triggers while a state is copied
+	trigOff    string // otherwise: statements that turn the schema's triggers off and on again
+	trigOn     string
+	triggers   bool // the schema has triggers of its own
 }
 
 func (env *plotholeEnv) trackDB(dbName string) {
@@ -716,6 +778,7 @@ func (env *plotholeEnv) openWorker(w int) (*plotholeWorker, error) {
 		inspectCfg.ConnConfig.RuntimeParams = map[string]string{}
 	}
 	inspectCfg.ConnConfig.RuntimeParams["search_path"] = "public, plothole_det, pg_catalog"
+	inspectCfg.ConnConfig.RuntimeParams["synchronous_commit"] = "off" // throwaway database
 	inspectPool, err := pgxpool.NewWithConfig(ctx, inspectCfg)
 	if err != nil {
 		return nil, err
@@ -744,6 +807,7 @@ func (env *plotholeEnv) openWorker(w int) (*plotholeWorker, error) {
 		appCfg.ConnConfig.RuntimeParams = map[string]string{}
 	}
 	appCfg.ConnConfig.RuntimeParams["search_path"] = "public, plothole_det, pg_catalog"
+	appCfg.ConnConfig.RuntimeParams["synchronous_commit"] = "off"
 	if env.plan.LockTimeout != "" {
 		appCfg.ConnConfig.RuntimeParams["lock_timeout"] = env.plan.LockTimeout
 	}
@@ -837,7 +901,7 @@ func (env *plotholeEnv) reset(wk *plotholeWorker) error {
 	r.viol = nil
 	r.pre = map[string]bool{}
 	r.dirty = map[string]bool{}
-	r.wrote = false
+	r.wrote, r.effect = false, false
 	r.inTx = map[uint32]bool{}
 	r.pidsA = map[uint32]bool{}
 	r.pidsB = map[uint32]bool{}
@@ -865,7 +929,10 @@ func (env *plotholeEnv) reset(wk *plotholeWorker) error {
 		fmt.Fprintf(&b, "DELETE FROM pre.%s;", plotholePGQuoteIdent(t))
 	}
 	if b.Len() > 0 {
-		if _, err := wk.inspectPool.Exec(ctx, b.String()); err != nil {
+		if err := env.exactTx(ctx, wk, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, b.String())
+			return err
+		}); err != nil {
 			return err
 		}
 	}
@@ -900,7 +967,44 @@ func (env *plotholeEnv) prepare(wk *plotholeWorker) error {
 	return nil
 }
 
+// plotholePGExec is what a pool and a transaction have in common.
+type plotholePGExec interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// exactTx runs fn in one transaction that copies rows verbatim. A dump is a state that already
+// went through the schema's triggers, so replaying it must not fire them again (an audit trigger
+// would duplicate rows, an append-only trigger would refuse the reset). A role that may not switch
+// the session to replica owns the tables it created, so it turns their triggers off one by one.
+func (env *plotholeEnv) exactTx(ctx context.Context, wk *plotholeWorker, fn func(tx pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, wk.inspectPool, func(tx pgx.Tx) error {
+		if env.replica {
+			if _, err := tx.Exec(ctx, "SET LOCAL session_replication_role = replica"); err != nil {
+				return err
+			}
+			return fn(tx)
+		}
+		if _, err := tx.Exec(ctx, "SET CONSTRAINTS ALL DEFERRED; "+env.trigOff); err != nil {
+			return err
+		}
+		if err := fn(tx); err != nil {
+			return err
+		}
+		if env.trigOn == "" {
+			return nil
+		}
+		// a table with checks still pending cannot be altered
+		_, err := tx.Exec(ctx, "SET CONSTRAINTS ALL IMMEDIATE; "+env.trigOn)
+		return err
+	})
+}
+
 func (env *plotholeEnv) restore(ctx context.Context, wk *plotholeWorker, dump []plotholeTableDump) error {
+	return env.exactTx(ctx, wk, func(tx pgx.Tx) error { return env.restoreRows(ctx, tx, dump) })
+}
+
+func (env *plotholeEnv) restoreRows(ctx context.Context, tx pgx.Tx, dump []plotholeTableDump) error {
 	for _, td := range dump {
 		qt := plotholePGQuoteIdent(td.Table)
 		var q string
@@ -914,11 +1018,11 @@ func (env *plotholeEnv) restore(ctx context.Context, wk *plotholeWorker, dump []
 		} else {
 			q = fmt.Sprintf(`INSERT INTO public.%s OVERRIDING SYSTEM VALUE SELECT * FROM json_populate_recordset(null::public.%s, $1::json)`, qt, qt)
 		}
-		if _, err := wk.inspectPool.Exec(ctx, q, td.JSON); err != nil {
+		if _, err := tx.Exec(ctx, q, td.JSON); err != nil {
 			return fmt.Errorf("restore %s: %w", td.Table, err)
 		}
 	}
-	return plotholePGAdvanceSeqs(ctx, wk.inspectPool, env.seqs, env.uuidCols)
+	return plotholePGAdvanceSeqs(ctx, tx, env.seqs, env.uuidCols)
 }
 
 func (env *plotholeEnv) isABlockingB(wk *plotholeWorker) bool {
@@ -956,7 +1060,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 		return
 	}
 	bg := context.Background()
-	if !wk.clean || wk.loadedNodeID != j.node.ID {
+	if !wk.clean || j.node.ID < 0 || wk.loadedNodeID != j.node.ID { // the made-up nodes reuse their ids
 		if err := env.prepare(wk); err != nil {
 			res.out.InfraErr = "reset: " + err.Error()
 			return
@@ -972,6 +1076,7 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 		wk.loadedNodeID = j.node.ID
 		wk.clean = true
 		wk.idCache = map[string][]any{}
+		wk.content = nil
 	}
 	rec := wk.rec
 	rec.mu.Lock()
@@ -982,15 +1087,41 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 		rec.pre[name] = true
 	}
 	rec.dirty = map[string]bool{}
-	rec.wrote = false
+	rec.wrote, rec.effect, rec.uncounted = false, false, false
+	rec.faultAt, rec.faulted, rec.wroteAfter = j.fault, false, false
 	rec.yieldN, rec.yieldAt = 0, 0
 	rec.mu.Unlock()
+	inLeaves := func() (out [][]string) {
+		if !j.leaves {
+			return nil
+		}
+		for _, l := range plan.Leaves {
+			rows, err := plotholePGIDsErr(bg, wk.inspectPool, l.SQL, plotholeLeaveRows)
+			if err != nil {
+				res.leaveErr = l.Name + ": " + err.Error()
+			}
+			out = append(out, rows)
+		}
+		return out
+	}
+	res.in = inLeaves()
+	if j.action < 0 { // only that was asked
+		return
+	}
+	if j.content {
+		if wk.content == nil {
+			if wk.content, err = plotholePGReadAll(bg, wk.inspectPool, plan.TopoTables); err != nil {
+				res.out.InfraErr = err.Error()
+				return
+			}
+		}
+	}
 	act := plan.Actions[j.action]
 	res.out.Ctx = act.Ctx
 	nowStr := env.clockTime(j.node.ClockStep).Format(time.RFC3339)
 	args, argStr, ok := plotholeResolveArgs(act.Args, nowStr, plotholePGFetcher(bg, wk.inspectPool, plan.TablePKs, wk.idCache))
 	if !ok {
-		res.skipped = true
+		res.skipped, res.missing = true, argStr
 		return
 	}
 	res.resolvedArgs = args
@@ -1003,14 +1134,18 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	baseCtx := env.actionCtx(context.WithValue(bg, plotholeAKey{}, true), j.node.ClockStep, act.Ctx)
 	outcome := plotholeInvokeEntry(baseCtx, plan.TimeoutMS, act.Entry, wk.sqlDB, wk.appPool, args)
 	res.out.Err, res.out.InfraErr, res.out.Panic = outcome.err, outcome.infraErr, outcome.panicMsg
+	res.fired = outcome.fired
 	rec.on.Store(false)
 	rec.mu.Lock()
 	res.yields = rec.yieldN
 	wrote := rec.wrote
-	res.wrote = wrote
+	res.effect = rec.effect
+	uncounted := rec.uncounted
+	res.stmts = len(rec.log)
+	res.faulted, res.wroteAfter, rec.faultAt = rec.faulted, rec.wroteAfter, 0
 	inTx := len(rec.inTx) > 0
 	res.out.Viol = append([]plotholeViolation(nil), rec.viol...)
-	if len(res.out.Viol) > 0 {
+	if len(res.out.Viol) > 0 || j.fault != 0 {
 		res.out.Log = append([]string(nil), rec.log...)
 	}
 	rec.mu.Unlock()
@@ -1023,12 +1158,27 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	wk.clean = false
 	wk.idCache = nil
 	afterKey, after := plotholeKey(bg, wk.inspectPool, plan)
+	res.still = inLeaves()
 	res.changed = afterKey != beforeKey
-	if len(res.out.Viol) > 0 {
+	if j.content {
+		now, err := plotholePGReadAll(bg, wk.inspectPool, plan.TopoTables)
+		if err != nil {
+			res.out.InfraErr = err.Error()
+			return
+		}
+		res.delta = plotholeDiff(wk.content, now)
+	}
+	if plan.Session {
+		rec.mu.Lock()
+		res.way = plotholeWay(rec.log, before, after)
+		rec.mu.Unlock()
+	}
+	res.effect = res.effect || uncounted && res.changed
+	if len(res.out.Viol) > 0 || j.fault != 0 {
 		res.out.Before = before
 		res.out.After = after
 	}
-	if res.changed && needDump {
+	if (res.changed || !res.delta.empty()) && needDump {
 		res.newDBKey = afterKey
 		res.newKey = plotholeStateKey(afterKey, j.node.ClockStep, plan.ClockStepMS)
 		res.pretty = after
@@ -1038,10 +1188,14 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 			return
 		}
 		res.newDump = dmp
+		res.rows = map[string]int{}
 		for t, mx := range plan.MaxRows {
 			var n int
 			_ = wk.inspectPool.QueryRow(bg, fmt.Sprintf("SELECT COUNT(*) FROM public.%s", plotholePGQuoteIdent(t))).Scan(&n)
-			if n > mx {
+			res.rows[t] = n
+			// one call may bring many rows, as the photos of a finished job: only the next one that
+			// adds to them is one too many
+			if plotholeTooBig(n, j.node.rows[t], mx) {
 				res.tooBig = true
 			}
 		}
@@ -1076,45 +1230,40 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	return
 }
 
-// plotholePGIdemSnap returns a canonical full-DB snapshot across all public tables (excluding
-// auto-updated timestamp columns like updated_at) so idempotency checks detect duplicate rows,
-// outbox/log inserts, and unbucketed numeric changes.
-func plotholePGIdemSnap(ctx context.Context, pool *pgxpool.Pool, tables []string) (string, error) {
-	var parts []string
+// plotholePGReadAll returns the whole content of the given tables.
+func plotholePGReadAll(ctx context.Context, pool *pgxpool.Pool, tables []string) (out plotholeContent, err error) {
 	for _, t := range tables {
 		rows, err := pool.Query(ctx, fmt.Sprintf("SELECT * FROM public.%s", plotholePGQuoteIdent(t)))
 		if err != nil {
-			return "", fmt.Errorf("idem snap %s: %w", t, err)
+			return nil, fmt.Errorf("read %s: %w", t, err)
 		}
-		fds := rows.FieldDescriptions()
-		var keep []int
-		for i, fd := range fds {
+		var cols []string
+		for _, fd := range rows.FieldDescriptions() {
 			if !plotholeIsAutoUpdatedCol(fd.Name) {
-				keep = append(keep, i)
+				cols = append(cols, fd.Name)
 			}
 		}
-		var trows []string
 		for rows.Next() {
 			vals, err := rows.Values()
 			if err != nil {
 				rows.Close()
-				return "", err
+				return nil, err
 			}
-			lits := make([]string, len(keep))
-			for j, idx := range keep {
-				lits[j] = plotholeFormatVal(vals[idx])
+			r := plotholeRowData{table: t, cols: cols}
+			for i, fd := range rows.FieldDescriptions() {
+				if !plotholeIsAutoUpdatedCol(fd.Name) {
+					r.vals = append(r.vals, plotholeFormatVal(vals[i]))
+				}
 			}
-			trows = append(trows, strings.Join(lits, "\x1f"))
+			out = append(out, r)
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return "", err
-		}
+		err = rows.Err()
 		rows.Close()
-		sort.Strings(trows)
-		parts = append(parts, t+":["+strings.Join(trows, "\x1e")+"]")
+		if err != nil {
+			return nil, err
+		}
 	}
-	return strings.Join(parts, "\n"), nil
+	return out, nil
 }
 
 func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, changed bool, ok bool) {
@@ -1147,7 +1296,7 @@ func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, ch
 	act := plan.Actions[job.action]
 	out.Ctx = act.Ctx
 	_, before := plotholeKey(bg, wk.inspectPool, plan)
-	beforeSnap, err := plotholePGIdemSnap(bg, wk.inspectPool, plan.TopoTables)
+	beforeSnap, err := plotholePGReadAll(bg, wk.inspectPool, plan.TopoTables)
 	if err != nil {
 		out.InfraErr = "idem snap: " + err.Error()
 		return out, false, false
@@ -1168,12 +1317,12 @@ func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, ch
 		return out, false, false
 	}
 	_, after := plotholeKey(bg, wk.inspectPool, plan)
-	afterSnap, err := plotholePGIdemSnap(bg, wk.inspectPool, plan.TopoTables)
+	afterSnap, err := plotholePGReadAll(bg, wk.inspectPool, plan.TopoTables)
 	if err != nil {
 		out.InfraErr = "idem snap: " + err.Error()
 		return out, false, false
 	}
-	changed = afterSnap != beforeSnap
+	changed = afterSnap.String() != beforeSnap.String()
 	if changed || len(out.Viol) > 0 {
 		out.Changed = changed
 		out.Before = before
@@ -1339,6 +1488,28 @@ func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) {
 		env.close()
 		t.Fatalf("init worker 0: %v", err)
 	}
+	env.replica = pgx.BeginFunc(bg, wk0.inspectPool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(bg, "SET LOCAL session_replication_role = replica")
+		return err
+	}) == nil
+	{
+		err := wk0.inspectPool.QueryRow(bg, `
+			SELECT COALESCE(string_agg(format('ALTER TABLE %s DISABLE TRIGGER %I;', t.tgrelid::regclass, t.tgname), ' '), ''),
+			       COALESCE(string_agg(format('ALTER TABLE %s ENABLE %s TRIGGER %I;', t.tgrelid::regclass,
+			                CASE t.tgenabled WHEN 'A' THEN 'ALWAYS' WHEN 'R' THEN 'REPLICA' ELSE '' END, t.tgname), ' '), '')
+			FROM pg_catalog.pg_trigger t
+			JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = 'public' AND NOT t.tgisinternal AND t.tgenabled <> 'D' AND NOT c.relispartition`).Scan(&env.trigOff, &env.trigOn)
+		if err != nil {
+			env.close()
+			t.Fatalf("list triggers: %v", err)
+		}
+		env.triggers = env.trigOn != ""
+		if strings.Contains(env.trigOn, " ENABLE ALWAYS TRIGGER ") {
+			env.replica = false // such a trigger fires for a replica too
+		}
+	}
 	seqs, err := plotholePGDiscoverSeqs(bg, wk0.inspectPool)
 	if err != nil {
 		env.close()
@@ -1416,9 +1587,28 @@ func (env *plotholeEnv) loadSeed(w int, s plotholeSeed, pendingCovers []plothole
 	if err := env.prepare(wk); err != nil {
 		return plotholeSeedLoad{}, "", fmt.Errorf("seed reset %d: %w", w, err)
 	}
-	for _, stmt := range s.Stmts {
-		if _, err := wk.inspectPool.Exec(bg, stmt); err != nil {
-			return plotholeSeedLoad{}, s.Name + ": " + stmt + ": " + err.Error(), nil
+	// One transaction per seed, so constraints deferred to COMMIT see the whole state. Triggers
+	// fire: these are the first writes of the rows, not a copy.
+	failed := ""
+	insert := func(tx pgx.Tx) error {
+		for _, stmt := range s.Stmts {
+			if plotholeTxControl(stmt) {
+				continue
+			}
+			if _, err := tx.Exec(bg, stmt); err != nil {
+				failed = stmt + ": "
+				return err
+			}
+		}
+		return nil
+	}
+	if err := pgx.BeginFunc(bg, wk.inspectPool, insert); err != nil {
+		msg := s.Name + ": " + failed + err.Error()
+		// a generated state may hold the very rows a trigger creates: then it is taken verbatim,
+		// foreign keys included, since the generator's own database already judged those
+		var pgErr *pgconn.PgError
+		if s.fromFile() || !env.triggers || !errors.As(err, &pgErr) || pgErr.Code != "23505" || env.prepare(wk) != nil || env.exactTx(bg, wk, insert) != nil {
+			return plotholeSeedLoad{}, msg, nil
 		}
 	}
 	sl, se := env.inspectLoadedSeed(bg, wk.inspectPool, s.Name, s.Initial, pendingCovers)

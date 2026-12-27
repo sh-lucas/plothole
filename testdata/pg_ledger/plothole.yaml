@@ -1,0 +1,10 @@
+version: 1
+module: .
+engine: postgres
+postgres:
+  dsn_env: PLOTHOLE_PG_DSN
+invariants: invariants.sql
+search:
+  reach_depth: 4
+  reach_states: 40
+  race_states: 10

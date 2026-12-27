@@ -7,6 +7,7 @@ package run
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -16,12 +17,22 @@ type plotholeInv struct {
 	SQL  string `json:"sql"`
 }
 
+// plotholeLeave is a query whose rows must be able to leave its result by one of the actions.
+type plotholeLeave struct {
+	Name    string   `json:"name"`
+	SQL     string   `json:"sql"`
+	Actions []int    `json:"actions"`
+	Tables  []string `json:"tables"` // the query reads these, or they point to one it reads
+}
+
 type plotholeCover struct {
 	Name string `json:"name"`
 	SQL  string `json:"sql"`
 }
 
 type plotholeAction struct {
+	Extra       bool                       `json:"extra,omitempty"` // learned arguments: dropped once they prove redundant
+	Lead        bool                       `json:"lead,omitempty"`  // known to work: what a large search tries first
 	Entry       string                     `json:"entry"`
 	Args        []json.RawMessage          `json:"args"`
 	Ctx         map[string]json.RawMessage `json:"ctx,omitempty"`
@@ -29,6 +40,9 @@ type plotholeAction struct {
 	WriteTables []string                   `json:"write_tables,omitempty"`
 	ReadTables  []string                   `json:"read_tables,omitempty"`
 }
+
+// fromFile reports whether the project wrote the seed; the others are generated rows.
+func (s plotholeSeed) fromFile() bool { return strings.HasPrefix(s.Name, "file:") }
 
 type plotholeSeed struct {
 	Name    string   `json:"name"`
@@ -41,13 +55,16 @@ type plotholePlan struct {
 	PGTemplateDB     string                          `json:"pg_template_db,omitempty"`
 	PGPrefix         string                          `json:"pg_prefix,omitempty"`
 	TopoTables       []string                        `json:"topo_tables,omitempty"`
+	Guards           bool                            `json:"guards,omitempty"` // switch off the rules of the code one by one instead of checking
 	TablePKs         map[string][]string             `json:"table_pks,omitempty"`
+	TableFKs         map[string]map[string]string    `json:"table_fks,omitempty"` // table -> column -> table it refers to
 	IntraTxRaces     bool                            `json:"intra_tx_races,omitempty"`
 	DisableRacePrune bool                            `json:"disable_race_prune,omitempty"`
 	LockTimeout      string                          `json:"lock_timeout,omitempty"`
 	Schema           []string                        `json:"schema"`
 	Invariants       []plotholeInv                   `json:"invariants"`
 	Covers           []plotholeCover                 `json:"covers,omitempty"`
+	Leaves           []plotholeLeave                 `json:"leaves,omitempty"`
 	StateTables      map[string][]string             `json:"state_tables"`
 	FocusTables      map[string][]string             `json:"focus_tables"`
 	PreTables        []string                        `json:"pre_tables"`
@@ -55,6 +72,8 @@ type plotholePlan struct {
 	LogTables        []string                        `json:"log_tables"`
 	NumericBuckets   map[string]map[string][]float64 `json:"numeric_buckets,omitempty"`
 	Seeds            []plotholeSeed                  `json:"seeds"`
+	Faults           bool                            `json:"faults,omitempty"`
+	Session          bool                            `json:"session,omitempty"` // answer probe commands instead of checking
 	Actions          []plotholeAction                `json:"actions"`
 	Depth            int                             `json:"depth"`
 	MaxStates        int                             `json:"max_states"`
@@ -99,8 +118,11 @@ type plotholeNode struct {
 	root      string
 	novel     bool
 	prio      int
+	rows      map[string]int // of the tables in plan.MaxRows, when a call led here
 	dump      plotholeDumpData
 	bad       map[string]bool
+	facts     []int        // see plotholeRunner.factsOf
+	led       map[int]bool // actions the lead pass already ran from here
 }
 
 type plotholeOut struct {
@@ -126,30 +148,62 @@ type plotholeOut struct {
 	Changed  bool                       `json:"changed,omitempty"`
 	Cover    string                     `json:"cover,omitempty"`
 	Rows     []string                   `json:"rows,omitempty"`
+	Cond     string                     `json:"cond,omitempty"`   // guard: the condition of a query that was switched off
+	Known    bool                       `json:"known,omitempty"`  // guard: other calls of the entrypoint break that invariant with every rule in place
+	Then     string                     `json:"then,omitempty"`   // guard: the later call that broke the invariant
+	Fault    string                     `json:"fault,omitempty"`  // what a failing statement (the K-th) led to
+	Expect   []string                   `json:"expect,omitempty"` // the state the call reaches when nothing fails
+	Lacks    []string                   `json:"lacks,omitempty"`  // rows it does not leave, of tables no state shows
+	Stays    []string                   `json:"stays,omitempty"`  // rows it leaves, of the same tables
 }
 
+func (o plotholeOut) done() bool { return o.Err == "" && o.Panic == "" && o.InfraErr == "" }
+
 type plotholeJob struct {
-	node   *plotholeNode
-	action int
+	node    *plotholeNode
+	action  int
+	fault   int  // 1-based statement that fails; 0 for none
+	leaves  bool // evaluate plan.Leaves before and after the call
+	content bool // compare the whole database before and after (res.delta)
+}
+
+const plotholeBulk = 20 // rows over the limit that one call may add
+
+// plotholeTooBig reports whether a table with mx allowed rows grew past its bound. One call may
+// bring up to plotholeBulk extra rows at once (as the photos of a finished job); later calls from
+// that state stay allowed as long as they do not add more rows to that table.
+func plotholeTooBig(n, prev, mx int) bool {
+	return n > mx && (n > prev && prev >= mx || n > mx+plotholeBulk)
 }
 
 type plotholeJobResult struct {
 	out          plotholeOut
 	resolvedArgs []json.RawMessage
 	newDump      plotholeDumpData
+	sum          string // of newDump
 	newKey       string
 	newDBKey     string
 	pretty       []string
 	bad          map[string]bool
 	changed      bool
-	wrote        bool // the call executed a write statement
+	effect       bool     // the call wrote at least one row
+	fired        []string // guards it tripped and queries it ran, when plan.Guards is on
+	stmts        int      // statements it ran
+	way          string   // while learning: how the call worked (plotholeWay)
 	skipped      bool
+	missing      string // skipped because these references have no row
+	faulted      bool   // the statement chosen to fail was reached
+	wroteAfter   bool   // and the call wrote something after it
+	delta        plotholeDelta
 	yields       int
 	focus        string
 	root         string
 	tooBig       bool
+	rows         map[string]int
 	coverHits    map[string][]string
 	coverErrs    map[string]string
+	in, still    [][]string // rows of each plan.Leaves query before and after the call
+	leaveErr     string
 }
 
 type plotholeIdemJob struct {
@@ -183,11 +237,19 @@ type plotholeEff struct {
 
 type plotholeActStat struct {
 	Runs, Changed, Panics, Viol int
-	ReachRuns, ReachOK          int // runs from reachable states, and those that completed without error and wrote
-	OKWrote                     int // runs from any state that completed without error and wrote
-	IdemTimeouts                int // idempotency retries that hit the per-call deadline
+	ReachRuns, ReachOK          int      // runs from reachable states, and those that completed without error and wrote
+	OKWrote                     int      // runs from any state that completed without error and wrote
+	NoSQL                       int      // failures before any statement: no database state can change them
+	Ways                        []string // different ways it completed with a write (plotholeWay)
+	MaxRan                      int      // most statements a failing run got through
+	Slow                        int      // runs that hit the per-call deadline
+	IdemTimeouts                int      // idempotency retries that hit the per-call deadline
 	Errs                        map[string]int
 	InfraErrs                   map[string]int
+	Missing                     map[string]int // references no row answered, in runs that could not start
+	Deep                        []int          // states where the failing runs got the furthest
+	DeepErr                     string         // and what one of them answered
+	OKBroken                    map[string]int // invariant -> runs of ReachOK from a state that already broke it
 }
 
 type plotholeAKey struct{}
@@ -220,6 +282,18 @@ func plotholePhase(p *plotholePlan, share float64) {
 	}
 	now := time.Now().UnixMilli()
 	plotholePhaseEnd.Store(now + int64(float64(p.DeadlineMS-now)*share))
+}
+
+// plotholeLeft is the time until the current phase ends.
+func plotholeLeft(p *plotholePlan) time.Duration {
+	if p.DeadlineMS == 0 {
+		return time.Hour
+	}
+	end := p.DeadlineMS
+	if e := plotholePhaseEnd.Load(); e > 0 {
+		end = min(end, e)
+	}
+	return time.Until(time.UnixMilli(end))
 }
 
 // plotholeStateKey combines the DB abstract key with the clock step when clock stepping is enabled.

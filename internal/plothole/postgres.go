@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -277,6 +278,13 @@ func (e *pgRunEnv) Cleanup() {
 		return
 	}
 	defer conn.Close(ctx)
+	// a CREATE DATABASE that was running when the harness was interrupted ends after it: look twice
+	e.dropAll(ctx, conn)
+	time.Sleep(200 * time.Millisecond)
+	e.dropAll(ctx, conn)
+}
+
+func (e *pgRunEnv) dropAll(ctx context.Context, conn *pgx.Conn) {
 	escaped := strings.ReplaceAll(e.Prefix, "_", `\_`) + `\_%`
 	rows, err := conn.Query(ctx, `SELECT datname FROM pg_catalog.pg_database WHERE datname LIKE $1 ESCAPE '\'`, escaped)
 	var dbs []string
@@ -366,13 +374,20 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 			ByName: map[string]*Column{},
 			View:   d.relkind == "v" || d.relkind == "m",
 		}
+		if t.View {
+			if err := conn.QueryRow(ctx, `SELECT pg_catalog.pg_get_viewdef($1::oid)`, d.oid).Scan(&t.ViewSQL); err != nil {
+				return nil, fmt.Errorf("introspect view %s: %w", d.name, err)
+			}
+		}
 		cr, err := conn.Query(ctx, `
 			SELECT a.attname,
 			       pg_catalog.format_type(a.atttypid, a.atttypmod),
 			       a.attnotnull,
 			       pg_catalog.pg_get_expr(ad.adbin, ad.adrelid),
 			       ty.typtype::text,
-			       a.atttypid
+			       a.atttypid,
+			       a.attidentity = 'a',
+			       a.attgenerated <> ''
 			FROM pg_catalog.pg_attribute a
 			JOIN pg_catalog.pg_type ty ON ty.oid = a.atttypid
 			LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
@@ -388,11 +403,13 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 			dflt    sql.NullString
 			typType string
 			typOID  uint32
+			always  bool
+			comp    bool
 		}
 		var craws []colRaw
 		for cr.Next() {
 			var r colRaw
-			if err := cr.Scan(&r.name, &r.fmtType, &r.notNull, &r.dflt, &r.typType, &r.typOID); err != nil {
+			if err := cr.Scan(&r.name, &r.fmtType, &r.notNull, &r.dflt, &r.typType, &r.typOID, &r.always, &r.comp); err != nil {
 				cr.Close()
 				return nil, err
 			}
@@ -409,6 +426,9 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 				Type:    strings.ToUpper(r.fmtType),
 				NotNull: r.notNull,
 				Default: r.dflt,
+
+				Always:   r.always,
+				Computed: r.comp,
 			}
 			if r.typType == "e" {
 				c.IsEnum = true
@@ -456,6 +476,9 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 			// Foreign keys (simple and composite) preserving conkey/confkey order.
 			fkr, err := conn.Query(ctx, `
 				SELECT con.oid,
+				       con.conname::text,
+				       CASE con.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END,
+				       CASE con.confupdtype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END,
 				       refc.relname,
 				       array_agg(a.attname::text ORDER BY u.ord),
 				       array_agg(ra.attname::text ORDER BY u.ord)
@@ -465,7 +488,7 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 				JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum
 				JOIN pg_catalog.pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = u.refattnum
 				WHERE con.conrelid = $1 AND con.contype = 'f'
-				GROUP BY con.oid, refc.relname
+				GROUP BY con.oid, con.conname, con.confdeltype, con.confupdtype, refc.relname
 				ORDER BY con.oid`, d.oid)
 			if err != nil {
 				return nil, fmt.Errorf("introspect FKs of %s: %w", d.name, err)
@@ -473,13 +496,13 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 			fkIdx := 0
 			for fkr.Next() {
 				var conOID uint32
-				var refTable string
+				var conName, onDelete, onUpdate, refTable string
 				var cols, refCols []string
-				if err := fkr.Scan(&conOID, &refTable, &cols, &refCols); err != nil {
+				if err := fkr.Scan(&conOID, &conName, &onDelete, &onUpdate, &refTable, &cols, &refCols); err != nil {
 					fkr.Close()
 					return nil, err
 				}
-				fk := &FK{ID: fkIdx, RefTable: strings.ToLower(refTable)}
+				fk := &FK{ID: fkIdx, Name: conName, OnDelete: onDelete, OnUpdate: onUpdate, RefTable: strings.ToLower(refTable)}
 				fkIdx++
 				for i := range cols {
 					fk.Cols = append(fk.Cols, strings.ToLower(cols[i]))
@@ -507,6 +530,7 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 					ckr.Close()
 					return nil, err
 				}
+				t.addCheckHints(def)
 				for _, cd := range parseCheckDomains(def) {
 					if c := t.ByName[cd.col]; c != nil && !c.IsEnum {
 						seen := map[string]bool{}
@@ -545,5 +569,24 @@ func LoadPostgresSchema(ctx context.Context, conn *pgx.Conn, files []string) (*S
 			}
 		}
 	}
-	return s, nil
+	tr, err := conn.Query(ctx, `
+		SELECT c.relname, pg_catalog.pg_get_functiondef(t.tgfoid)
+		FROM pg_catalog.pg_trigger t
+		JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND NOT t.tgisinternal AND NOT c.relispartition
+		ORDER BY t.tgname`)
+	if err != nil {
+		return nil, fmt.Errorf("introspect pg_trigger: %w", err)
+	}
+	defer tr.Close()
+	for tr.Next() {
+		var d triggerDef
+		if err := tr.Scan(&d.Table, &d.Body); err != nil {
+			return nil, err
+		}
+		d.Table = strings.ToLower(d.Table)
+		s.Triggers = append(s.Triggers, d)
+	}
+	return s, tr.Err()
 }

@@ -5,6 +5,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -27,6 +28,12 @@ type codeGen struct {
 	helperOverride map[string]bool   // helper used a PlotholeNew<Type> hook
 	wirePkg        func(*types.Package) *codeGen
 	importsSelf    map[*types.Package]bool // memoized pkgImports(p, g.pkg)
+	helperNils     map[string][]string     // helper name -> dependencies left nil inside it
+	helperStandIns map[string][]string     // helper name -> stubs that answer with zero values inside it
+	stubs          map[string]string       // interface -> its generated stub
+	standIns       map[string][]string     // entry key -> stubs behind its receiver
+	provides       map[string]string       // provider key -> helper that builds it in this package
+	full           bool                    // settings get plausible values instead of zero ones
 }
 
 func newCodeGen(a *Analysis, pkg *types.Package) *codeGen {
@@ -39,6 +46,11 @@ func newCodeGen(a *Analysis, pkg *types.Package) *codeGen {
 		helperDB:       map[string]bool{},
 		helperOverride: map[string]bool{},
 		importsSelf:    map[*types.Package]bool{},
+		helperNils:     map[string][]string{},
+		helperStandIns: map[string][]string{},
+		stubs:          map[string]string{},
+		standIns:       map[string][]string{},
+		provides:       map[string]string{},
 	}
 }
 
@@ -208,6 +220,11 @@ type res struct {
 	db       bool // the value holds the database
 	nonzero  bool // something meaningful was built (not a zero value)
 	override bool // created by an explicit PlotholeNew<Type> hook
+	// nils are interfaces inside the value that hold the database in production but could not be
+	// built here: calling through them panics, so the entrypoint must not count as wired
+	nils []string
+	// standIns are generated stubs inside the value that answer with zero values
+	standIns []string
 }
 
 var safeImpl = regexp.MustCompile(`(?i)(log|noop|nop|fake|mem|stub|null|discard|dummy|test)`)
@@ -329,8 +346,17 @@ func (g *codeGen) resolve(t types.Type, depth int) (res, bool) {
 	}
 	g.stack[key] = true
 	defer delete(g.stack, key)
+	if s := g.setting(t); g.full && s != "" {
+		return res{expr: s, nonzero: true}, true
+	}
 	switch u := t.Underlying().(type) {
 	case *types.Interface:
+		if isError(t) {
+			return res{expr: "nil"}, true
+		}
+		if isNamedT(t, "io", "Reader") { // a source of random bytes, or a body to read to its end
+			return res{expr: g.alias("io", "io") + ".LimitReader(" + g.alias("crypto/rand", "rand") + ".Reader, 1<<16)", nonzero: true}, true
+		}
 		if dbT := g.sqlDBType(); dbT != nil && types.Implements(dbT, u) && u.NumMethods() > 0 {
 			return res{expr: "db", db: true, nonzero: true}, true
 		}
@@ -351,6 +377,24 @@ func (g *codeGen) resolve(t types.Type, depth int) (res, bool) {
 			if r, ok := g.resolve(c, depth+1); ok && r.nonzero {
 				return r, true
 			}
+		}
+		if r, ok := g.provided(t, u, depth); ok {
+			return r, true
+		}
+		if other := g.beingBuilt(u); other != "" {
+			// two services that hold each other are joined after construction in production
+			short := types.TypeString(t, func(p *types.Package) string { return p.Name() })
+			note := fmt.Sprintf("while building %s, a dependency that needs it back gets a nil %s (define PlotholeNew%s to join them)", other, short, other)
+			if !slices.Contains(g.notes, note) {
+				g.notes = append(g.notes, note)
+			}
+			return res{expr: "nil", standIns: []string{"nil " + short}}, true
+		}
+		if g.implementedWithDB(u) {
+			return res{expr: "nil", nils: []string{types.TypeString(t, func(p *types.Package) string { return p.Name() })}}, true
+		}
+		if r, ok := g.stub(t, u); ok {
+			return r, true
 		}
 		return res{expr: "nil"}, true
 	case *types.Signature:
@@ -397,12 +441,59 @@ func (g *codeGen) resolve(t types.Type, depth int) (res, bool) {
 	return res{expr: "*new(" + g.typeStr(t) + ")"}, true
 }
 
+// setting is a plausible value for something a constructor may insist on: a secret long enough, a
+// limit above zero. Empty when t is not that kind of thing.
+func (g *codeGen) setting(t types.Type) string {
+	if isNamedT(t, "time", "Duration") {
+		return g.alias("time", "time") + ".Hour"
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		switch {
+		case u.Info()&types.IsString != 0:
+			return g.typeStr(t) + `("plothole-plothole-plothole-plothole")`
+		case u.Info()&types.IsNumeric != 0 && u.Info()&types.IsComplex == 0:
+			return g.typeStr(t) + "(100)"
+		}
+	case *types.Slice:
+		if b, ok := u.Elem().Underlying().(*types.Basic); ok && b.Kind() == types.Byte {
+			return g.typeStr(t) + `("plothole-plothole-plothole-plothole")`
+		}
+	}
+	return ""
+}
+
+// built is a component of the module made by its own constructor, for a field the literal of its
+// owner would leave nil: a rate limiter, a clock, a cache.
+func (g *codeGen) built(t types.Type, depth int) (res, bool) {
+	p, ok := types.Unalias(t).(*types.Pointer)
+	if !ok {
+		return res{}, false
+	}
+	n, ok := types.Unalias(p.Elem()).(*types.Named)
+	if !ok || n.Obj().Pkg() == nil || !strings.HasPrefix(n.Obj().Pkg().Path()+"/", g.a.P.ModulePath+"/") {
+		return res{}, false
+	}
+	key := types.TypeString(t, nil)
+	if g.stack[key] {
+		return res{}, false
+	}
+	g.stack[key] = true
+	defer delete(g.stack, key)
+	was := g.full
+	g.full = true
+	defer func() { g.full = was }()
+	r, ok := g.construct(n, true, depth)
+	return r, ok && len(r.nils) == 0
+}
+
 // implementers lists module and sqlc-generated types (value or pointer) implementing iface, safest first.
 func (g *codeGen) implementers(iface *types.Interface) []types.Type {
 	type cand struct {
 		t    types.Type
 		safe bool
 		gen  bool
+		used bool // holds the database and the program itself uses it as iface
 		name string
 	}
 	var cs []cand
@@ -413,7 +504,7 @@ func (g *codeGen) implementers(iface *types.Interface) []types.Type {
 			}
 			for _, t := range []types.Type{n, types.NewPointer(n)} {
 				if types.Implements(t, iface) {
-					cs = append(cs, cand{t, safeImpl.MatchString(n.Obj().Name()), isGen, n.Obj().Pkg().Path() + "." + n.Obj().Name()})
+					cs = append(cs, cand{t, safeImpl.MatchString(n.Obj().Name()), isGen, g.a.usedAs(n, iface) && g.typeHasDB(n, map[string]bool{}), n.Obj().Pkg().Path() + "." + n.Obj().Name()})
 					break
 				}
 			}
@@ -424,6 +515,9 @@ func (g *codeGen) implementers(iface *types.Interface) []types.Type {
 	sort.SliceStable(cs, func(i, j int) bool {
 		if cs[i].gen != cs[j].gen {
 			return !cs[i].gen // prefer module implementations over sqlc-generated types
+		}
+		if cs[i].used != cs[j].used {
+			return cs[i].used
 		}
 		if cs[i].safe != cs[j].safe {
 			return cs[i].safe
@@ -542,6 +636,8 @@ func (g *codeGen) construct(n *types.Named, wantPtr bool, depth int) (res, bool)
 			}
 			r.db = r.db || pr.db
 			r.override = r.override || pr.override
+			r.nils = append(r.nils, pr.nils...)
+			r.standIns = append(r.standIns, pr.standIns...)
 			args = append(args, pr.expr)
 		}
 		if !ok {
@@ -553,13 +649,35 @@ func (g *codeGen) construct(n *types.Named, wantPtr bool, depth int) (res, bool)
 		if !c.isOverride && !r.db && needsDB {
 			continue
 		}
-		call := g.qual(pkg)
-		if call != "" {
-			call += "."
+		name := g.qual(pkg)
+		if name != "" {
+			name += "."
 		}
-		call += c.f.Name() + "(" + strings.Join(args, ", ") + ")"
+		name += c.f.Name()
+		call := name + "(" + strings.Join(args, ", ") + ")"
 		if c.hasErr {
-			call = g.alias(g.regPath(), "plothole") + ".First(" + call + ")"
+			// it may refuse empty settings: offer it plausible ones then
+			tries := []string{call}
+			if !g.full {
+				g.full = true
+				var again []string
+				for i := range args {
+					pr, pok := g.resolve(sig.Params().At(i).Type(), depth+1)
+					if !pok {
+						break
+					}
+					again = append(again, pr.expr)
+				}
+				g.full = false
+				if full := name + "(" + strings.Join(again, ", ") + ")"; len(again) == len(args) && full != call {
+					tries = append(tries, full)
+				}
+			}
+			rt := g.typeStr(sig.Results().At(0).Type())
+			for i, t := range tries {
+				tries[i] = "func() (" + rt + ", error) { return " + t + " }"
+			}
+			call = fmt.Sprintf("%s.First(%q, %s)", g.alias(g.regPath(), "plothole"), pkg.Name()+"."+c.f.Name(), strings.Join(tries, ", "))
 		}
 		if wantPtr && !c.ptr {
 			call = g.alias(g.regPath(), "plothole") + ".Ptr(" + call + ")"
@@ -604,12 +722,36 @@ func (g *codeGen) hasUnexportedDBField(n *types.Named) bool {
 // inside n's package without creating an import cycle.
 func (g *codeGen) wireCrossPkg(n *types.Named, wantPtr bool, depth int) (res, bool) {
 	pkg := n.Obj().Pkg()
-	if pkg == nil || pkg == g.pkg || g.wirePkg == nil || n.TypeArgs() != nil || !g.objOK(n.Obj()) {
+	if pkg == nil || pkg == g.pkg || !g.objOK(n.Obj()) {
 		return res{}, false
+	}
+	tg, helper, ok := g.wireHelper(n, depth)
+	if !ok || (!tg.helperDB[helper] && !tg.helperOverride[helper]) {
+		return res{}, false
+	}
+	call := fmt.Sprintf("%s.%s(ctx, db, pg)", g.qual(pkg), helper)
+	if !wantPtr {
+		call = "*" + call
+	}
+	return res{
+		expr:     call,
+		db:       tg.helperDB[helper],
+		nonzero:  true,
+		override: tg.helperOverride[helper],
+		nils:     tg.helperNils[helper],
+		standIns: tg.helperStandIns[helper],
+	}, true
+}
+
+// wireHelper makes sure n's package has a generated factory for n and returns its name.
+func (g *codeGen) wireHelper(n *types.Named, depth int) (*codeGen, string, bool) {
+	pkg := n.Obj().Pkg()
+	if pkg == nil || g.wirePkg == nil || n.TypeArgs() != nil {
+		return nil, "", false
 	}
 	tg := g.wirePkg(pkg)
 	if tg == nil {
-		return res{}, false
+		return nil, "", false
 	}
 	helperName := "PlotholeWire" + n.Obj().Name()
 	if pkg.Scope().Lookup(helperName) != nil {
@@ -621,47 +763,189 @@ func (g *codeGen) wireCrossPkg(n *types.Named, wantPtr bool, depth int) (res, bo
 			}
 		}
 	}
-	if _, ok := tg.helpers[helperName]; !ok {
-		key := types.TypeString(n, nil)
-		if tg.stack[key] {
-			return res{}, false
-		}
-		tg.stack[key] = true
-		defer delete(tg.stack, key)
+	if _, ok := tg.helpers[helperName]; ok {
+		return tg, helperName, true
+	}
+	key := types.TypeString(n, nil)
+	if tg.stack[key] {
+		return nil, "", false
+	}
+	tg.stack[key] = true
+	defer delete(tg.stack, key)
 
-		save := map[string]string{}
-		for k, v := range tg.imports {
-			save[k] = v
-		}
-		tr, ok := tg.construct(n, true, depth+1)
-		if !ok {
+	tr, ok := tg.construct(n, true, depth+1)
+	if !ok {
+		if _, isStruct := n.Underlying().(*types.Struct); isStruct {
 			if lr, lok := tg.literal(n, depth+1); lok {
 				lr.expr = "&" + lr.expr
 				tr, ok = lr, true
 			}
 		}
-		if !ok || (!tr.db && !tr.override) {
-			tg.imports = save
+	}
+	if !ok || (!tr.db && !tr.override && tg.typeHasDB(n, map[string]bool{})) {
+		return nil, "", false
+	}
+	ctxPkg := tg.alias("context", "context")
+	sqlPkg := tg.alias("database/sql", "sql")
+	tg.helpers[helperName] = fmt.Sprintf("func %s(ctx %s.Context, db *%s.DB, pg any) *%s {\n\treturn %s\n}\n",
+		helperName, ctxPkg, sqlPkg, n.Obj().Name(), tr.expr)
+	tg.helperDB[helperName] = tr.db
+	tg.helperOverride[helperName] = tr.override
+	tg.helperNils[helperName] = tr.nils
+	tg.helperStandIns[helperName] = tr.standIns
+	return tg, helperName, true
+}
+
+// moduleImplementers lists the module's own types that implement iface, importable from g.pkg or
+// not, those that need the database first.
+func (g *codeGen) moduleImplementers(iface *types.Interface) (withDB, plain []*types.Named) {
+	for _, n := range g.a.modNamed {
+		if n.TypeParams() != nil || n.Obj().Pkg() == nil {
+			continue
+		}
+		if _, isIface := n.Underlying().(*types.Interface); isIface {
+			continue
+		}
+		if !types.Implements(n, iface) && !types.Implements(types.NewPointer(n), iface) {
+			continue
+		}
+		if g.typeHasDB(n, map[string]bool{}) {
+			withDB = append(withDB, n)
+		} else {
+			plain = append(plain, n)
+		}
+	}
+	// Of the types that hold the database, the one the program itself uses. Of the others, first
+	// the ones that look harmless: production's may send mail. modNamed is sorted by name.
+	sort.SliceStable(withDB, func(i, j int) bool { return g.a.usedAs(withDB[i], iface) && !g.a.usedAs(withDB[j], iface) })
+	sort.SliceStable(plain, func(i, j int) bool {
+		return safeImpl.MatchString(plain[i].Obj().Name()) && !safeImpl.MatchString(plain[j].Obj().Name())
+	})
+	return withDB, plain
+}
+
+func (g *codeGen) implementedWithDB(iface *types.Interface) bool {
+	withDB, _ := g.moduleImplementers(iface)
+	return len(withDB) > 0
+}
+
+// beingBuilt names the module type under construction, here or in another package, that
+// implements iface.
+func (g *codeGen) beingBuilt(iface *types.Interface) string {
+	withDB, plain := g.moduleImplementers(iface)
+	for _, n := range append(withDB, plain...) {
+		gens := []*codeGen{g}
+		if g.wirePkg != nil && n.Obj().Pkg() != g.pkg {
+			if tg := g.wirePkg(n.Obj().Pkg()); tg != nil {
+				gens = append(gens, tg)
+			}
+		}
+		for _, x := range gens {
+			if x.stack[types.TypeString(n, nil)] || x.stack[types.TypeString(types.NewPointer(n), nil)] {
+				return n.Obj().Name()
+			}
+		}
+	}
+	return ""
+}
+
+// provided wires an interface whose implementation g.pkg cannot import, usually because the
+// implementation's package imports g.pkg (ports and adapters: app declares the store interface,
+// postgres implements it with app's types). The implementation registers a factory from its own
+// package and g.pkg asks the registry for it at run time, so no import cycle is needed.
+func (g *codeGen) provided(t types.Type, iface *types.Interface, depth int) (res, bool) {
+	if !g.typeOK(t) {
+		return res{}, false
+	}
+	withDB, plain := g.moduleImplementers(iface)
+	for _, n := range append(withDB, plain...) {
+		if g.objOK(n.Obj()) {
+			continue // importable: resolve already tried it
+		}
+		tg, helper, ok := g.wireHelper(n, depth)
+		if !ok {
+			continue
+		}
+		key := n.Obj().Pkg().Path() + "." + n.Obj().Name()
+		tg.provides[key] = helper
+		return res{
+			expr:     fmt.Sprintf("%s.Provide[%s](ctx, db, pg, %q)", g.alias(g.regPath(), "plothole"), g.typeStr(t), key),
+			db:       tg.helperDB[helper],
+			nonzero:  true,
+			override: tg.helperOverride[helper],
+			nils:     tg.helperNils[helper],
+			standIns: tg.helperStandIns[helper],
+		}, true
+	}
+	return res{}, false
+}
+
+// stub generates a do-nothing implementation of an interface the module only implements outside
+// itself (a mail or storage client): calls succeed and return zero values.
+func (g *codeGen) stub(t types.Type, iface *types.Interface) (res, bool) {
+	n, ok := t.(*types.Named)
+	if !ok || n.TypeArgs() != nil || iface.NumMethods() == 0 || !iface.IsMethodSet() || !g.typeOK(t) {
+		return res{}, false
+	}
+	key, short := types.TypeString(t, nil), types.TypeString(t, func(p *types.Package) string { return p.Name() })
+	var standIns []string
+	for i := 0; i < iface.NumMethods(); i++ {
+		m := iface.Method(i)
+		if !m.Exported() && m.Pkg() != g.pkg {
+			return res{}, false // nobody outside that package can implement it
+		}
+		if rs := m.Type().(*types.Signature).Results(); rs.Len() > 1 || rs.Len() == 1 && !isError(rs.At(0).Type()) {
+			standIns = []string{short} // its answers can change what the code under check does
+		}
+	}
+	if name, ok := g.stubs[key]; ok {
+		return res{expr: name + "{}", nonzero: true, standIns: standIns}, true
+	}
+	var b strings.Builder
+	base := "plotholeStub" + n.Obj().Name()
+	name := base
+	for i := 2; g.helpers[name] != ""; i++ {
+		name = fmt.Sprintf("%s%d", base, i)
+	}
+	fmt.Fprintf(&b, "type %s struct{}\n", name)
+	for i := 0; i < iface.NumMethods(); i++ {
+		m := iface.Method(i)
+		sig := m.Type().(*types.Signature)
+		if !g.typeOK(sig) {
 			return res{}, false
 		}
-		ctxPkg := tg.alias("context", "context")
-		sqlPkg := tg.alias("database/sql", "sql")
-		decl := fmt.Sprintf("func %s(ctx %s.Context, db *%s.DB, pg any) *%s {\n\treturn %s\n}\n",
-			helperName, ctxPkg, sqlPkg, n.Obj().Name(), tr.expr)
-		tg.helpers[helperName] = decl
-		tg.helperDB[helperName] = tr.db
-		tg.helperOverride[helperName] = tr.override
+		var ps, rs, zs []string
+		for j := 0; j < sig.Params().Len(); j++ {
+			pt := sig.Params().At(j).Type()
+			if sig.Variadic() && j == sig.Params().Len()-1 {
+				ps = append(ps, "_ ..."+g.typeStr(pt.(*types.Slice).Elem()))
+				continue
+			}
+			ps = append(ps, "_ "+g.typeStr(pt))
+		}
+		for j := 0; j < sig.Results().Len(); j++ {
+			rt := sig.Results().At(j).Type()
+			rs = append(rs, g.typeStr(rt))
+			zero := "*new(" + g.typeStr(rt) + ")"
+			if p, ok := types.Unalias(rt).(*types.Pointer); ok {
+				zero = "new(" + g.typeStr(p.Elem()) + ")"
+			}
+			zs = append(zs, zero)
+		}
+		if m.Name() == "Read" && len(zs) == 2 && isError(sig.Results().At(1).Type()) {
+			zs[1] = g.alias("io", "io") + ".EOF" // (0, nil) would make a reader loop forever
+		}
+		fmt.Fprintf(&b, "\nfunc (%s) %s(%s)", name, m.Name(), strings.Join(ps, ", "))
+		if len(rs) > 0 {
+			fmt.Fprintf(&b, " (%s) { return %s }\n", strings.Join(rs, ", "), strings.Join(zs, ", "))
+		} else {
+			b.WriteString(" {}\n")
+		}
 	}
-	call := fmt.Sprintf("%s.%s(ctx, db, pg)", g.qual(pkg), helperName)
-	if !wantPtr {
-		call = "*" + call
-	}
-	return res{
-		expr:     call,
-		db:       tg.helperDB[helperName],
-		nonzero:  true,
-		override: tg.helperOverride[helperName],
-	}, true
+	g.helpers[name] = b.String()
+	g.stubs[key] = name
+	g.notes = append(g.notes, short+" has no implementation in the module: stubbed, its calls succeed and return zero values")
+	return res{expr: name + "{}", nonzero: true, standIns: standIns}, true
 }
 
 // literal builds n{...} filling the fields that matter for wiring.
@@ -681,6 +965,8 @@ func (g *codeGen) literal(n *types.Named, depth int) (res, bool) {
 			}
 			r.db = r.db || fr.db
 			r.override = r.override || fr.override
+			r.nils = append(r.nils, fr.nils...)
+			r.standIns = append(r.standIns, fr.standIns...)
 			fields = append(fields, f.Name()+": "+fr.expr)
 			continue
 		}
@@ -690,12 +976,20 @@ func (g *codeGen) literal(n *types.Named, depth int) (res, bool) {
 		if f.Embedded() && !f.Exported() && n.Obj().Pkg() != g.pkg {
 			continue
 		}
-		fr, ok := g.resolve(f.Type(), depth+1)
+		made, isMade := g.built(f.Type(), depth+1)
+		fr, ok := made, isMade
+		if !isMade {
+			fr, ok = g.resolve(f.Type(), depth+1)
+		}
+		if ok {
+			r.nils = append(r.nils, fr.nils...)
+			r.standIns = append(r.standIns, fr.standIns...)
+		}
 		if !ok || !fr.nonzero {
 			continue
 		}
 		ft := types.Unalias(f.Type())
-		fill := fr.db
+		fill := fr.db || isMade || g.full
 		switch ft.Underlying().(type) {
 		case *types.Interface, *types.Signature, *types.Map:
 			fill = true
@@ -888,6 +1182,9 @@ func (g *codeGen) entryWrapper(e *Entry) (string, error) {
 		if !rr.db && !rr.override && g.typeHasDB(e.Recv, map[string]bool{}) {
 			return "", fmt.Errorf("receiver %s wired without database handle (define PlotholeNew%s to override)", e.Recv.Obj().Name(), e.Recv.Obj().Name())
 		}
+		if err := g.nilDepsErr(e, rr); err != nil {
+			return "", err
+		}
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "\t%s.Register(%q, func(ctx %s.Context, db *%s.DB, pg any, args []%s.RawMessage) error {\n",
@@ -922,6 +1219,9 @@ func (g *codeGen) entryWrapper(e *Entry) (string, error) {
 			fmt.Fprintf(&b, "\t\tvar %s %s\n", v, ts)
 		}
 		fmt.Fprintf(&b, "\t\tif err := %s.Decode(args, %d, &a%d); err != nil {\n\t\t\treturn err\n\t\t}\n", reg, argIdx, i)
+		if st, ok := derefStruct(pt); ok && hasValidateTags(st, 0) {
+			fmt.Fprintf(&b, "\t\tif err := %s.Validate(&a%d); err != nil {\n\t\t\treturn err\n\t\t}\n", reg, i)
+		}
 		argIdx++
 		call = append(call, v)
 	}
@@ -944,6 +1244,45 @@ func (g *codeGen) entryWrapper(e *Entry) (string, error) {
 	return b.String(), nil
 }
 
+// nilDepsErr refuses a receiver with a database-backed dependency left nil: its calls would panic
+// and the entrypoint would look exercised.
+func (g *codeGen) nilDepsErr(e *Entry, r res) error {
+	g.standIns[e.Key] = r.standIns
+	if len(r.nils) == 0 {
+		return nil
+	}
+	return fmt.Errorf("dependency %s of %s could not be built (define PlotholeNew%s to wire it)", r.nils[0], e.Recv.Obj().Name(), e.Recv.Obj().Name())
+}
+
+func derefStruct(t types.Type) (*types.Struct, bool) {
+	t = types.Unalias(t)
+	if p, ok := t.Underlying().(*types.Pointer); ok {
+		t = types.Unalias(p.Elem())
+	}
+	st, ok := t.Underlying().(*types.Struct)
+	return st, ok
+}
+
+// hasValidateTags reports whether st, or a struct inside it, carries a validate tag.
+func hasValidateTags(st *types.Struct, depth int) bool {
+	if depth > 4 {
+		return false
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		if _, ok := reflect.StructTag(st.Tag(i)).Lookup("validate"); ok {
+			return true
+		}
+		ft := types.Unalias(st.Field(i).Type())
+		if sl, ok := ft.Underlying().(*types.Slice); ok {
+			ft = sl.Elem()
+		}
+		if in, ok := derefStruct(ft); ok && hasValidateTags(in, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *codeGen) httpEntryWrapper(e *Entry) (string, error) {
 	if e.Recv == nil {
 		return "", fmt.Errorf("package-level HTTP handler %s has no receiver to wire a controlled database handle", e.Method.Name())
@@ -955,6 +1294,9 @@ func (g *codeGen) httpEntryWrapper(e *Entry) (string, error) {
 	}
 	if !rr.db && !rr.override && g.typeHasDB(e.Recv, map[string]bool{}) {
 		return "", fmt.Errorf("receiver %s wired without database handle (define PlotholeNew%s to override)", e.Recv.Obj().Name(), e.Recv.Obj().Name())
+	}
+	if err := g.nilDepsErr(e, rr); err != nil {
+		return "", err
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "\t%s.Register(%q, func(ctx %s.Context, db *%s.DB, pg any, args []%s.RawMessage) error {\n",

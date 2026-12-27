@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/types"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -47,6 +49,10 @@ type CheckOpts struct {
 	ColumnValues   map[string][]string  // "table.col" -> override domain/default values
 	SeedFiles      []string             // SQL seed files (each file or -- name: block becomes an initial seed)
 	OnlySeedFiles  bool                 // skip synthetic SeedGen seeds; use only SeedFiles and/or PlotholeSeed hooks
+	Guards         bool                 // switch off the rules of the code one by one; the report has only Guards
+	ArgsOnly       bool                 // stop after learning arguments; the report has only Arguments and Unwired
+	Faults         bool                 // repeat working calls with one statement failing
+	Synthesize     bool                 // learn arguments from what the code answers (synth.go)
 	ExplicitInputs map[string][][]any   // entry key -> explicit argument lists
 	LogTables      []string             // tables tracked by row existence in abstract state
 	NumericBuckets map[string][]float64 // "table.col" -> sorted bucket thresholds
@@ -61,12 +67,14 @@ type plan struct {
 	PGPrefix         string                          `json:"pg_prefix,omitempty"`
 	TopoTables       []string                        `json:"topo_tables,omitempty"`
 	TablePKs         map[string][]string             `json:"table_pks,omitempty"`
+	TableFKs         map[string]map[string]string    `json:"table_fks,omitempty"`
 	IntraTxRaces     bool                            `json:"intra_tx_races,omitempty"`
 	DisableRacePrune bool                            `json:"disable_race_prune,omitempty"`
 	LockTimeout      string                          `json:"lock_timeout,omitempty"`
 	Schema           []string                        `json:"schema"`
 	Invariants       []planInv                       `json:"invariants"`
 	Covers           []planCover                     `json:"covers,omitempty"`
+	Leaves           []planLeave                     `json:"leaves,omitempty"`
 	StateTables      map[string][]string             `json:"state_tables"`
 	FocusTables      map[string][]string             `json:"focus_tables"`
 	PreTables        []string                        `json:"pre_tables"`
@@ -74,6 +82,9 @@ type plan struct {
 	LogTables        []string                        `json:"log_tables"`
 	NumericBuckets   map[string]map[string][]float64 `json:"numeric_buckets,omitempty"`
 	Seeds            []Seed                          `json:"seeds"`
+	Session          bool                            `json:"session,omitempty"`
+	Faults           bool                            `json:"faults,omitempty"`
+	Guards           bool                            `json:"guards,omitempty"`
 	Actions          []planAction                    `json:"actions"`
 	Depth            int                             `json:"depth"`
 	MaxStates        int                             `json:"max_states"`
@@ -100,6 +111,13 @@ type planInv struct {
 	SQL  string `json:"sql"`
 }
 
+type planLeave struct {
+	Name    string   `json:"name"`
+	SQL     string   `json:"sql"`
+	Actions []int    `json:"actions"`
+	Tables  []string `json:"tables"`
+}
+
 type planCover struct {
 	Name string `json:"name"`
 	SQL  string `json:"sql"`
@@ -112,6 +130,9 @@ type planAction struct {
 	Idempotent  bool                       `json:"idempotent,omitempty"`
 	WriteTables []string                   `json:"write_tables,omitempty"`
 	ReadTables  []string                   `json:"read_tables,omitempty"`
+	Extra       bool                       `json:"extra,omitempty"` // learned, not asked for: may be dropped once it proves redundant
+	Lead        bool                       `json:"lead,omitempty"`  // known to work: a large search tries it first
+	Label       string                     `json:"-"`               // how the arguments were derived, for the report
 }
 
 // harness is everything generated for one check.
@@ -124,6 +145,9 @@ type harness struct {
 	ctxArgs  []ctxArg // context values actions can set through an explicit Ctx field
 	// unwiredEntries are the entries behind unwired, for the coverage verdicts
 	unwiredEntries []*Entry
+	guards         []*guardSite
+	learnCut       string              // why learning arguments stopped early
+	standIns       map[string][]string // entry key -> interfaces it uses through a zero-value stub
 	hasSeedHooks   bool
 	seedHooks      []string
 }
@@ -138,8 +162,8 @@ func (a *Analysis) pkgDirs() map[string]string {
 	return out
 }
 
-func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harness, error) {
-	h := &harness{dir: work, overlay: map[string]string{}, unwired: map[string]string{}}
+func (a *Analysis) generate(work string, entries []*Entry, engine string, guards bool) (*harness, error) {
+	h := &harness{dir: work, overlay: map[string]string{}, unwired: map[string]string{}, standIns: map[string][]string{}}
 	dirs := a.pkgDirs()
 	gens := map[*types.Package]*codeGen{}
 	bodies := map[*types.Package]*strings.Builder{}
@@ -164,31 +188,22 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 	}
 	for _, e := range entries {
 		g := genFor(e.Pkg)
-		save := map[string]string{}
-		for k, v := range g.imports {
-			save[k] = v
-		}
 		src, err := g.entryWrapper(e)
 		if err != nil {
-			g.imports = save
 			h.unwired[e.Key] = err.Error()
 			h.unwiredEntries = append(h.unwiredEntries, e)
 			continue
 		}
 		bodies[e.Pkg].WriteString(src)
 		h.entries = append(h.entries, e)
+		h.standIns[e.Key] = g.standIns[e.Key]
 	}
 	keyNames := map[string]int{}
 	for _, k := range a.ctxKeys() {
 		g := genFor(k.Pkg)
-		save := map[string]string{}
-		for kk, v := range g.imports {
-			save[kk] = v
-		}
 		ke, ok1 := g.keyExpr(k)
 		ve, ok2 := g.value(k.T, 0)
 		if !ok1 || !ok2 {
-			g.imports = save
 			h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("context value %s at %s: not expressible", types.TypeString(k.T, nil), k.Pos))
 			continue
 		}
@@ -354,6 +369,19 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		return nil, err
 	}
+	for p, g := range gens {
+		h.ctxNotes = append(h.ctxNotes, g.notes...)
+		keys := make([]string, 0, len(g.provides))
+		for k := range g.provides {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(bodies[p], "\t%s.RegisterProvider(%q, func(ctx %s.Context, db *%s.DB, pg any) any {\n\t\treturn %s(ctx, db, pg)\n\t})\n",
+				g.alias(g.regPath(), "plothole"), k, g.alias("context", "context"), g.alias("database/sql", "sql"), g.provides[k])
+		}
+	}
+	sort.Strings(h.ctxNotes)
 	var pkgPaths []string
 	for p, g := range gens {
 		if bodies[p].Len() == 0 && len(g.helpers) == 0 {
@@ -388,6 +416,17 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 		return nil, err
 	}
 	h.overlay[filepath.Join(regDir, "registry.go")] = regLocal
+	if a.importsValidator() {
+		src, err := renderValidateTemplate()
+		if err != nil {
+			return nil, err
+		}
+		local := filepath.Join(work, "validate.go")
+		if err := os.WriteFile(local, src, 0o644); err != nil {
+			return nil, err
+		}
+		h.overlay[filepath.Join(regDir, "validate.go")] = local
+	}
 
 	runWorkDir := filepath.Join(work, "run")
 	written, err := writeRuntimeFiles(runWorkDir, a.P.ModulePath, engine)
@@ -402,6 +441,9 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 		return nil, err
 	}
 	h.overlay[filepath.Join(regDir, "run", "plan_gen_test.go")] = planGenLocal
+	if h.guards, err = a.instrument(entries, guards, work, a.P.ModulePath+"/zzplothole", h.overlay); err != nil {
+		return nil, err
+	}
 	ov, err := json.MarshalIndent(map[string]any{"Replace": h.overlay}, "", "  ")
 	if err != nil {
 		return nil, err
@@ -415,6 +457,19 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string) (*harn
 func (a *Analysis) usesModernc() bool {
 	b, err := os.ReadFile(filepath.Join(a.P.Dir, "go.mod"))
 	return err == nil && strings.Contains(string(b), "modernc.org/sqlite")
+}
+
+// importsValidator reports whether module code imports go-playground/validator, the library behind
+// `validate:"..."` struct tags.
+func (a *Analysis) importsValidator() bool {
+	for _, sp := range a.ModPkgs {
+		for _, imp := range sp.Pkg.Imports() {
+			if imp.Path() == "github.com/go-playground/validator/v10" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (a *Analysis) usesPgx() bool {
@@ -452,10 +507,11 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	} else if !a.usesModernc() {
 		return nil, fmt.Errorf("sqlite engine requires modernc.org/sqlite in target go.mod")
 	}
-	invs, covers, err := ParseSpec(o.InvFile)
+	spec, err := ParseSpec(o.InvFile)
 	if err != nil {
 		return nil, err
 	}
+	invs, covers := spec.Invariants, spec.Covers
 	var fileSeeds []Seed
 	if len(o.SeedFiles) > 0 {
 		fileSeeds, err = LoadSeedFiles(o.SeedFiles)
@@ -467,7 +523,10 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	// narrows what is checked and reported, not what the search can see. A table that gates an
 	// entrypoint is often referenced by another invariant only; dropping it from the abstract
 	// state would freeze it and hide paths the full run finds.
-	allInvs := invs
+	allInvs := slices.Clone(invs)
+	for _, l := range spec.Leaves { // what a promise reads is part of the state too
+		allInvs = append(allInvs, &Invariant{Name: l.Name, SQL: l.SQL, Refs: l.Refs, Promise: true})
+	}
 	if o.Only != "" {
 		keep := map[string]bool{}
 		for _, n := range strings.Split(o.Only, ",") {
@@ -512,6 +571,49 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		colValues[strings.ToLower(k)] = v
 	}
 	now := time.Now().UTC().Truncate(time.Second)
+	var entryRe, excludeRe *regexp.Regexp
+	if o.Entries != "" {
+		if entryRe, err = regexp.Compile(o.Entries); err != nil {
+			return nil, fmt.Errorf("entries.include: %w", err)
+		}
+	}
+	if o.EntriesExclude != "" {
+		if excludeRe, err = regexp.Compile(o.EntriesExclude); err != nil {
+			return nil, fmt.Errorf("entries.exclude: %w", err)
+		}
+	}
+	var relevant []*Entry
+	inserted := map[string]bool{} // tables a checked entrypoint inserts into
+	selectEntries := func(sg *SeedGen) error {
+		sp, err := sg.Space()
+		if err != nil {
+			return err
+		}
+		cone := map[string]bool{}
+		for _, ct := range sp.Tables {
+			cone[ct.T.Name] = true
+		}
+		sg.Inserted = inserted
+		addSideWrites(sg.S, a.Entries)
+		for _, e := range a.Entries {
+			if entryRe != nil && !entryRe.MatchString(e.Key) {
+				continue
+			}
+			if excludeRe != nil && excludeRe.MatchString(e.Key) {
+				continue
+			}
+			if !entryWritesAny(e, cone) {
+				continue
+			}
+			relevant = append(relevant, e)
+			for _, w := range e.Writes {
+				if w.DML.Kind == "INSERT" {
+					sg.Inserted[w.DML.Table] = true
+				}
+			}
+		}
+		return nil
+	}
 
 	if engine == "postgres" {
 		dsnEnv = o.Postgres.DSNEnv
@@ -528,6 +630,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			return nil, pgErr
 		}
 		defer pgEnv.Cleanup()
+		expandSpecViews(schema, allInvs, covers, spec.Leaves)
 		sg := &SeedGen{
 			S:            schema,
 			Invs:         allInvs,
@@ -540,6 +643,9 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			Inserts:      a.P.inserts(),
 			ColumnValues: colValues,
 		}
+		if err := selectEntries(sg); err != nil {
+			return nil, err
+		}
 		if o.OnlySeedFiles {
 			space, err = sg.Space()
 			if err != nil {
@@ -550,7 +656,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			if err != nil {
 				return nil, err
 			}
-			seeds, space, err = sg.Generate(sdb)
+			seeds, space, err = sg.Initials(sdb)
 			closeSeedDB()
 			if err != nil {
 				return nil, err
@@ -563,6 +669,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			return nil, err
 		}
 		defer sdb.Close()
+		expandSpecViews(schema, allInvs, covers, spec.Leaves)
 		sg := &SeedGen{
 			S:            schema,
 			Invs:         allInvs,
@@ -575,13 +682,16 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			Inserts:      a.P.inserts(),
 			ColumnValues: colValues,
 		}
+		if err := selectEntries(sg); err != nil {
+			return nil, err
+		}
 		if o.OnlySeedFiles {
 			space, err = sg.Space()
 			if err != nil {
 				return nil, err
 			}
 		} else {
-			seeds, space, err = sg.Generate(sdb)
+			seeds, space, err = sg.Initials(sdb)
 			if err != nil {
 				return nil, err
 			}
@@ -592,7 +702,8 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		space.Initial += len(fileSeeds)
 		space.Kept = len(seeds)
 	}
-	cone, stateTables, focusTables := buildStateTables(space, colValues)
+	_, stateTables, focusTables := buildStateTables(space, colValues)
+	parents := trackParents(schema, stateTables, inserted)
 	numBuckets := map[string]map[string][]float64{}
 	if len(o.NumericBuckets) > 0 {
 		bkeys := make([]string, 0, len(o.NumericBuckets))
@@ -634,32 +745,6 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			}
 		}
 	}
-	var entryRe, excludeRe *regexp.Regexp
-	if o.Entries != "" {
-		if entryRe, err = regexp.Compile(o.Entries); err != nil {
-			return nil, fmt.Errorf("entries.include: %w", err)
-		}
-	}
-	if o.EntriesExclude != "" {
-		if excludeRe, err = regexp.Compile(o.EntriesExclude); err != nil {
-			return nil, fmt.Errorf("entries.exclude: %w", err)
-		}
-	}
-	var relevant []*Entry
-	for _, e := range a.Entries {
-		if entryRe != nil && !entryRe.MatchString(e.Key) {
-			continue
-		}
-		if excludeRe != nil && excludeRe.MatchString(e.Key) {
-			continue
-		}
-		for _, q := range e.Writes {
-			if cone[q.DML.Table] {
-				relevant = append(relevant, e)
-				break
-			}
-		}
-	}
 	work := o.Out
 	keepWork := o.Keep || work != ""
 	if work == "" {
@@ -673,7 +758,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			}
 		}()
 	}
-	h, err := a.generate(work, relevant, engine)
+	h, err := a.generate(work, relevant, engine, o.Guards)
 	if err != nil {
 		return nil, err
 	}
@@ -728,37 +813,6 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		}
 	}
 
-	// actions
-	var actions []planAction
-	var sqlDBT, pgxPoolT types.Type
-	if len(h.entries) > 0 {
-		cg := newCodeGen(a, h.entries[0].Pkg)
-		sqlDBT = cg.sqlDBType()
-		pgxPoolT = cg.pgxPoolType()
-	}
-	clockEnabled := clockStepDur > 0 && clockMaxSteps > 0
-	for _, e := range h.entries {
-		idem := isIdempotent(e.Key)
-		wTabs := e.WriteTableList()
-		rTabs := e.ReadTableList()
-		ig := newInputGen(schema, e, a.consts, colValues, o.ExplicitInputs, space.Root)
-		ig.clockEnabled = clockEnabled
-		ig.genNamed = a.genNamed
-		ig.fieldConsts = a.fieldConsts
-		ig.sqlDBT = sqlDBT
-		ig.pgxPoolT = pgxPoolT
-		rawActs := ig.actions(e, o.ArgVariants)
-		for _, act := range withCtx(rawActs, ig.corrBase, ctxPayloads(h.ctxArgs, e)) {
-			actions = append(actions, planAction{
-				Entry:       e.Key,
-				Args:        act.Args,
-				Ctx:         act.Ctx,
-				Idempotent:  idem,
-				WriteTables: wTabs,
-				ReadTables:  rTabs,
-			})
-		}
-	}
 	if o.NoLegal {
 		var initSeeds []Seed
 		for _, s := range seeds {
@@ -768,27 +822,89 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		}
 		seeds = initSeeds
 	}
-	if len(seeds)*len(actions) > o.MaxRuns && len(actions) > 0 {
-		n := o.MaxRuns / len(actions)
-		if n < 1 {
-			n = 1
-		}
-		if n < len(fileSeeds) {
-			n = len(fileSeeds)
-		}
-		if n < len(seeds) {
-			seeds = seeds[:n] // file seeds are first and preserved; synthetic prefix stays stratified
-		}
+	// actions
+	var actions []planAction
+	var synths []*synthEntry
+	var sqlDBT, pgxPoolT types.Type
+	if len(h.entries) > 0 {
+		cg := newCodeGen(a, h.entries[0].Pkg)
+		sqlDBT = cg.sqlDBType()
+		pgxPoolT = cg.pgxPoolType()
 	}
-	clockActionIdx := -1
-	var clockStepMS int64
-	if clockStepDur > 0 && clockMaxSteps > 0 {
-		clockActionIdx = len(actions)
-		actions = append(actions, planAction{Entry: AdvanceClockEntry})
-		clockStepMS = clockStepDur.Milliseconds()
-		if clockStepMS <= 0 {
-			clockStepMS = 1
+	clockEnabled := clockStepDur > 0 && clockMaxSteps > 0
+	for _, e := range h.entries {
+		ig := newInputGen(schema, e, a.consts, colValues, o.ExplicitInputs, space.Root)
+		ig.clockEnabled = clockEnabled
+		ig.guards = o.Guards
+		ig.genNamed = a.genNamed
+		ig.fieldConsts, ig.fieldBlank, ig.textSets = a.fieldConsts, a.fieldBlank, a.textSets
+		ig.sqlDBT = sqlDBT
+		ig.pgxPoolT = pgxPoolT
+		rawActs := ig.actions(e, o.ArgVariants)
+		payloads := ctxPayloads(h.ctxArgs, e)
+		static := withCtx(rawActs, ig.corrBase, payloads)
+		for _, act := range static {
+			actions = append(actions, planAction{
+				Entry:       e.Key,
+				Args:        act.Args,
+				Ctx:         act.Ctx,
+				WriteTables: e.WriteTableList(),
+				ReadTables:  e.ReadTableList(),
+			})
 		}
+		se := newSynthEntry(ig, e, static, payloads)
+		se.given = len(o.ExplicitInputs[e.Key]) > 0
+		synths = append(synths, se)
+	}
+	bin := filepath.Join(work, "plothole.test")
+	build := exec.Command("go", "test", "-c", "-tags", "plothole", "-vet=off", "-overlay", filepath.Join(work, "overlay.json"), "-o", bin, "./zzplothole/run")
+	build.Dir = a.P.Dir
+	if out, err := build.CombinedOutput(); err != nil {
+		keepWork = true
+		return nil, fmt.Errorf("harness build failed (kept in %s):\n%s", work, out)
+	}
+	runCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+	// newRun prepares one run of the harness binary on a plan.
+	newRun := func(pl plan, kill time.Duration) (*exec.Cmd, context.CancelFunc, error) {
+		pb, err := json.Marshal(pl)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := os.WriteFile(filepath.Join(work, "plan.json"), pb, 0o644); err != nil {
+			return nil, nil, err
+		}
+		ctx, cancel := context.WithCancel(runCtx)
+		if kill > 0 {
+			ctx, cancel = context.WithTimeout(runCtx, kill)
+		}
+		run := exec.CommandContext(ctx, bin, "-test.run", "^TestPlothole$", "-test.v", "-test.timeout", "0")
+		run.Dir = work
+		if engine == "postgres" {
+			run.Env = sanitizedChildEnv(dsnEnv, "PLOTHOLE_PG_ADMIN_DSN="+pgEnv.ResolvedAdminDSN())
+		} else {
+			run.Env = sanitizedChildEnv("")
+		}
+		buf := &syncBuffer{}
+		run.Stdout, run.Stderr = buf, buf
+		if o.Verbose {
+			run.Stderr = io.MultiWriter(buf, stderr)
+		}
+		return run, cancel, nil
+	}
+	runPlan := func(pl plan, kill time.Duration) (*results, error) {
+		run, cancel, err := newRun(pl, kill)
+		if err != nil {
+			return nil, err
+		}
+		defer cancel()
+		if err := run.Run(); err != nil {
+			keepWork = true
+			runOut := run.Stdout.(*syncBuffer).Bytes()
+			os.WriteFile(filepath.Join(work, "run.log"), runOut, 0o644)
+			return nil, fmt.Errorf("harness run failed (%v); log in %s/run.log:\n%s", err, work, tail(string(runOut), 30))
+		}
+		return loadResults(pl.Out)
 	}
 	workers := o.Workers
 	if workers <= 0 {
@@ -812,18 +928,38 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			maxRows[ct.T.Name] = 4
 		}
 	}
-	tablePKs := map[string][]string{}
+	for _, t := range parents {
+		maxRows[t] = 3
+	}
+	// a history gets a row with every step: with room for four rows no order gets past its fourth
+	for t := range maxRows {
+		if t != space.Root && a.P.onlyInserts(t) {
+			maxRows[t] = 12
+		}
+	}
+	tablePKs, tableFKs := map[string][]string{}, map[string]map[string]string{}
 	for _, tname := range schema.Order {
 		if tb := schema.Tables[tname]; tb != nil && !tb.View {
 			for _, pkc := range tb.PKCols() {
 				tablePKs[tname] = append(tablePKs[tname], pkc.Name)
+			}
+			for _, fk := range tb.FKs {
+				if len(fk.Cols) == 1 {
+					if tableFKs[tname] == nil {
+						tableFKs[tname] = map[string]string{}
+					}
+					tableFKs[tname][fk.Cols[0]] = fk.RefTable
+				}
 			}
 		}
 	}
 	pl := plan{
 		Engine:           engine,
 		TablePKs:         tablePKs,
+		TableFKs:         tableFKs,
 		DisableRacePrune: hasImplicitSideEffects(files),
+		Faults:           o.Faults,
+		Guards:           o.Guards,
 		MaxRows:          maxRows,
 		Schema:           files,
 		StateTables:      stateTables,
@@ -831,8 +967,6 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		RootTables:       map[string][]string{space.Root: focusTables[space.Root]},
 		LogTables:        o.LogTables,
 		NumericBuckets:   numBuckets,
-		Seeds:            seeds,
-		Actions:          actions,
 		Depth:            1,
 		MaxStates:        1 << 30,
 		ReachDepth:       o.Reach,
@@ -840,10 +974,9 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		RaceStates:       o.Race,
 		NoLegal:          o.NoLegal,
 		ClockBase:        now.Format(time.RFC3339),
-		ClockStepMS:      clockStepMS,
+		ClockStepMS:      clockStepDur.Milliseconds(),
 		ClockStepLabel:   clockStepLabel,
 		ClockMaxSteps:    clockMaxSteps,
-		ClockActionIdx:   clockActionIdx,
 		Workers:          workers,
 		TimeoutMS:        5000,
 		Out:              filepath.Join(work, "results.jsonl"),
@@ -882,64 +1015,195 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	for _, c := range covers {
 		pl.Covers = append(pl.Covers, planCover{Name: c.Name, SQL: c.SQL})
 	}
+	var learned []ReportArguments
+	if (o.Synthesize || o.ArgsOnly) && len(synths) > 0 {
+		budget := 5 * time.Minute
+		if o.Timeout > 0 {
+			budget = min(budget, o.Timeout*2/5)
+		}
+		y := &synthesizer{entries: synths, limit: o.ArgVariants, until: time.Now().Add(budget), keep: budget / 4, slow: engine == "postgres", log: func(f string, args ...any) {
+			if o.Verbose {
+				fmt.Fprintf(stderr, "plothole: "+f+"\n", args...)
+			}
+		}}
+		pp := pl
+		pp.Session, pp.Actions, pp.Seeds = true, nil, nil
+		for _, s := range seeds {
+			if s.Initial {
+				pp.Seeds = append(pp.Seeds, s)
+			}
+		}
+		pp.Covers, pp.NoLegal, pp.RaceStates, pp.ClockActionIdx = nil, true, 0, -1
+		pp.TimeoutMS = 1500
+		pp.Out = filepath.Join(work, "probe.jsonl")
+		sess, err := startSession(newRun, pp, budget+time.Minute)
+		if err != nil {
+			return nil, err
+		}
+		y.probe = sess.ask
+		err = y.run()
+		if cerr := sess.close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			// what was learned so far still stands; the check itself will show a broken harness
+			y.cut = "learning arguments stopped early: " + err.Error()
+			if o.ArgsOnly {
+				return nil, errors.New(y.cut)
+			}
+			for _, s := range synths {
+				s.choose(nil, o.ArgVariants)
+			}
+		}
+		if h.learnCut = y.cut; y.cut != "" {
+			h.ctxNotes = append(h.ctxNotes, y.cut)
+		}
+		actions = nil
+		for _, s := range synths {
+			actions = append(actions, s.actions()...)
+			learned = append(learned, s.report())
+		}
+	}
+	if o.ArgsOnly {
+		rep := &Report{SchemaVersion: ReportSchemaVersion, Arguments: learned, ContextNotes: h.ctxNotes}
+		if space.Fallback {
+			rep.ContextNotes = append(rep.ContextNotes, space.bootstrapNote())
+		}
+		rep.addUnwired(h)
+		return rep, nil
+	}
+	for i := range actions {
+		actions[i].Idempotent = isIdempotent(actions[i].Entry)
+	}
+	if len(seeds)*len(actions) > o.MaxRuns && len(actions) > 0 {
+		n := o.MaxRuns / len(actions)
+		if n < 1 {
+			n = 1
+		}
+		if n < len(fileSeeds) {
+			n = len(fileSeeds)
+		}
+		if n < len(seeds) {
+			seeds = seeds[:n] // file seeds are first and preserved; synthetic prefix stays stratified
+		}
+	}
+	clockActionIdx := -1
+	var clockStepMS int64
+	if clockStepDur > 0 && clockMaxSteps > 0 {
+		clockActionIdx = len(actions)
+		actions = append(actions, planAction{Entry: AdvanceClockEntry})
+		clockStepMS = clockStepDur.Milliseconds()
+		if clockStepMS <= 0 {
+			clockStepMS = 1
+		}
+	}
+	for _, l := range spec.Leaves {
+		if o.Only != "" || o.Guards {
+			break
+		}
+		p := planLeave{Name: l.Name, SQL: l.SQL, Tables: slices.Clone(l.Refs.Tables)}
+		// what makes a job move on is often a row of the job: its accepted offer
+		for _, tn := range schema.Order {
+			if t := schema.Tables[tn]; !slices.Contains(p.Tables, tn) && slices.ContainsFunc(t.FKs, func(fk *FK) bool { return slices.Contains(l.Refs.Tables, fk.RefTable) }) {
+				p.Tables = append(p.Tables, tn)
+			}
+		}
+		var writers []int
+		for i, act := range actions {
+			writes := slices.ContainsFunc(l.Refs.Tables, func(t string) bool { return slices.Contains(act.WriteTables, t) })
+			if writes {
+				writers = append(writers, i)
+			}
+			if len(l.By) == 0 && act.Lead && writes || slices.ContainsFunc(l.By, func(by string) bool { return namesEntry(by, act.Entry) }) {
+				p.Actions = append(p.Actions, i)
+			}
+		}
+		if len(p.Actions) == 0 && len(l.By) > 0 {
+			return nil, fmt.Errorf("leaves %q: no checked entrypoint is named %s", l.Name, strings.Join(l.By, ", "))
+		}
+		if len(p.Actions) == 0 { // no call is known to work: try what there is
+			p.Actions = writers
+		}
+		pl.Leaves = append(pl.Leaves, p)
+	}
+	pl.Seeds, pl.Actions, pl.ClockActionIdx, pl.ClockStepMS = seeds, actions, clockActionIdx, clockStepMS
 	if o.Timeout > 0 {
 		// the harness stops starting runs at the deadline and reports what it did; the
 		// process is killed only if it overruns that by a lot
-		pl.DeadlineMS = time.Now().Add(o.Timeout).UnixMilli()
-	}
-	pb, err := json.Marshal(pl)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(work, "plan.json"), pb, 0o644); err != nil {
-		return nil, err
+		pl.DeadlineMS = t0.Add(o.Timeout).UnixMilli()
 	}
 	if o.Verbose {
 		fmt.Fprintf(stderr, "generated harness in %s: %d wired entrypoints (%d unwired), %d actions, %d pre-states\n", work, len(h.entries), len(h.unwired), len(actions), len(seeds))
 	}
-	bin := filepath.Join(work, "plothole.test")
-	build := exec.Command("go", "test", "-c", "-tags", "plothole", "-vet=off", "-overlay", filepath.Join(work, "overlay.json"), "-o", bin, "./zzplothole/run")
-	build.Dir = a.P.Dir
-	if out, err := build.CombinedOutput(); err != nil {
-		keepWork = true
-		return nil, fmt.Errorf("harness build failed (kept in %s):\n%s", work, out)
-	}
 	tb := time.Now()
-	ctx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stopSig()
+	kill := time.Duration(0)
 	if o.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, o.Timeout+5*time.Minute)
-		defer cancel()
+		kill = o.Timeout + 5*time.Minute
 	}
-	run := exec.CommandContext(ctx, bin, "-test.run", "^TestPlothole$", "-test.v", "-test.timeout", "0")
-	run.Dir = work
-	if engine == "postgres" {
-		run.Env = sanitizedChildEnv(dsnEnv, "PLOTHOLE_PG_ADMIN_DSN="+pgEnv.ResolvedAdminDSN())
-	} else {
-		run.Env = sanitizedChildEnv("")
-	}
-	var runBuf syncBuffer
-	run.Stdout = &runBuf
-	run.Stderr = &runBuf
-	if o.Verbose {
-		run.Stderr = io.MultiWriter(&runBuf, stderr)
-	}
-	err = run.Run()
-	runOut := runBuf.Bytes()
-	if err != nil {
-		keepWork = true
-		os.WriteFile(filepath.Join(work, "run.log"), runOut, 0o644)
-		return nil, fmt.Errorf("harness run failed (%v); log in %s/run.log:\n%s", err, work, tail(string(runOut), 30))
-	}
-	res, err := loadResults(pl.Out)
+	res, err := runPlan(pl, kill)
 	if err != nil {
 		return nil, err
 	}
+	if o.Guards {
+		rep := &Report{SchemaVersion: ReportSchemaVersion, ContextNotes: h.ctxNotes, Entrypoints: len(h.entries)}
+		rep.Guards = res.reportGuards(h.guards, a.P.Queries, actions, focusColumns(space), a)
+		if res.partial {
+			rep.ContextNotes = append(rep.ContextNotes, "the time budget ran out: more time trips more rules (-timeout)")
+		}
+		return rep, nil
+	}
 	rep := buildReportWithCovers(invs, covers, space, seeds, actions, h, res, time.Since(t0), time.Since(tb), o.Policy)
 	rep.RaceStats.IntraTx = pl.IntraTxRaces
+	rep.addLeaves(spec.Leaves, res, actions, focusColumns(space), o.Policy)
+	rep.Arguments = learned
+	if space.Fallback {
+		rep.ContextNotes = append(rep.ContextNotes, space.bootstrapNote())
+	}
 	rep.Warnings = append(rep.Warnings, validateOptsAgainstSchema(schema, a.Entries, o)...)
 	return rep, nil
+}
+
+func expandSpecViews(s *Schema, invs []*Invariant, covers []*Cover, leaves []*Leave) {
+	for _, inv := range invs {
+		s.resolveBare(inv.Refs)
+		s.expandViews(inv.Refs)
+	}
+	for _, c := range covers {
+		s.resolveBare(c.Refs)
+		s.expandViews(c.Refs)
+	}
+	for _, l := range leaves {
+		s.resolveBare(l.Refs)
+		s.expandViews(l.Refs)
+	}
+}
+
+// trackParents adds to the abstract state how many rows the tables referenced by the tracked ones
+// have, when a checked entrypoint creates them: a booking needs a staff member first, and a state
+// where one exists is a different state even if no invariant mentions staff.
+func trackParents(s *Schema, stateTables map[string][]string, inserted map[string]bool) []string {
+	var out, queue []string
+	for t := range stateTables {
+		queue = append(queue, t)
+	}
+	sort.Strings(queue)
+	for len(queue) > 0 {
+		t := s.Tables[queue[0]]
+		queue = queue[1:]
+		if t == nil {
+			continue
+		}
+		for _, fk := range t.FKs {
+			rt := s.Tables[fk.RefTable]
+			if rt == nil || stateTables[rt.Name] != nil || !inserted[rt.Name] || len(rt.PKCols()) == 0 {
+				continue
+			}
+			stateTables[rt.Name] = []string{"set:" + rt.PKCols()[0].Name}
+			out = append(out, rt.Name)
+			queue = append(queue, rt.Name)
+		}
+	}
+	return out
 }
 
 func buildStateTables(space *SeedSpace, colValues map[string][]string) (map[string]bool, map[string][]string, map[string][]string) {
@@ -1125,7 +1389,8 @@ func InspectSeedsWithOpts(w io.Writer, a *Analysis, o CheckOpts) error {
 			return err
 		}
 		defer pgEnv.Cleanup()
-		g := &SeedGen{S: s, Invs: invs, Dialect: "postgres", Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 20000, Inserts: a.P.inserts(), ColumnValues: colValues}
+		expandSpecViews(s, invs, nil, nil)
+		g := &SeedGen{S: s, Invs: invs, Dialect: "postgres", Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 20000, Inserts: a.P.inserts(), ColumnValues: colValues, Inserted: insertedBy(a.Entries)}
 		if o.OnlySeedFiles {
 			sp, err = g.Space()
 			if err != nil {
@@ -1137,7 +1402,7 @@ func InspectSeedsWithOpts(w io.Writer, a *Analysis, o CheckOpts) error {
 				return err
 			}
 			defer closeDB()
-			seeds, sp, err = g.Generate(db)
+			seeds, sp, err = g.Initials(db)
 			if err != nil {
 				return err
 			}
@@ -1148,14 +1413,14 @@ func InspectSeedsWithOpts(w io.Writer, a *Analysis, o CheckOpts) error {
 			return err
 		}
 		defer db.Close()
-		g := &SeedGen{S: s, Invs: invs, Dialect: "sqlite", Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 2000000, Inserts: a.P.inserts(), ColumnValues: colValues}
+		g := &SeedGen{S: s, Invs: invs, Dialect: "sqlite", Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 2000000, Inserts: a.P.inserts(), ColumnValues: colValues, Inserted: insertedBy(a.Entries)}
 		if o.OnlySeedFiles {
 			sp, err = g.Space()
 			if err != nil {
 				return err
 			}
 		} else {
-			seeds, sp, err = g.Generate(db)
+			seeds, sp, err = g.Initials(db)
 			if err != nil {
 				return err
 			}
@@ -1175,12 +1440,27 @@ func InspectSeedsWithOpts(w io.Writer, a *Analysis, o CheckOpts) error {
 		fmt.Fprintf(w, "  %-22s parent=%-12s depth=%d vars=%v tuples=%d\n", ct.T.Name, ct.Parent, ct.Depth, vs, len(ct.Tuples))
 	}
 	fmt.Fprintf(w, "candidates %d legal %d kept %d initial %d truncated %v sampled %v in %s\n", sp.Candidates, sp.Legal, sp.Kept, sp.Initial, sp.Truncated, sp.Sampled, time.Since(t0).Round(time.Millisecond))
+	if sp.Fallback {
+		fmt.Fprintln(w, sp.bootstrapNote())
+	}
 	if len(seeds) > 0 && os.Getenv("PLOTHOLE_SHOW") != "" {
 		for _, st := range seeds[len(seeds)/2].Stmts {
 			fmt.Fprintln(w, "   ", st)
 		}
 	}
 	return nil
+}
+
+func insertedBy(entries []*Entry) map[string]bool {
+	out := map[string]bool{}
+	for _, e := range entries {
+		for _, w := range e.Writes {
+			if w.DML.Kind == "INSERT" {
+				out[w.DML.Table] = true
+			}
+		}
+	}
+	return out
 }
 
 var (
@@ -1197,6 +1477,21 @@ func hasImplicitSideEffects(schemaFiles []string) bool {
 		}
 	}
 	return false
+}
+
+// onlyInserts reports whether the queries add rows to table and never change or remove one.
+func (p *Project) onlyInserts(table string) bool {
+	found := false
+	for _, q := range p.Queries {
+		if q.DML == nil || !strings.EqualFold(q.DML.Table, table) {
+			continue
+		}
+		if q.DML.Kind != "INSERT" || q.DML.Upsert {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 func (p *Project) inserts() []*DML {

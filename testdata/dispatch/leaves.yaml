@@ -1,0 +1,6 @@
+version: 1
+module: .
+invariants: leaves.sql
+search: { reach_depth: 10, reach_states: 600, race_states: 0, faults: false }
+checks: { idempotency: ["Service"] }
+policy: { fail_on: [reachable] }

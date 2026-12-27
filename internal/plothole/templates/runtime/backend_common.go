@@ -9,7 +9,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	zzplothole "__PLOTHOLE_MODULE__/zzplothole"
@@ -60,16 +62,37 @@ type plotholeCallOutcome struct {
 	err      string
 	infraErr string
 	panicMsg string
+	fired    []string
+}
+
+// plotholePanicSite names the line of the code under check that panicked; call it while recovering.
+func plotholePanicSite() string {
+	pc := make([]uintptr, 64)
+	frames := runtime.CallersFrames(pc[:runtime.Callers(3, pc)])
+	for {
+		f, more := frames.Next()
+		if !strings.HasPrefix(f.Function, "runtime.") && !strings.Contains(f.File, "/pkg/mod/") && !strings.Contains(f.File, "/src/") && !strings.Contains(f.Function, "zzplothole") {
+			parts := strings.Split(f.File, "/")
+			return fmt.Sprintf(" (at %s:%d)", strings.Join(parts[max(0, len(parts)-3):], "/"), f.Line)
+		}
+		if !more {
+			return ""
+		}
+	}
 }
 
 // plotholeInvokeEntry executes a registered entrypoint under a per-call timeout with panic recovery.
 func plotholeInvokeEntry(baseCtx context.Context, timeoutMS int, entry string, db *sql.DB, pg any, args []json.RawMessage) (res plotholeCallOutcome) {
 	ctx, cancel := context.WithTimeout(baseCtx, time.Duration(timeoutMS)*time.Millisecond)
 	defer cancel()
-	func() {
+	call := func() {
 		defer func() {
 			if p := recover(); p != nil {
-				res.panicMsg = fmt.Sprint(p)
+				res.panicMsg = fmt.Sprint(p) + plotholePanicSite()
+				zzplothole.Refused.Range(func(name, err any) bool {
+					res.panicMsg += fmt.Sprintf(" (%s refused to build: %s)", name, err)
+					return false
+				})
 			}
 		}()
 		fn := zzplothole.Entries[entry]
@@ -80,7 +103,12 @@ func plotholeInvokeEntry(baseCtx context.Context, timeoutMS int, entry string, d
 		if err := fn(ctx, db, pg, args); err != nil {
 			res.err = err.Error()
 		}
-	}()
+	}
+	if zzplothole.Tracking.Load() {
+		res.fired = zzplothole.Track(call)
+	} else {
+		call()
+	}
 	// a call that ran into the per-call deadline did not complete (e.g. a worker loop that only
 	// stops on ctx.Done() and returns nil): record it as a failure, not as a completed run
 	if ctx.Err() == context.DeadlineExceeded && res.panicMsg == "" && res.infraErr == "" {
@@ -140,4 +168,34 @@ func plotholeInvokeSeed(baseCtx context.Context, timeoutMS int, fn zzplothole.Se
 		errStr = plotholeTimeoutErr(timeoutMS, "")
 	}
 	return errStr
+}
+
+var plotholeStmts sync.Map // SQL text -> plotholeStmtInfo: the same few hundred texts come back all the time
+
+type plotholeStmtInfo struct {
+	kind, label string
+	mayWrite    bool
+	single      bool     // one statement
+	writes      []string // known tables it names after INSERT INTO, UPDATE or DELETE FROM
+}
+
+func plotholeStmt(q string, isPG bool) plotholeStmtInfo {
+	if v, ok := plotholeStmts.Load(q); ok {
+		return v.(plotholeStmtInfo)
+	}
+	var in plotholeStmtInfo
+	in.kind, in.label, in.mayWrite = plotholeStmtKind(q, isPG)
+	multi, _ := plotholeScanSQL(q, isPG)
+	in.single = !multi && (in.kind == "read" || in.kind == "write")
+	if in.kind == "write" {
+		for _, m := range plotholeWriteRe.FindAllStringSubmatch(q, -1) {
+			if t := strings.ToLower(m[1]); plotholeKnown[t] {
+				in.writes = append(in.writes, t)
+			}
+		}
+	}
+	if len(q) < 1<<16 {
+		plotholeStmts.Store(q, in)
+	}
+	return in
 }

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -535,7 +536,7 @@ func TestSeedGenUUIDCompositePKAndColumnValues(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, st := range sd.Stmts {
-			if strings.Contains(st, "00000000-0000-4000-8000-000000000001") {
+			if regexp.MustCompile(`00000000-\d{4}-4000-8000-000000000001`).MatchString(st) {
 				sawUUID = true
 			}
 			if strings.Contains(st, "'pro'") {
@@ -1189,7 +1190,7 @@ func (s *Service) Run(ctx context.Context, id int64) error { return s.st.Do(ctx,
 		t.Fatalf("Analyze: %v", err)
 	}
 	work := t.TempDir()
-	h, err := a.generate(work, a.Entries, "sqlite")
+	h, err := a.generate(work, a.Entries, "sqlite", false)
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -1274,7 +1275,7 @@ func TestConfigPhase4Checks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig(def): %v", err)
 	}
-	wantFailOn := []string{"reachable", "race", "partial", "idempotency"}
+	wantFailOn := []string{"reachable", "race", "partial", "idempotency", "fault"}
 	if !reflect.DeepEqual(defCfg.Policy.FailOn, wantFailOn) {
 		t.Fatalf("default FailOn = %v, want %v", defCfg.Policy.FailOn, wantFailOn)
 	}
@@ -1439,7 +1440,7 @@ func TestCodegenWiresClockToContext(t *testing.T) {
 		t.Fatalf("Analyze: %v", err)
 	}
 	work := t.TempDir()
-	h, err := a.generate(work, a.Entries, "sqlite")
+	h, err := a.generate(work, a.Entries, "sqlite", false)
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -1556,7 +1557,7 @@ func (s *Service) Close(ctx context.Context, id int64) error {
 	if !found.WritesTable("item") {
 		t.Fatalf("expected svc.Service.Close to write table item, writes=%v", found.Writes)
 	}
-	h, err := a.generate(t.TempDir(), []*Entry{found}, "sqlite")
+	h, err := a.generate(t.TempDir(), []*Entry{found}, "sqlite", false)
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -1648,7 +1649,7 @@ func Expire(ctx context.Context, conn *sql.DB, now time.Time) (int, error) {
 	if !found.WritesTable("policy") {
 		t.Fatalf("expected jobs.Expire to write policy")
 	}
-	h, err := a.generate(t.TempDir(), []*Entry{found}, "sqlite")
+	h, err := a.generate(t.TempDir(), []*Entry{found}, "sqlite", false)
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -1796,7 +1797,7 @@ func (s *Store) ExpireTx(ctx context.Context, id int64, reason string) error {
 	if !slices.Contains(consts, "reasonManual") || slices.Contains(consts, "markExpired") {
 		t.Fatalf("consts = %v, want the hand-written reasonManual and not the generated markExpired", consts)
 	}
-	h, err := a.generate(t.TempDir(), []*Entry{found}, "sqlite")
+	h, err := a.generate(t.TempDir(), []*Entry{found}, "sqlite", false)
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -1915,7 +1916,7 @@ func TestHarnessCommonSQLAndOverlap(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module commontest\n\ngo 1.27\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"types.go", "sqlutil.go"} {
+	for _, name := range []string{"types.go", "sqlutil.go", "content.go"} {
 		src, err := renderTemplateFile("templates/runtime/"+name, "")
 		if err != nil {
 			t.Fatal(err)
@@ -1995,7 +1996,62 @@ func TestCommonRuntimeHelpers(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "common_test.go"), []byte(testSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("go", "test", "-v", "-run", "^TestCommonRuntimeHelpers$", ".")
+	cmp := `package run
+
+import "testing"
+
+func TestCompare(t *testing.T) {
+	c := plotholeCompare{
+		pks: map[string][]string{"task": {"id"}, "event": {"id"}, "outbox": {"id"}, "worker": {"id"}},
+		fks: map[string]map[string]string{"event": {"task_id": "task", "worker": "worker", "worker_id": "worker"}},
+	}
+	row := func(table string, kv ...string) plotholeRowData {
+		r := plotholeRowData{table: table}
+		for i := 0; i < len(kv); i += 2 {
+			r.cols, r.vals = append(r.cols, kv[i]), append(r.vals, kv[i+1])
+		}
+		return r
+	}
+	made := func(id, worker, payload, qty string) plotholeDelta {
+		return plotholeDelta{add: []plotholeRowData{
+			row("task", "id", id, "qty", qty),
+			row("event", "id", id, "task_id", id, "worker_id", worker),
+			row("outbox", "id", id, "payload", payload),
+		}}
+	}
+	usual := made("2", "1", "{\"task\":2,\"n\":5}", "2")
+	for _, tc := range []struct {
+		name string
+		d    plotholeDelta
+		want bool
+	}{
+		{"identical", made("2", "1", "{\"task\":2,\"n\":5}", "2"), true},
+		{"the sequence moved on", made("3", "1", "{\"task\":3,\"n\":5}", "2"), true},
+		{"another worker", made("2", "2", "{\"task\":2,\"n\":5}", "2"), false},
+		{"another number in the text", made("3", "1", "{\"task\":3,\"n\":6}", "2"), false},
+		{"another quantity, equal to the new id", made("3", "1", "{\"task\":3,\"n\":5}", "3"), false},
+	} {
+		if got := c.same(usual, tc.d); got != tc.want {
+			t.Errorf("%s: same = %v", tc.name, got)
+		}
+	}
+	half := plotholeDelta{add: []plotholeRowData{row("task", "id", "2", "qty", "2"), row("log", "text", "failed")}}
+	if !c.shares(half, usual) {
+		t.Error("the task that stayed is part of the usual work")
+	}
+	if c.shares(plotholeDelta{add: []plotholeRowData{row("log", "text", "failed")}}, usual) {
+		t.Error("a log line is not part of the usual work")
+	}
+	gone := plotholeDelta{del: []plotholeRowData{row("task", "id", "1", "qty", "2")}}
+	if l := c.lacks(gone, plotholeDelta{}, &plotholePlan{}); len(l) != 1 || l[0] != "the removal of task(id=1 qty=2)" {
+		t.Errorf("lacks = %q", l)
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "compare_test.go"), []byte(cmp), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("go", "test", "-v", ".")
 	cmd.Dir = dir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("common runtime template test failed: %v\n%s", err, out)
@@ -2077,7 +2133,7 @@ func TestAnalyzeAndCodegenHTTPHandlers(t *testing.T) {
 	if upd.HTTP.BodyType == nil {
 		t.Fatalf("expected anonymous JSON body struct to be inferred for updateContacts through decode()")
 	}
-	h, err := a.generate(t.TempDir(), a.Entries, "sqlite")
+	h, err := a.generate(t.TempDir(), a.Entries, "sqlite", false)
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}

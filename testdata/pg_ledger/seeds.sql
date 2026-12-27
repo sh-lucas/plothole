@@ -1,0 +1,10 @@
+-- name: funded
+BEGIN;
+INSERT INTO account (id, owner, kind, currency) VALUES
+  ('10000000-0000-4000-8000-000000000001', 'bank', 'system', 'USD'),
+  ('10000000-0000-4000-8000-000000000002', 'alice', 'user', 'USD');
+INSERT INTO journal (id, memo) VALUES ('30000000-0000-4000-8000-000000000001', 'deposit');
+INSERT INTO posting (journal_id, account_id, side, amount) VALUES
+  ('30000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', 'debit', 500),
+  ('30000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000002', 'credit', 500);
+COMMIT;

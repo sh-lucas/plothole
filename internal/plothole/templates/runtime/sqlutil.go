@@ -101,6 +101,20 @@ var plotholePGPureTokens = map[string]bool{
 	"BIT": true, "TIMESTAMP": true, "TIMESTAMPTZ": true, "TIME": true, "INTERVAL": true,
 }
 
+// plotholeTxControl reports a bare BEGIN/COMMIT-like statement. Seed files are loaded in one
+// transaction, so the ones a dump tool wrote around the inserts are dropped.
+func plotholeTxControl(stmt string) bool {
+	s, _ := plotholeSkipLeadingComments(stmt, true)
+	word, rest, _ := strings.Cut(strings.ToUpper(strings.TrimRight(strings.TrimSpace(s), "; \n\t")), " ")
+	switch word {
+	case "BEGIN", "COMMIT", "END":
+		return rest == "" || strings.HasPrefix(rest, "TRANSACTION") || strings.HasPrefix(rest, "WORK") || strings.HasPrefix(rest, "IMMEDIATE")
+	case "START":
+		return strings.HasPrefix(rest, "TRANSACTION")
+	}
+	return false
+}
+
 func plotholeIsIdentStart(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
 }
@@ -543,11 +557,16 @@ func plotholeResolveJSON(raw json.RawMessage, nowStr string, fetch func(tab, col
 	walk = func(x any) any {
 		switch t := x.(type) {
 		case map[string]any:
+			var plus int64 // "add": seconds for $now, units for a numeric $id
+			if n, okN := t["add"].(json.Number); okN {
+				plus, _ = n.Int64()
+			}
 			if _, isNow := t["$now"]; isNow {
-				if nowStr != "" {
-					return nowStr
+				base := time.Now().UTC().Truncate(time.Second)
+				if parsed, err := time.Parse(time.RFC3339, nowStr); err == nil {
+					base = parsed
 				}
-				return time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
+				return base.Add(time.Duration(plus) * time.Second).Format(time.RFC3339)
 			}
 			if tab, isID := t["$id"].(string); isID {
 				var idx int64
@@ -565,15 +584,15 @@ func plotholeResolveJSON(raw json.RawMessage, nowStr string, fetch func(tab, col
 				}
 				switch rv := vals[idx].(type) {
 				case int64:
-					return json.Number(fmt.Sprint(rv))
+					return json.Number(fmt.Sprint(rv + plus))
 				case int32:
-					return json.Number(fmt.Sprint(rv))
+					return json.Number(fmt.Sprint(int64(rv) + plus))
 				case int16:
-					return json.Number(fmt.Sprint(rv))
+					return json.Number(fmt.Sprint(int64(rv) + plus))
 				case uint32:
-					return json.Number(fmt.Sprint(rv))
+					return json.Number(fmt.Sprint(int64(rv) + plus))
 				case float64:
-					return json.Number(fmt.Sprint(rv))
+					return json.Number(fmt.Sprint(rv + float64(plus)))
 				case [16]byte:
 					return plotholeFormatVal(rv)
 				case string:
@@ -604,13 +623,49 @@ func plotholeResolveJSON(raw json.RawMessage, nowStr string, fetch func(tab, col
 	return b, ok
 }
 
+// plotholeMissingRefs lists the $id references of args that no row answers, as table.column.index.
+func plotholeMissingRefs(rawArgs []json.RawMessage, fetch func(tab, col string) []any) []string {
+	var out []string
+	var walk func(any)
+	walk = func(x any) {
+		switch t := x.(type) {
+		case map[string]any:
+			if t["$id"] != nil {
+				one, _ := json.Marshal(t)
+				if _, ok := plotholeResolveJSON(one, "", fetch); !ok {
+					out = append(out, fmt.Sprintf("%v.%v.%v", t["$id"], t["col"], t["i"]))
+				}
+				return
+			}
+			for _, e := range t {
+				walk(e)
+			}
+		case []any:
+			for _, e := range t {
+				walk(e)
+			}
+		}
+	}
+	for _, raw := range rawArgs {
+		var v any
+		dec := json.NewDecoder(strings.NewReader(string(raw)))
+		dec.UseNumber()
+		if dec.Decode(&v) == nil {
+			walk(v)
+		}
+	}
+	return out
+}
+
+// plotholeResolveArgs resolves an action's arguments; when a reference has no row it returns
+// ok=false and which ones.
 func plotholeResolveArgs(rawArgs []json.RawMessage, nowStr string, fetch func(tab, col string) []any) ([]json.RawMessage, string, bool) {
 	args := make([]json.RawMessage, len(rawArgs))
 	argStr := make([]string, len(rawArgs))
 	for i, a := range rawArgs {
 		r, ok := plotholeResolveJSON(a, nowStr, fetch)
 		if !ok {
-			return nil, "", false
+			return nil, strings.Join(plotholeMissingRefs(rawArgs, fetch), " "), false
 		}
 		args[i] = r
 		argStr[i] = string(r)

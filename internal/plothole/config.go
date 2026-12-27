@@ -74,6 +74,8 @@ type SearchCfg struct {
 	MaxRuns     *int   `yaml:"max_runs"`
 	ArgVariants *int   `yaml:"arg_variants"`
 	RaceStates  *int   `yaml:"race_states"`
+	Synthesize  *bool  `yaml:"synthesize"`
+	Faults      *bool  `yaml:"faults"`
 	NoLegal     bool   `yaml:"no_legal"`
 	Workers     int    `yaml:"workers"`
 	Timeout     string `yaml:"timeout"`
@@ -324,13 +326,13 @@ func (c *Config) applyDefaultsAndValidate() error {
 	}
 
 	if c.Policy.FailOn == nil {
-		c.Policy.FailOn = []string{"reachable", "race", "partial", "idempotency"}
+		c.Policy.FailOn = []string{"reachable", "race", "partial", "idempotency", "fault"}
 	}
-	validFailOn := map[string]bool{"reachable": true, "race": true, "legal": true, "partial": true, "idempotency": true, "weak": true, "uncovered": true}
+	validFailOn := map[string]bool{"reachable": true, "race": true, "legal": true, "partial": true, "idempotency": true, "fault": true, "stuck": true, "weak": true, "uncovered": true}
 	for i, f := range c.Policy.FailOn {
 		f = strings.ToLower(strings.TrimSpace(f))
 		if !validFailOn[f] {
-			return fmt.Errorf("policy.fail_on: invalid value %q (valid: reachable, race, legal, partial, idempotency, weak, uncovered)", f)
+			return fmt.Errorf("policy.fail_on: invalid value %q (valid: reachable, race, legal, partial, idempotency, fault, stuck, weak, uncovered)", f)
 		}
 		c.Policy.FailOn[i] = f
 	}
@@ -473,6 +475,8 @@ func (c *Config) CheckOpts() CheckOpts {
 		Entries:        c.Entries.Include,
 		EntriesExclude: c.Entries.Exclude,
 		NoLegal:        c.Search.NoLegal,
+		Synthesize:     c.Search.Synthesize == nil || *c.Search.Synthesize,
+		Faults:         c.Search.Faults == nil || *c.Search.Faults,
 		ArgVariants:    *c.Search.ArgVariants,
 		Checks:         c.Checks,
 		Policy:         c.Policy,
@@ -510,6 +514,7 @@ policy:
     - race
     - partial
     - idempotency
+    - fault
   ignore: []
 
 output:

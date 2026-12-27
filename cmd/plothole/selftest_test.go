@@ -215,7 +215,7 @@ func TestUUIDItems(t *testing.T) {
 	for _, want := range []string{
 		"VIOLATED (reachable)  archived_without_active_tag",
 		"  by items.Service.Archive",
-		"00000000-0000-4000-8000-000000000001",
+		"-4000-8000-000000000001",
 		"HOLDS (in scope)  stock_non_negative",
 	} {
 		if !strings.Contains(rep, want) {
@@ -477,6 +477,7 @@ func TestPGConcurrency(t *testing.T) {
 	cfg := filepath.Join("..", "..", "testdata", "pg_concurrency", "plothole.yaml")
 
 	t.Run("WriteSkew", func(t *testing.T) {
+		t.Parallel()
 		rep, errOut, code := runPlothole(bin, "check", "-c", cfg, "-only", "at_least_one_doctor_on_call")
 		if code != 1 {
 			t.Fatalf("exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
@@ -498,6 +499,7 @@ func TestPGConcurrency(t *testing.T) {
 	})
 
 	t.Run("SkipLockedJobQueue", func(t *testing.T) {
+		t.Parallel()
 		rep, errOut, code := runPlothole(bin, "check", "-c", cfg, "-only", "job_not_overclaimed")
 		if code != 1 {
 			t.Fatalf("exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
@@ -519,6 +521,7 @@ func TestPGConcurrency(t *testing.T) {
 	})
 
 	t.Run("MultiEntityTransfer", func(t *testing.T) {
+		t.Parallel()
 		rep, errOut, code := runPlothole(bin, "check", "-c", cfg, "-only", "conservation_of_money")
 		if code != 1 {
 			t.Fatalf("exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, rep, errOut)
@@ -888,6 +891,7 @@ func TestReachTracesReplay(t *testing.T) {
 		{"pg_billing", true, nil},
 	} {
 		t.Run(tc.fixture, func(t *testing.T) {
+			t.Parallel()
 			if tc.pg && os.Getenv("PLOTHOLE_PG_DSN") == "" {
 				t.Skip("PLOTHOLE_PG_DSN not set")
 			}

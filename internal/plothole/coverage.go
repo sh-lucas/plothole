@@ -3,6 +3,7 @@ package plothole
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -24,6 +25,8 @@ type ReportHold struct {
 	ZeroCoverageEntries []string `json:"zero_coverage_entries,omitempty"`
 	UnwiredEntries      []string `json:"unwired_entries,omitempty"`
 	UncoveredCovers     []string `json:"uncovered_covers,omitempty"`
+	// StandIns lists writers that ran with a generated zero-value stub in place of a dependency
+	StandIns []string `json:"stand_ins,omitempty"`
 }
 
 // ReportCover is the outcome of a `-- cover:` reachability milestone query.
@@ -57,12 +60,14 @@ type entryRunStats struct {
 	reachOK      map[string]int
 	reachAll     map[string]int
 	okWrote      map[string]int
+	okBroken     map[string]map[string]int // entry -> invariant -> reachOK runs from states that already broke it
 	idemTimeouts map[string]int
 }
 
 func collectEntryRunStats(actions []planAction, stats map[int]map[string]any) entryRunStats {
 	es := entryRunStats{
 		okRuns:       map[string]int{},
+		okBroken:     map[string]map[string]int{},
 		allRuns:      map[string]int{},
 		reachOK:      map[string]int{},
 		reachAll:     map[string]int{},
@@ -78,6 +83,16 @@ func collectEntryRunStats(actions []planAction, stats map[int]map[string]any) en
 		es.reachOK[e] += num(st, "reach_ok")
 		es.reachAll[e] += num(st, "reach_runs")
 		es.okWrote[e] += num(st, "ok_wrote")
+		if m, ok := st["ok_broken"].(map[string]any); ok {
+			if es.okBroken[e] == nil {
+				es.okBroken[e] = map[string]int{}
+			}
+			for inv, n := range m {
+				if f, ok := n.(float64); ok {
+					es.okBroken[e][inv] += int(f)
+				}
+			}
+		}
 		es.idemTimeouts[e] += num(st, "idem_timeouts")
 		bad := sumStatMap(st, "errs") + sumStatMap(st, "infra_errs")
 		es.okRuns[e] += num(st, "runs") - bad
@@ -174,11 +189,26 @@ func evaluateHold(inv *Invariant, covers []*Cover, rcByName map[string]ReportCov
 		UnwiredEntries:      append([]string(nil), unwiredKeys...),
 	}
 	reads := invariantReadTables(inv)
+	broken := 0
 	for _, e := range h.entries {
 		if !entryWritesAny(e, reads) {
 			continue
 		}
 		hd.WriterEntries++
+		var stubs []string
+		for _, s := range uniqueStrings(h.standIns[e.Key]) {
+			if name, isNil := strings.CutPrefix(s, "nil "); isNil {
+				hd.Reasons = append(hd.Reasons, e.Key+" ran with "+name+" left nil")
+			} else {
+				stubs = append(stubs, s)
+			}
+		}
+		if len(stubs) > 0 {
+			hd.StandIns = append(hd.StandIns, e.Key+" with "+strings.Join(stubs, ", "))
+		}
+		if n := es.reachOK[e.Key]; n > 0 && es.okBroken[e.Key][inv.Name] >= n {
+			broken++
+		}
 		switch {
 		case es.reachOK[e.Key] > 0:
 			hd.ReachableEntries++
@@ -196,6 +226,9 @@ func evaluateHold(inv *Invariant, covers []*Cover, rcByName map[string]ReportCov
 	if n := len(hd.LegalOnlyEntries); n > 0 {
 		hd.Reasons = append(hd.Reasons, fmt.Sprintf("%d of %d entrypoints writing its tables wrote only from synthetic pre-states, never from a reachable one", n, hd.WriterEntries))
 	}
+	if broken > 0 {
+		hd.Reasons = append(hd.Reasons, fmt.Sprintf("%d of %d entrypoints writing its tables only ran from states that already broke it: start from a seed that satisfies it", broken, hd.WriterEntries))
+	}
 	unwiredW := 0
 	for _, e := range h.unwiredEntries {
 		if entryWritesAny(e, reads) {
@@ -211,6 +244,9 @@ func evaluateHold(inv *Invariant, covers []*Cover, rcByName map[string]ReportCov
 	if partial {
 		hd.Reasons = append(hd.Reasons, "the run stopped at its time budget")
 	}
+	if h.learnCut != "" {
+		hd.Reasons = append(hd.Reasons, h.learnCut)
+	}
 	for _, c := range covers {
 		rc := rcByName[c.Name]
 		if rc.Ignored || rc.Covered {
@@ -224,6 +260,9 @@ func evaluateHold(inv *Invariant, covers []*Cover, rcByName map[string]ReportCov
 			}
 			hd.UncoveredCovers = append(hd.UncoveredCovers, c.Name)
 		}
+	}
+	if hd.WriterEntries == 0 {
+		hd.Reasons = append(hd.Reasons, "no checked entrypoint writes its tables")
 	}
 	hd.Strength = "strong"
 	if len(hd.Reasons) > 0 {
@@ -293,10 +332,16 @@ func topEntryFailure(entry string, actions []planAction, stats map[int]map[strin
 }
 
 func formatHoldsText(w io.Writer, holds []ReportHold) {
+	standIns := func(hd ReportHold) {
+		if len(hd.StandIns) > 0 {
+			fmt.Fprintf(w, "    behind stubs that answer with zero values: %s\n", strings.Join(hd.StandIns, "; "))
+		}
+	}
 	for _, hd := range holds {
 		if hd.Strength != "weak" {
 			fmt.Fprintf(w, "HOLDS (in scope)  %s — all %d entrypoints writing its tables completed with writes from reachable states, none broke it\n",
 				hd.Invariant, hd.WriterEntries)
+			standIns(hd)
 			continue
 		}
 		if hd.ReachableEntries < hd.WriterEntries {
@@ -315,6 +360,7 @@ func formatHoldsText(w io.Writer, holds []ReportHold) {
 		if len(hd.LegalOnlyEntries) > 0 {
 			fmt.Fprintf(w, "    wrote only from synthetic pre-states: %s\n", strings.Join(hd.LegalOnlyEntries, ", "))
 		}
+		standIns(hd)
 	}
 	fmt.Fprintln(w)
 }
@@ -357,6 +403,19 @@ func formatCoversText(w io.Writer, covers []ReportCover) {
 	fmt.Fprintln(w)
 }
 
+func uniqueStrings(in []string) []string {
+	in = append([]string(nil), in...)
+	sort.Strings(in)
+	return slices.Compact(in)
+}
+
+func clip(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return s
+}
+
 func formatCoverageText(w io.Writer, r *Report) {
 	fmt.Fprintln(w, "COVERAGE")
 	for _, c := range r.Coverage {
@@ -370,7 +429,7 @@ func formatCoverageText(w io.Writer, r *Report) {
 		}
 		line := fmt.Sprintf("  %-48s %s runs completed (%d with writes from reachable states)", c.Entry, pct, c.ReachableOkRuns)
 		if c.CompletedPct < 100 && c.TopFailureCount > 0 {
-			line += fmt.Sprintf("; top failure (%d): %s", c.TopFailureCount, c.TopFailure)
+			line += fmt.Sprintf("; top failure (%d): %s", c.TopFailureCount, clip(c.TopFailure, 160))
 		}
 		fmt.Fprintln(w, line)
 	}
