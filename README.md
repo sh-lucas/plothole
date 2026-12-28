@@ -73,6 +73,34 @@ Requires Go 1.27+ (matching `go.mod`).
 go install github.com/sh-lucas/plothole/cmd/plothole@latest
 ```
 
+## GitHub Action
+
+Runs `plothole check` on your module, writes the findings to the job summary and fails the job as `policy.fail_on` says:
+
+```yaml
+jobs:
+  plothole:
+    runs-on: ubuntu-latest
+    services: # PostgreSQL modules only
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_PASSWORD: plothole }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 10
+    env:
+      PLOTHOLE_PG_DSN: postgres://postgres:plothole@localhost:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - uses: sh-lucas/plothole@main # or a commit
+        with:
+          config: plothole.yaml # default
+          args: -timeout 5m     # optional flags of check
+```
+
+The action builds plothole with your module's Go version, or downloads the one plothole needs if yours is older. There is no Docker image: plothole compiles your code, so an image would have to carry the Go toolchain and reach your module cache and private modules.
+
 ## Quickstart & CLI
 
 Initialize a starter `plothole.yaml` (and `invariants.sql` stub if missing) in a Go + `sqlc` module:
@@ -102,8 +130,9 @@ plothole guards -c plothole.yaml
 # Run invariant, race, failure, idempotency, and clock checks against real module code
 plothole check -c plothole.yaml -v
 
-# Emit machine-readable JSON report (for CI)
+# Emit machine-readable JSON report (for CI), or a Markdown summary
 plothole check -c plothole.yaml -format json
+plothole check -c plothole.yaml -format markdown
 ```
 
 ### Exit Codes
@@ -112,7 +141,7 @@ plothole check -c plothole.yaml -format json
 |---|---|
 | `0` | Ok — no findings matching `policy.fail_on` and no infrastructure errors |
 | `1` | Policy failure — violation, race, non-idempotent entrypoint, or partial run matching `policy.fail_on` |
-| `2` | Usage, config validation, harness build, or harness/seed infrastructure error |
+| `2` | Usage, config validation, harness build, or harness/seed infrastructure error, or an invariant whose query failed (`NOT CHECKED`) |
 
 ### `check` Override Flags
 
@@ -121,7 +150,7 @@ plothole check -c plothole.yaml -format json
 | `-c FILE` | Path to `plothole.yaml` (default: `./plothole.yaml` or `./plothole.yml`) |
 | `-entries RE` | Regexp of entrypoints to include (overrides `entries.include`) |
 | `-only LIST` | Comma-separated subset of invariant names to check and report (the explored state space still comes from every invariant) |
-| `-format FMT` | Output format override: `text` or `json` |
+| `-format FMT` | Output format override: `text`, `json` or `markdown` |
 | `-reach N` | Reachability search depth from initial states (`0` disables) |
 | `-reach-states N` | Max states expanded during reachability search |
 | `-max-runs N` | Max runs budget |
@@ -203,7 +232,7 @@ policy:
   ignore: []      # invariant or cover names to ignore in policy evaluation
 
 output:
-  format: text    # text | json
+  format: text    # text | json | markdown
   artifacts_dir: ""
 ```
 
@@ -266,7 +295,8 @@ Columns that differ between two identical runs (times, random codes) are ignored
 - `VIOLATED (only from legal pre-states ...)` starts from a synthetic state that satisfies every invariant but was not reached from an initial one. It may be unreachable in practice; read it as a lead.
 - `HOLDS (in scope)` means no run broke the invariant **and** every entrypoint that writes a table it reads completed at least once from a reachable state with a write (a call that succeeds without writing, like an empty batch, does not count), and the run did not stop at its time budget.
 - `HOLDS (weak)` means no run broke it, but the search did not get far enough to say much: some of those entrypoints never completed with a write, did so only from synthetic pre-states, could not be wired, an applicable `-- cover:` milestone was never reached, or the run hit `search.timeout`.
-- Neither is a proof: the search is bounded. When it stops at `search.reach_states` with states left, the reachability line says so (`budget exhausted with N reachable states unexpanded`); with balances, counters or timestamps that is the normal case, so it does not make a hold weak by itself. The report lists which, and `COVERAGE` shows each entrypoint's top failure (usually the precondition the search could not satisfy). Add `weak` to `policy.fail_on` to fail CI when coverage regresses.
+- `NOT CHECKED` means the query of the invariant itself failed on some state (a cast, a division by zero, malformed JSON), so nothing can be said about it. The run exits `2`, or `1` when another finding already fails it: fix the query.
+- Neither `HOLDS` is a proof: the search is bounded. When it stops at `search.reach_states` with states left, the reachability line says so (`budget exhausted with N reachable states unexpanded`); with balances, counters or timestamps that is the normal case, so it does not make a hold weak by itself. The report lists which, and `COVERAGE` shows each entrypoint's top failure (usually the precondition the search could not satisfy). Add `weak` to `policy.fail_on` to fail CI when coverage regresses.
 
 ## Real-World Schema & Wiring Support
 
@@ -320,7 +350,7 @@ PLOTHOLE_PG_DSN="postgres://postgres@localhost:5432/postgres?sslmode=disable" go
 
 ## CI
 
-- `ci` workflow: `go vet` and the full test suite (SQLite + PostgreSQL) on every push and pull request.
+- `ci` workflow: `go vet`, the full test suite (SQLite + PostgreSQL) and the GitHub Action itself on every push and pull request.
 - `deep` workflow: runs the deep-search fixtures with large search budgets (`ci/deep/run.sh`, or `just deep` locally), writes a Markdown summary of findings, shortest traces, and search size to the job summary, and fails when the findings differ from `ci/deep/expect.json`.
 
 ## License

@@ -27,3 +27,26 @@ jobs:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test -count=1 ./...
+
+  # The action as a user's workflow runs it, on fixtures with a known outcome.
+  action:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: testdata/orders/go.mod
+      - name: A rule that holds
+        uses: ./
+        with:
+          config: testdata/orders/plothole.yaml
+          args: -entries Create|Pay
+      - name: A rule the code breaks
+        id: broken
+        continue-on-error: true
+        uses: ./
+        with:
+          config: testdata/orders/plothole.yaml
+      - name: The broken rule must fail the step
+        run: test "${{ steps.broken.outcome }}" = failure && grep -q 'VIOLATED (reachable).*shipped_requires_confirmed_payment' "$RUNNER_TEMP/plothole.md"
