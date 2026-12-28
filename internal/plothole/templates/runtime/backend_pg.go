@@ -15,7 +15,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,29 +70,15 @@ type plotholeBatchMeta struct {
 }
 
 type plotholeRec struct {
-	mu           sync.Mutex
-	on           atomic.Bool
-	log          []string
-	viol         []plotholeViolation
-	invs         []plotholeInv
-	pre          map[string]bool
-	dirty        map[string]bool
-	wrote        bool
-	effect       bool // a write statement changed at least one row
-	faultAt      int  // the statement of this run that loses its connection, 1-based
-	faulted      bool
-	wroteAfter   bool // a write took effect after the injected failure
-	uncounted    bool // a write statement did not say how many rows it changed
+	plotholeRecBase
 	inTx         map[uint32]bool
 	pidsA        map[uint32]bool
 	pidsB        map[uint32]bool
 	intraTxRaces bool
-	// interleaving: statements by marked (A) context are yield points; at the yieldAt-th one A pauses
-	yieldN  int
-	yieldAt int
-	paused  chan struct{}
-	resume  chan struct{}
 }
+
+// txOpen reports whether a transaction is open; r.mu is held.
+func (r *plotholeRec) txOpen() bool { return len(r.inTx) > 0 }
 
 func (r *plotholeRec) isInTx(pid uint32) bool {
 	r.mu.Lock()
@@ -240,32 +225,18 @@ func (t *plotholePGTracer) check() {
 	if r == nil || !r.on.Load() || t.inspectPool == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	for _, inv := range r.invs {
-		r.mu.Lock()
-		skip := r.pre[inv.Name]
-		r.mu.Unlock()
-		if skip {
-			continue
-		}
-		rows := plotholePGIDs(ctx, t.inspectPool, inv.SQL)
-		if len(rows) == 0 {
-			continue
-		}
-		r.mu.Lock()
-		dup := false
-		for _, v := range r.viol {
-			if v.Inv == inv.Name {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			r.viol = append(r.viol, plotholeViolation{Inv: inv.Name, Rows: rows, At: len(r.log)})
-		}
-		r.mu.Unlock()
-	}
+	r.judge(func(q string) ([]string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return plotholePGIDsErr(ctx, t.inspectPool, q, 5)
+	})
+}
+
+// plotholeLocked reports whether a query failed only because another connection held a lock. One
+// that is too slow is not: it would never be judged.
+func plotholeLocked(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
 }
 
 func (t *plotholePGTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
@@ -410,21 +381,12 @@ func plotholePGSafeDB(name, prefix string) bool {
 
 // ---- state inspection, dump/restore/reset, $id resolution ----
 
-func plotholePGIDs(ctx context.Context, pool *pgxpool.Pool, q string) []string {
-	out, _ := plotholePGIDsErr(ctx, pool, q, 5)
-	return out
-}
-
 func plotholePGIDsErr(ctx context.Context, pool *pgxpool.Pool, q string, limit int) ([]string, error) {
 	rows, err := pool.Query(ctx, q)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	fds := rows.FieldDescriptions()
-	if len(fds) == 0 {
-		return nil, nil
-	}
 	var out []string
 	for rows.Next() && len(out) < limit {
 		vals, err := rows.Values()
@@ -440,26 +402,6 @@ func plotholePGIDsErr(ctx context.Context, pool *pgxpool.Pool, q string, limit i
 		return out, err
 	}
 	return out, nil
-}
-
-func (env *plotholeEnv) evalCovers(ctx context.Context, pool *pgxpool.Pool, covers []plotholeCover) (hits map[string][]string, errs map[string]string) {
-	for _, c := range covers {
-		rows, err := plotholePGIDsErr(ctx, pool, c.SQL, 5)
-		if err != nil {
-			if errs == nil {
-				errs = map[string]string{}
-			}
-			errs[c.Name] = err.Error()
-			continue
-		}
-		if len(rows) > 0 {
-			if hits == nil {
-				hits = map[string][]string{}
-			}
-			hits[c.Name] = rows
-		}
-	}
-	return hits, errs
 }
 
 func plotholePGSnapshot(ctx context.Context, pool *pgxpool.Pool, preTables []string) error {
@@ -598,15 +540,6 @@ func plotholePGAdvanceSeqs(ctx context.Context, pool plotholePGExec, seqs []plot
 	return nil
 }
 
-func plotholeKey(ctx context.Context, pool *pgxpool.Pool, plan *plotholePlan) (string, []string) {
-	return plotholeKeyOf(ctx, pool, plan, plan.StateTables, true)
-}
-
-func plotholeFocus(ctx context.Context, pool *pgxpool.Pool, plan *plotholePlan) string {
-	k, _ := plotholeKeyOf(ctx, pool, plan, plan.FocusTables, false)
-	return k
-}
-
 func plotholeKeyOf(ctx context.Context, pool *pgxpool.Pool, plan *plotholePlan, tables map[string][]string, logs bool) (string, []string) {
 	var parts, pretty []string
 	for _, t := range plotholeSortedTableNames(tables) {
@@ -715,6 +648,26 @@ type plotholeWorker struct {
 	content      plotholeContent // of the loaded state, once a job asked for it
 }
 
+func (wk *plotholeWorker) ids(q string, limit int) ([]string, error) {
+	return plotholePGIDsErr(context.Background(), wk.inspectPool, q, limit)
+}
+
+func (wk *plotholeWorker) count(table string) (n int, err error) {
+	err = wk.inspectPool.QueryRow(context.Background(), fmt.Sprintf("SELECT COUNT(*) FROM public.%s", plotholePGQuoteIdent(table))).Scan(&n)
+	return n, err
+}
+
+func (wk *plotholeWorker) key(plan *plotholePlan, tables map[string][]string, logs bool) (string, []string) {
+	return plotholeKeyOf(context.Background(), wk.inspectPool, plan, tables, logs)
+}
+
+func (wk *plotholeWorker) fetch(plan *plotholePlan, cache map[string][]any) func(tab, col string) []any {
+	return plotholePGFetcher(context.Background(), wk.inspectPool, plan.TablePKs, cache)
+}
+
+// handles returns what the entrypoints get: the *sql.DB and, on Postgres, the pool.
+func (wk *plotholeWorker) handles() (*sql.DB, any) { return wk.sqlDB, wk.appPool }
+
 type plotholeEnv struct {
 	plotholeClock
 	mu         sync.Mutex
@@ -779,19 +732,18 @@ func (env *plotholeEnv) openWorker(w int) (*plotholeWorker, error) {
 	}
 	inspectCfg.ConnConfig.RuntimeParams["search_path"] = "public, plothole_det, pg_catalog"
 	inspectCfg.ConnConfig.RuntimeParams["synchronous_commit"] = "off" // throwaway database
+	inspectCfg.ConnConfig.RuntimeParams["lock_timeout"] = "2s"        // a paused call may hold a table
 	inspectPool, err := pgxpool.NewWithConfig(ctx, inspectCfg)
 	if err != nil {
 		return nil, err
 	}
 
 	rec := &plotholeRec{
-		invs:         env.plan.Invariants,
-		pre:          map[string]bool{},
-		dirty:        map[string]bool{},
-		inTx:         map[uint32]bool{},
-		pidsA:        map[uint32]bool{},
-		pidsB:        map[uint32]bool{},
-		intraTxRaces: env.plan.IntraTxRaces,
+		plotholeRecBase: newPlotholeRecBase(env.plan.Invariants),
+		inTx:            map[uint32]bool{},
+		pidsA:           map[uint32]bool{},
+		pidsB:           map[uint32]bool{},
+		intraTxRaces:    env.plan.IntraTxRaces,
 	}
 	tracer := &plotholePGTracer{rec: rec, inspectPool: inspectPool}
 
@@ -1072,6 +1024,28 @@ func (env *plotholeEnv) restoreRows(ctx context.Context, tx pgx.Tx, dump []ploth
 	return plotholePGAdvanceSeqs(ctx, tx, env.seqs, env.uuidCols)
 }
 
+// place puts the worker in a state.
+func (env *plotholeEnv) place(wk *plotholeWorker, state plotholeDumpData) error {
+	if err := env.prepare(wk); err != nil {
+		return fmt.Errorf("reset: %w", err)
+	}
+	if err := env.restore(context.Background(), wk, state); err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
+	if err := plotholePGSnapshot(context.Background(), wk.inspectPool, env.plan.PreTables); err != nil {
+		return fmt.Errorf("snapshot: %w", err)
+	}
+	return nil
+}
+
+func (env *plotholeEnv) dump(wk *plotholeWorker) (plotholeDumpData, error) {
+	return plotholePGDump(context.Background(), wk.inspectPool, env.plan.TopoTables)
+}
+
+func (env *plotholeEnv) readAll(wk *plotholeWorker) (plotholeContent, error) {
+	return plotholePGReadAll(context.Background(), wk.inspectPool, env.plan.TopoTables)
+}
+
 func (env *plotholeEnv) isABlockingB(wk *plotholeWorker) bool {
 	r := wk.rec
 	r.mu.Lock()
@@ -1096,185 +1070,6 @@ func (env *plotholeEnv) isABlockingB(wk *plotholeWorker) bool {
 			WHERE pg_blocking_pids(b_pid) && $1::int4[]
 		)`, pidsA, pidsB).Scan(&blocked)
 	return err == nil && blocked
-}
-
-func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers []plotholeCover) (res plotholeJobResult) {
-	plan := env.plan
-	res.out = plotholeOut{Type: "run", From: j.node.ID, Action: j.action}
-	wk, err := env.worker(w)
-	if err != nil {
-		res.out.InfraErr = "open: " + err.Error()
-		return
-	}
-	bg := context.Background()
-	if !wk.clean || j.node.ID < 0 || wk.loadedNodeID != j.node.ID { // the made-up nodes reuse their ids
-		if err := env.prepare(wk); err != nil {
-			res.out.InfraErr = "reset: " + err.Error()
-			return
-		}
-		if err := env.restore(bg, wk, j.node.dump); err != nil {
-			res.out.InfraErr = "restore: " + err.Error()
-			return
-		}
-		if err := plotholePGSnapshot(bg, wk.inspectPool, plan.PreTables); err != nil {
-			res.out.InfraErr = "snapshot: " + err.Error()
-			return
-		}
-		wk.loadedNodeID = j.node.ID
-		wk.clean = true
-		wk.idCache = map[string][]any{}
-		wk.content = nil
-	}
-	rec := wk.rec
-	rec.mu.Lock()
-	rec.log = nil
-	rec.viol = nil
-	rec.pre = map[string]bool{}
-	for name := range j.node.bad {
-		rec.pre[name] = true
-	}
-	rec.dirty = map[string]bool{}
-	rec.wrote, rec.effect, rec.uncounted = false, false, false
-	rec.faultAt, rec.faulted, rec.wroteAfter = j.fault, false, false
-	rec.yieldN, rec.yieldAt = 0, 0
-	rec.mu.Unlock()
-	inLeaves := func() (out [][]string) {
-		if !j.leaves {
-			return nil
-		}
-		for _, l := range plan.Leaves {
-			rows, err := plotholePGIDsErr(bg, wk.inspectPool, l.SQL, plotholeLeaveRows)
-			if err != nil {
-				res.leaveErr = l.Name + ": " + err.Error()
-			}
-			out = append(out, rows)
-		}
-		return out
-	}
-	res.in = inLeaves()
-	if j.action < 0 { // only that was asked
-		return
-	}
-	if j.content {
-		if wk.content == nil {
-			if wk.content, err = plotholePGReadAll(bg, wk.inspectPool, plan.TopoTables); err != nil {
-				res.out.InfraErr = err.Error()
-				return
-			}
-		}
-	}
-	act := plan.Actions[j.action]
-	res.out.Ctx = act.Ctx
-	nowStr := env.clockTime(j.node.ClockStep).Format(time.RFC3339)
-	args, argStr, ok := plotholeResolveArgs(act.Args, nowStr, plotholePGFetcher(bg, wk.inspectPool, plan.TablePKs, wk.idCache))
-	if !ok {
-		res.skipped, res.missing = true, argStr
-		return
-	}
-	res.resolvedArgs = args
-	res.out.Args = argStr
-	beforeKey, before := j.node.dbKey, j.node.pretty
-	if beforeKey == "" {
-		beforeKey, before = plotholeKey(bg, wk.inspectPool, plan)
-	}
-	rec.on.Store(true)
-	baseCtx := env.actionCtx(context.WithValue(bg, plotholeAKey{}, true), j.node.ClockStep, act.Ctx)
-	outcome := plotholeInvokeEntry(baseCtx, plan.TimeoutMS, act.Entry, wk.sqlDB, wk.appPool, args)
-	res.out.Err, res.out.InfraErr, res.out.Panic = outcome.err, outcome.infraErr, outcome.panicMsg
-	res.fired = outcome.fired
-	rec.on.Store(false)
-	rec.mu.Lock()
-	res.yields = rec.yieldN
-	wrote := rec.wrote
-	res.effect = rec.effect
-	uncounted := rec.uncounted
-	res.stmts = len(rec.log)
-	res.faulted, res.wroteAfter, rec.faultAt = rec.faulted, rec.wroteAfter, 0
-	inTx := len(rec.inTx) > 0
-	res.out.Viol = append([]plotholeViolation(nil), rec.viol...)
-	if len(res.out.Viol) > 0 || j.fault != 0 {
-		res.out.Log = append([]string(nil), rec.log...)
-	}
-	rec.mu.Unlock()
-	if !wrote && !inTx && res.out.Panic == "" && res.out.InfraErr == "" && len(res.out.Viol) == 0 {
-		res.changed = false
-		wk.clean = true
-		wk.loadedNodeID = j.node.ID
-		return
-	}
-	wk.clean = false
-	wk.idCache = nil
-	afterKey, after := plotholeKey(bg, wk.inspectPool, plan)
-	res.still = inLeaves()
-	res.changed = afterKey != beforeKey
-	if j.content {
-		now, err := plotholePGReadAll(bg, wk.inspectPool, plan.TopoTables)
-		if err != nil {
-			res.out.InfraErr = err.Error()
-			return
-		}
-		res.delta = plotholeDiff(wk.content, now)
-	}
-	if plan.Session {
-		rec.mu.Lock()
-		res.way = plotholeWay(rec.log, before, after)
-		rec.mu.Unlock()
-	}
-	res.effect = res.effect || uncounted && res.changed
-	if len(res.out.Viol) > 0 || j.fault != 0 {
-		res.out.Before = before
-		res.out.After = after
-	}
-	if (res.changed || !res.delta.empty()) && needDump {
-		res.newDBKey = afterKey
-		res.newKey = plotholeStateKey(afterKey, j.node.ClockStep, plan.ClockStepMS)
-		res.pretty = after
-		dmp, derr := plotholePGDump(bg, wk.inspectPool, plan.TopoTables)
-		if derr != nil {
-			res.out.InfraErr = "dump: " + derr.Error()
-			return
-		}
-		res.newDump = dmp
-		res.rows = map[string]int{}
-		for t, mx := range plan.MaxRows {
-			var n int
-			_ = wk.inspectPool.QueryRow(bg, fmt.Sprintf("SELECT COUNT(*) FROM public.%s", plotholePGQuoteIdent(t))).Scan(&n)
-			res.rows[t] = n
-			// one call may bring many rows, as the photos of a finished job: only the next one that
-			// adds to them is one too many
-			if plotholeTooBig(n, j.node.rows[t], mx) {
-				res.tooBig = true
-			}
-		}
-		res.focus = plotholeFocus(bg, wk.inspectPool, plan)
-		res.root, _ = plotholeKeyOf(bg, wk.inspectPool, plan, plan.RootTables, false)
-		res.bad = map[string]bool{}
-		for _, inv := range plan.Invariants {
-			if len(plotholePGIDs(bg, wk.inspectPool, inv.SQL)) > 0 {
-				res.bad[inv.Name] = true
-			}
-		}
-		if len(res.bad) == 0 && j.node.Reach && len(pendingCovers) > 0 && res.out.InfraErr == "" && res.out.Panic == "" && len(res.out.Viol) == 0 {
-			res.coverHits, res.coverErrs = env.evalCovers(bg, wk.inspectPool, pendingCovers)
-		}
-	} else if !res.changed && needDump && j.node.Reach && wrote && len(pendingCovers) > 0 && res.out.InfraErr == "" && res.out.Panic == "" && len(res.out.Viol) == 0 {
-		valid := true
-		for _, inv := range plan.Invariants {
-			if len(plotholePGIDs(bg, wk.inspectPool, inv.SQL)) > 0 {
-				valid = false
-				break
-			}
-		}
-		if valid {
-			hits, errs := env.evalCovers(bg, wk.inspectPool, pendingCovers)
-			res.coverErrs = errs
-			if len(hits) > 0 {
-				res.coverHits = hits
-				res.pretty = after
-			}
-		}
-	}
-	return
 }
 
 // plotholePGReadAll returns the whole content of the given tables.
@@ -1313,83 +1108,6 @@ func plotholePGReadAll(ctx context.Context, pool *pgxpool.Pool, tables []string)
 	return out, nil
 }
 
-func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, changed bool, ok bool) {
-	plan := env.plan
-	out = plotholeOut{Type: "idempotency", Action: job.action, Args: job.firstArgs}
-	wk, err := env.worker(w)
-	if err != nil {
-		out.InfraErr = "idem open: " + err.Error()
-		return out, false, false
-	}
-	if err := env.prepare(wk); err != nil {
-		out.InfraErr = "idem reset: " + err.Error()
-		return out, false, false
-	}
-	bg := context.Background()
-	if err := env.restore(bg, wk, job.dump); err != nil {
-		out.InfraErr = "idem restore: " + err.Error()
-		return out, false, false
-	}
-	rec := wk.rec
-	rec.mu.Lock()
-	for name := range job.bad {
-		rec.pre[name] = true
-	}
-	rec.mu.Unlock()
-	if err := plotholePGSnapshot(bg, wk.inspectPool, plan.PreTables); err != nil {
-		out.InfraErr = "idem snapshot: " + err.Error()
-		return out, false, false
-	}
-	act := plan.Actions[job.action]
-	out.Ctx = act.Ctx
-	_, before := plotholeKey(bg, wk.inspectPool, plan)
-	beforeSnap, err := plotholePGReadAll(bg, wk.inspectPool, plan.TopoTables)
-	if err != nil {
-		out.InfraErr = "idem snap: " + err.Error()
-		return out, false, false
-	}
-	rec.mu.Lock()
-	rec.yieldN, rec.yieldAt = 0, 0
-	rec.mu.Unlock()
-	rec.on.Store(true)
-	baseCtx := env.actionCtx(bg, job.clockStep, act.Ctx)
-	outcome := plotholeInvokeEntry(baseCtx, plan.TimeoutMS, act.Entry, wk.sqlDB, wk.appPool, job.resolvedArgs)
-	out.Err, out.InfraErr, out.Panic = outcome.err, outcome.infraErr, outcome.panicMsg
-	rec.on.Store(false)
-	rec.mu.Lock()
-	out.Viol = append([]plotholeViolation(nil), rec.viol...)
-	logCopy := append([]string(nil), rec.log...)
-	rec.mu.Unlock()
-	if out.InfraErr != "" {
-		return out, false, false
-	}
-	_, after := plotholeKey(bg, wk.inspectPool, plan)
-	afterSnap, err := plotholePGReadAll(bg, wk.inspectPool, plan.TopoTables)
-	if err != nil {
-		out.InfraErr = "idem snap: " + err.Error()
-		return out, false, false
-	}
-	changed = afterSnap.String() != beforeSnap.String()
-	if changed || len(out.Viol) > 0 {
-		out.Changed = changed
-		out.Before = before
-		out.After = after
-		out.Log = logCopy
-	}
-	return out, changed, true
-}
-
-func (env *plotholeEnv) call(wk *plotholeWorker, ctx context.Context, timeoutMS int, act plotholeAction, clockStep int) (args string, err string, ok bool) {
-	bg := context.Background()
-	nowStr := env.clockTime(clockStep).Format(time.RFC3339)
-	argv, argStr, good := plotholeResolveArgs(act.Args, nowStr, plotholePGFetcher(bg, wk.inspectPool, env.plan.TablePKs, nil))
-	if !good {
-		return "", "", false
-	}
-	errStr, callOK := plotholeInvokePair(ctx, timeoutMS, act, wk.sqlDB, wk.appPool, argv)
-	return argStr, errStr, callOK
-}
-
 // runPair runs action a from node; at a's k-th yield point (k>0, including intra-tx when
 // IntraTxRaces is enabled) it pauses a, runs b concurrently, and monitors pg_blocking_pids so
 // that if b blocks on a's lock (e.g. SELECT ... FOR UPDATE), a is resumed immediately to release it.
@@ -1400,22 +1118,12 @@ func (env *plotholeEnv) runPair(w int, node *plotholeNode, a, b, k int) (res plo
 	if err != nil {
 		return res, false
 	}
-	if env.prepare(wk) != nil {
+	if env.place(wk, node.dump) != nil {
 		return res, false
 	}
 	bg := context.Background()
-	if env.restore(bg, wk, node.dump) != nil {
-		return res, false
-	}
 	rec := wk.rec
-	rec.mu.Lock()
-	for name := range node.bad {
-		rec.pre[name] = true
-	}
-	rec.mu.Unlock()
-	if plotholePGSnapshot(bg, wk.inspectPool, plan.PreTables) != nil {
-		return res, false
-	}
+	rec.start(node.bad, 0)
 	paused, resume := make(chan struct{}), make(chan struct{})
 	var resumeOnce sync.Once
 	resumeA := func() {
@@ -1581,48 +1289,12 @@ func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) {
 func (env *plotholeEnv) defaultWorkers() int { return 4 }
 func (env *plotholeEnv) maxYields() int      { return 12 }
 
-func (env *plotholeEnv) inspectLoadedSeed(ctx context.Context, pool *pgxpool.Pool, name string, initial bool, pendingCovers []plotholeCover) (plotholeSeedLoad, string) {
-	if err := plotholePGAdvanceSeqs(ctx, pool, env.seqs, env.uuidCols); err != nil {
+// inspectSeed reads a seed back once the sequences are past its rows.
+func (env *plotholeEnv) inspectSeed(wk *plotholeWorker, name string, initial bool, pendingCovers []plotholeCover) (plotholeSeedLoad, string) {
+	if err := plotholePGAdvanceSeqs(context.Background(), wk.inspectPool, env.seqs, env.uuidCols); err != nil {
 		return plotholeSeedLoad{}, name + ": seqs: " + err.Error()
 	}
-	dbKey, pretty := plotholeKey(ctx, pool, env.plan)
-	dmp, err := plotholePGDump(ctx, pool, env.plan.TopoTables)
-	if err != nil {
-		return plotholeSeedLoad{}, name + ": dump: " + err.Error()
-	}
-	rootKey, _ := plotholeKeyOf(ctx, pool, env.plan, env.plan.RootTables, false)
-	bad := map[string]bool{}
-	for _, inv := range env.plan.Invariants {
-		if len(plotholePGIDs(ctx, pool, inv.SQL)) > 0 {
-			bad[inv.Name] = true
-		}
-	}
-	var coverHits map[string][]string
-	var coverErrs map[string]string
-	if initial && len(bad) == 0 && len(pendingCovers) > 0 {
-		coverHits, coverErrs = env.evalCovers(ctx, pool, pendingCovers)
-	}
-	var rowCounts map[string]int
-	if initial && len(env.plan.MaxRows) > 0 {
-		rowCounts = map[string]int{}
-		for t := range env.plan.MaxRows {
-			var n int
-			if pool.QueryRow(ctx, fmt.Sprintf("SELECT COUNT(*) FROM public.%s", plotholePGQuoteIdent(t))).Scan(&n) == nil {
-				rowCounts[t] = n
-			}
-		}
-	}
-	return plotholeSeedLoad{
-		dbKey:     dbKey,
-		pretty:    pretty,
-		focus:     plotholeFocus(ctx, pool, env.plan),
-		root:      rootKey,
-		dump:      dmp,
-		bad:       bad,
-		coverHits: coverHits,
-		coverErrs: coverErrs,
-		rowCounts: rowCounts,
-	}, ""
+	return env.inspectLoadedSeed(wk, name, initial, pendingCovers)
 }
 
 func (env *plotholeEnv) loadSeed(w int, s plotholeSeed, pendingCovers []plotholeCover) (plotholeSeedLoad, string, error) {
@@ -1658,7 +1330,7 @@ func (env *plotholeEnv) loadSeed(w int, s plotholeSeed, pendingCovers []plothole
 			return plotholeSeedLoad{}, msg, nil
 		}
 	}
-	sl, se := env.inspectLoadedSeed(bg, wk.inspectPool, s.Name, s.Initial, pendingCovers)
+	sl, se := env.inspectSeed(wk, s.Name, s.Initial, pendingCovers)
 	return sl, se, nil
 }
 
@@ -1686,6 +1358,6 @@ func (env *plotholeEnv) loadSeedHook(w int, name string, fn zzplothole.SeedFn, p
 		env.terminateOpenTx(bg, wk)
 		return plotholeSeedLoad{}, "hook:" + name + ": left a transaction open (missing Commit)", nil
 	}
-	sl, se := env.inspectLoadedSeed(bg, wk.inspectPool, "hook:"+name, true, pendingCovers)
+	sl, se := env.inspectSeed(wk, "hook:"+name, true, pendingCovers)
 	return sl, se, nil
 }

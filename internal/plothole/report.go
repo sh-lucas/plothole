@@ -80,9 +80,11 @@ type results struct {
 	faultRuns int
 	covers    map[string]*rOut
 	coverErrs map[string]string
+	unjudged  map[string]string // invariant -> why its query failed
 	raceRuns  int
 	raceSt    int
 	partial   bool
+	locked    int // invariant checks that met a lock
 	seedErrs  []string
 }
 
@@ -102,6 +104,7 @@ type Report struct {
 	Guards        []ReportGuard        `json:"guards,omitempty"`
 	Entrypoints   int                  `json:"entrypoints,omitempty"` // checked, in the guards report
 	Holds         []ReportHold         `json:"holds"`
+	Unjudged      []ReportUnjudged     `json:"unjudged,omitempty"`
 	Covers        []ReportCover        `json:"covers,omitempty"`
 	Coverage      []ReportCoverage     `json:"coverage"`
 	Arguments     []ReportArguments    `json:"arguments,omitempty"`
@@ -253,14 +256,21 @@ type ReportUnwired struct {
 	Reason string `json:"reason"`
 }
 
+// ReportUnjudged is an invariant whose query failed on some state. Nothing can be said about it,
+// unless another state broke it.
+type ReportUnjudged struct {
+	Invariant string `json:"invariant"`
+	Err       string `json:"err"`
+}
+
 type ReportHarnessError struct {
 	Message string `json:"message"`
 	Count   int    `json:"count"`
 }
 
-// HasInfraError reports whether any harness infrastructure, seed loading, or cover query error occurred.
+// HasInfraError reports whether any harness infrastructure, seed loading, or invariant or cover query error occurred.
 func (r *Report) HasInfraError() bool {
-	if len(r.HarnessErrors) > 0 || len(r.SeedErrors) > 0 {
+	if len(r.HarnessErrors) > 0 || len(r.SeedErrors) > 0 || len(r.Unjudged) > 0 {
 		return true
 	}
 	for _, c := range r.Covers {
@@ -380,6 +390,7 @@ func loadResults(path string) (*results, error) {
 		reachViol: map[string]int{},
 		covers:    map[string]*rOut{},
 		coverErrs: map[string]string{},
+		unjudged:  map[string]string{},
 	}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<20), 64<<20)
@@ -420,6 +431,8 @@ func loadResults(path string) (*results, error) {
 			} else if r.covers[oo.Cover] == nil {
 				r.covers[oo.Cover] = &oo
 			}
+		case "unjudged":
+			r.unjudged[o.Cover] = o.Err
 		case "seed_error":
 			r.seedErrs = append(r.seedErrs, o.Err)
 		case "done":
@@ -440,6 +453,7 @@ func loadResults(path string) (*results, error) {
 			r.raceRuns = num(o.Stats, "race_runs")
 			r.raceSt = num(o.Stats, "race_states")
 			r.partial, _ = o.Stats["partial"].(bool)
+			r.locked = num(o.Stats, "locked_checks")
 		}
 	}
 	return r, sc.Err()
@@ -705,9 +719,13 @@ func buildReportWithCovers(invs []*Invariant, covers []*Cover, sp *SeedSpace, se
 				found = true
 			}
 		}
+		msg := r.unjudged[inv.Name]
+		if msg != "" {
+			rep.Unjudged = append(rep.Unjudged, ReportUnjudged{inv.Name, msg})
+		}
 		if found {
 			violated = append(violated, inv)
-		} else {
+		} else if msg == "" {
 			preserved = append(preserved, inv)
 		}
 	}
@@ -899,6 +917,9 @@ func buildReportWithCovers(invs []*Invariant, covers []*Cover, sp *SeedSpace, se
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("idempotency: %d retries of %s hit the per-call timeout and were not judged", es.idemTimeouts[e], e))
 	}
 
+	if r.locked > 0 {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("%d checks of an invariant were skipped because the code held a lock on what it reads", r.locked))
+	}
 	rep.Faults = r.reportFaults(actions, focus)
 	rep.FaultRuns = r.faultRuns
 	if len(r.idems) > 0 {
@@ -1025,6 +1046,9 @@ func FormatText(w io.Writer, r *Report) error {
 	}
 	fmt.Fprint(w, "\n\n")
 
+	for _, u := range r.Unjudged {
+		fmt.Fprintf(w, "NOT CHECKED  %s — its query failed on some state, so nothing can be said about it: %s\n\n", u.Invariant, oneLine(u.Err))
+	}
 	for _, v := range r.Violations {
 		tag := "VIOLATED (only from legal pre-states not reached from an initial state)"
 		if v.Reachable {

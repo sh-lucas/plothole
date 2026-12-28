@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -96,6 +97,9 @@ type PolicyCfg struct {
 	FailOn []string `yaml:"fail_on"`
 	Ignore []string `yaml:"ignore"`
 }
+
+// OutputFormats are the formats of a check report.
+var OutputFormats = []string{"text", "json", "markdown"}
 
 type OutputCfg struct {
 	Format       string `yaml:"format"`
@@ -344,8 +348,8 @@ func (c *Config) applyDefaultsAndValidate() error {
 		c.Output.Format = "text"
 	}
 	c.Output.Format = strings.ToLower(strings.TrimSpace(c.Output.Format))
-	if c.Output.Format != "text" && c.Output.Format != "json" {
-		return fmt.Errorf("output.format: invalid value %q (valid: text, json)", c.Output.Format)
+	if !slices.Contains(OutputFormats, c.Output.Format) {
+		return fmt.Errorf("output.format: invalid value %q (valid: %s)", c.Output.Format, strings.Join(OutputFormats, ", "))
 	}
 
 	if len(c.Seeds.Files) > 0 {

@@ -12,7 +12,6 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,7 +19,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,26 +48,12 @@ func plotholeDumpSum(d plotholeDumpData) string {
 // ---- driver wrapper: statement log + invariant check after every commit ----
 
 type plotholeRec struct {
-	mu         sync.Mutex
-	on         atomic.Bool
-	log        []string
-	viol       []plotholeViolation
-	invs       []plotholeInv
-	pre        map[string]bool
-	dirty      map[string]bool
-	wrote      bool
-	effect     bool // a write statement changed at least one row (or its count is unknown)
-	faultAt    int  // the statement of this run that fails, 1-based
-	faulted    bool
-	wroteAfter bool // a write took effect after the injected failure
-	openTx     int
-	// interleaving: statements started outside a transaction by the marked (A) context are
-	// yield points; at the yieldAt-th one A pauses (closes paused) until resume is closed.
-	yieldN  int
-	yieldAt int
-	paused  chan struct{}
-	resume  chan struct{}
+	plotholeRecBase
+	openTx int
 }
+
+// txOpen reports whether a transaction is open; r.mu is held.
+func (r *plotholeRec) txOpen() bool { return r.openTx > 0 }
 
 func (c *plotholeConn) yield(ctx context.Context) {
 	r := c.rec
@@ -239,52 +223,39 @@ func (c *plotholeConn) after(kind string) {
 	}
 }
 
+// check judges the invariants on the connection that just committed.
 func (c *plotholeConn) check() {
-	r := c.rec
-	if r == nil || !r.on.Load() {
-		return
-	}
-	for _, inv := range r.invs {
-		if r.pre[inv.Name] {
-			continue
-		}
-		rows := c.violated(inv.SQL)
-		if len(rows) == 0 {
-			continue
-		}
-		r.mu.Lock()
-		dup := false
-		for _, v := range r.viol {
-			if v.Inv == inv.Name {
-				dup = true
-			}
-		}
-		if !dup {
-			r.viol = append(r.viol, plotholeViolation{Inv: inv.Name, Rows: rows, At: len(r.log)})
-		}
-		r.mu.Unlock()
+	if r := c.rec; r != nil && r.on.Load() {
+		r.judge(c.violated)
 	}
 }
 
-func (c *plotholeConn) violated(sqlText string) []string {
+// plotholeLocked reports whether a query failed only because another connection held a lock.
+func plotholeLocked(err error) bool {
+	return strings.Contains(err.Error(), "SQLITE_BUSY") || strings.Contains(err.Error(), "SQLITE_LOCKED")
+}
+
+func (c *plotholeConn) violated(sqlText string) ([]string, error) {
 	rows, err := c.query(context.Background(), sqlText, nil)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 	cols := rows.Columns()
 	if len(cols) == 0 {
-		return nil
+		return nil, nil
 	}
 	vals := make([]driver.Value, len(cols))
 	var out []string
 	for len(out) < 5 {
-		if err := rows.Next(vals); err != nil {
+		if err := rows.Next(vals); err == io.EOF {
 			break
+		} else if err != nil {
+			return out, err
 		}
 		out = append(out, fmt.Sprint(vals[0]))
 	}
-	return out
+	return out, nil
 }
 
 func (c *plotholeConn) Prepare(q string) (driver.Stmt, error) {
@@ -620,11 +591,6 @@ func (s *plotholeDrvStmt) QueryContext(ctx context.Context, args []driver.NamedV
 
 // ---- state handling ----
 
-func plotholeDBIDs(db *sql.DB, q string) []string {
-	out, _ := plotholeDBIDsErr(db, q, 5)
-	return out
-}
-
 func plotholeDBIDsErr(db *sql.DB, q string, limit int) ([]string, error) {
 	rows, err := db.Query(q)
 	if err != nil {
@@ -654,26 +620,6 @@ func plotholeDBIDsErr(db *sql.DB, q string, limit int) ([]string, error) {
 		return out, err
 	}
 	return out, nil
-}
-
-func (env *plotholeEnv) evalCovers(db *sql.DB, covers []plotholeCover) (hits map[string][]string, errs map[string]string) {
-	for _, c := range covers {
-		rows, err := plotholeDBIDsErr(db, c.SQL, 5)
-		if err != nil {
-			if errs == nil {
-				errs = map[string]string{}
-			}
-			errs[c.Name] = err.Error()
-			continue
-		}
-		if len(rows) > 0 {
-			if hits == nil {
-				hits = map[string][]string{}
-			}
-			hits[c.Name] = rows
-		}
-	}
-	return hits, errs
 }
 
 func plotholeLit(v any) string {
@@ -729,18 +675,6 @@ func plotholeTables(db *sql.DB) []string {
 		out = append(out, n)
 	}
 	return out
-}
-
-// plotholeKey is the canonical state: state columns of state tables as a multiset
-// (multiplicity capped at 2), and existence of rows in log tables.
-func plotholeKey(db *sql.DB, plan *plotholePlan) (string, []string) {
-	return plotholeKeyOf(db, plan, plan.StateTables, true)
-}
-
-// plotholeFocus is the key projected on the columns the invariants enumerate.
-func plotholeFocus(db *sql.DB, plan *plotholePlan) string {
-	k, _ := plotholeKeyOf(db, plan, plan.FocusTables, false)
-	return k
 }
 
 func plotholeKeyOf(db *sql.DB, plan *plotholePlan, tables map[string][]string, logs bool) (string, []string) {
@@ -872,7 +806,7 @@ func (env *plotholeEnv) open(w int) (*sql.DB, string, *plotholeRec, error) {
 		}
 	}
 	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(3000)&_pragma=foreign_keys(1)&_pragma=synchronous(OFF)&_pragma=journal_mode(MEMORY)", path)
-	rec := &plotholeRec{invs: env.plan.Invariants, pre: map[string]bool{}, dirty: map[string]bool{}}
+	rec := &plotholeRec{plotholeRecBase: newPlotholeRecBase(env.plan.Invariants)}
 	plotholeRecs.Store(dsn, rec)
 	db, err := sql.Open("plothole", dsn)
 	if err != nil {
@@ -895,6 +829,38 @@ type plotholeWorker struct {
 	clean        bool
 	idCache      map[string][]any
 	content      plotholeContent // of the loaded state, once a job asked for it
+}
+
+func (wk *plotholeWorker) ids(q string, limit int) ([]string, error) {
+	return plotholeDBIDsErr(wk.db, q, limit)
+}
+
+func (wk *plotholeWorker) count(table string) (n int, err error) {
+	err = wk.db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM %q", table)).Scan(&n)
+	return n, err
+}
+
+func (wk *plotholeWorker) key(plan *plotholePlan, tables map[string][]string, logs bool) (string, []string) {
+	return plotholeKeyOf(wk.db, plan, tables, logs)
+}
+
+func (wk *plotholeWorker) fetch(plan *plotholePlan, cache map[string][]any) func(tab, col string) []any {
+	return plotholeSQLiteFetcher(wk.db, plan.TablePKs, cache)
+}
+
+// handles returns what the entrypoints get: the *sql.DB and, on Postgres, the pool.
+func (wk *plotholeWorker) handles() (*sql.DB, any) { return wk.db, nil }
+
+func (env *plotholeEnv) readAll(wk *plotholeWorker) (plotholeContent, error) {
+	return plotholeReadAll(wk.db, env.tabs)
+}
+
+// place puts the worker in a state.
+func (env *plotholeEnv) place(wk *plotholeWorker, state plotholeDumpData) error {
+	if err := env.setState(wk, state); err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
+	return nil
 }
 
 // openFiles keeps the worker's database file open, to read and write its states.
@@ -1004,9 +970,15 @@ func (env *plotholeEnv) overwrite(wk *plotholeWorker, state plotholeDumpData) er
 	return nil
 }
 
-// state reads the current state back. No transaction may be open. A call changes few pages: the
+// dump reads the current state back. A call changes few pages: the
 // others are shared with the state it started from, or thousands of states would not fit in memory.
-func (env *plotholeEnv) state(wk *plotholeWorker) (plotholeDumpData, error) {
+func (env *plotholeEnv) dump(wk *plotholeWorker) (plotholeDumpData, error) {
+	wk.rec.mu.Lock()
+	open := wk.rec.txOpen()
+	wk.rec.mu.Unlock()
+	if open {
+		return nil, errPlotholeOpenTx
+	}
 	fi, err := wk.files[0].Stat()
 	if err != nil {
 		return nil, err
@@ -1130,186 +1102,6 @@ func (env *plotholeEnv) load(db *sql.DB, stmts []string, exact bool) error {
 	return nil
 }
 
-func (env *plotholeEnv) setupNode(wk *plotholeWorker, node *plotholeNode) error {
-	if err := env.setState(wk, node.dump); err != nil {
-		return fmt.Errorf("restore: %w", err)
-	}
-	wk.loadedNodeID = node.ID
-	wk.clean = true
-	wk.idCache = map[string][]any{}
-	return nil
-}
-
-func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers []plotholeCover) (res plotholeJobResult) {
-	plan := env.plan
-	res.out = plotholeOut{Type: "run", From: j.node.ID, Action: j.action}
-	wk, err := env.worker(w)
-	if err != nil {
-		res.out.InfraErr = "open: " + err.Error()
-		return
-	}
-	if !wk.clean || j.node.ID < 0 || wk.loadedNodeID != j.node.ID { // the made-up nodes reuse their ids
-		if err := env.setupNode(wk, j.node); err != nil {
-			res.out.InfraErr = err.Error()
-			return
-		}
-	}
-	db, rec := wk.db, wk.rec
-	rec.mu.Lock()
-	rec.log = nil
-	rec.viol = nil
-	rec.pre = map[string]bool{}
-	for name := range j.node.bad {
-		rec.pre[name] = true
-	}
-	rec.dirty = map[string]bool{}
-	rec.wrote, rec.effect = false, false
-	rec.faultAt, rec.faulted, rec.wroteAfter = j.fault, false, false
-	rec.openTx = 0
-	rec.yieldN, rec.yieldAt = 0, 0
-	rec.mu.Unlock()
-
-	inLeaves := func() (out [][]string) {
-		if !j.leaves {
-			return nil
-		}
-		for _, l := range plan.Leaves {
-			rows, err := plotholeDBIDsErr(db, l.SQL, plotholeLeaveRows)
-			if err != nil {
-				res.leaveErr = l.Name + ": " + err.Error()
-			}
-			out = append(out, rows)
-		}
-		return out
-	}
-	res.in = inLeaves()
-	if j.action < 0 { // only that was asked
-		return
-	}
-	if j.content {
-		if wk.content == nil {
-			if wk.content, err = plotholeReadAll(db, env.tabs); err != nil {
-				res.out.InfraErr = err.Error()
-				return
-			}
-		}
-	}
-	act := plan.Actions[j.action]
-	res.out.Ctx = act.Ctx
-	nowStr := env.clockTime(j.node.ClockStep).Format(time.RFC3339)
-	args, argStr, ok := plotholeResolveArgs(act.Args, nowStr, plotholeSQLiteFetcher(db, plan.TablePKs, wk.idCache))
-	if !ok {
-		res.skipped, res.missing = true, argStr
-		return
-	}
-	res.resolvedArgs = args
-	res.out.Args = argStr
-	beforeKey, before := j.node.dbKey, j.node.pretty
-	if beforeKey == "" {
-		beforeKey, before = plotholeKey(db, plan)
-	}
-	rec.on.Store(true)
-	baseCtx := env.actionCtx(context.WithValue(context.Background(), plotholeAKey{}, true), j.node.ClockStep, act.Ctx)
-	outcome := plotholeInvokeEntry(baseCtx, plan.TimeoutMS, act.Entry, db, nil, args)
-	res.out.Err, res.out.InfraErr, res.out.Panic = outcome.err, outcome.infraErr, outcome.panicMsg
-	res.fired = outcome.fired
-	rec.on.Store(false)
-	rec.mu.Lock()
-	res.yields = rec.yieldN
-	wrote := rec.wrote
-	res.effect = rec.effect
-	res.stmts = len(rec.log)
-	res.faulted, res.wroteAfter, rec.faultAt = rec.faulted, rec.wroteAfter, 0
-	openTx := rec.openTx
-	res.out.Viol = append([]plotholeViolation(nil), rec.viol...)
-	if len(res.out.Viol) > 0 || j.fault != 0 {
-		res.out.Log = append([]string(nil), rec.log...)
-	}
-	rec.mu.Unlock()
-	if !wrote && openTx == 0 && res.out.Panic == "" && res.out.InfraErr == "" && len(res.out.Viol) == 0 {
-		// Nothing was written to SQLite: state is guaranteed identical to j.node.
-		res.changed = false
-		wk.clean = true
-		wk.loadedNodeID = j.node.ID
-		return
-	}
-	wk.clean = false
-	wk.idCache = nil
-	afterKey, after := plotholeKey(db, plan)
-	res.still = inLeaves()
-	res.changed = afterKey != beforeKey
-	if j.content {
-		now, err := plotholeReadAll(db, env.tabs)
-		if err != nil {
-			res.out.InfraErr = err.Error()
-			return
-		}
-		res.delta = plotholeDiff(wk.content, now)
-	}
-	if plan.Session {
-		rec.mu.Lock()
-		res.way = plotholeWay(rec.log, before, after)
-		rec.mu.Unlock()
-	}
-	if len(res.out.Viol) > 0 || j.fault != 0 {
-		res.out.Before = before
-		res.out.After = after
-	}
-	if (res.changed || !res.delta.empty()) && needDump {
-		res.newDBKey = afterKey
-		res.newKey = plotholeStateKey(afterKey, j.node.ClockStep, plan.ClockStepMS)
-		res.pretty = after
-		var dumpErr error
-		if openTx > 0 {
-			dumpErr = errors.New("a transaction was left open")
-		} else {
-			res.newDump, dumpErr = env.state(wk)
-		}
-		if dumpErr != nil {
-			res.tooBig = true // cannot be continued from
-		}
-		res.rows = map[string]int{}
-		for t, mx := range plan.MaxRows {
-			var n int
-			db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM %q", t)).Scan(&n)
-			res.rows[t] = n
-			// one call may bring many rows, as the photos of a finished job: only the next one that
-			// adds to them is one too many
-			if plotholeTooBig(n, j.node.rows[t], mx) {
-				res.tooBig = true
-			}
-		}
-		res.focus = plotholeFocus(db, plan)
-		res.root, _ = plotholeKeyOf(db, plan, plan.RootTables, false)
-		res.bad = map[string]bool{}
-		for _, inv := range plan.Invariants {
-			if len(plotholeDBIDs(db, inv.SQL)) > 0 {
-				res.bad[inv.Name] = true
-			}
-		}
-		if len(res.bad) == 0 && j.node.Reach && len(pendingCovers) > 0 && res.out.InfraErr == "" && res.out.Panic == "" && len(res.out.Viol) == 0 {
-			res.coverHits, res.coverErrs = env.evalCovers(db, pendingCovers)
-		}
-	} else if !res.changed && needDump && j.node.Reach && wrote && len(pendingCovers) > 0 && res.out.InfraErr == "" && res.out.Panic == "" && len(res.out.Viol) == 0 {
-		valid := true
-		for _, inv := range plan.Invariants {
-			if len(plotholeDBIDs(db, inv.SQL)) > 0 {
-				valid = false
-				break
-			}
-		}
-		if valid {
-			hits, errs := env.evalCovers(db, pendingCovers)
-			res.coverErrs = errs
-			if len(hits) > 0 {
-				res.coverHits = hits
-				res.pretty = after
-			}
-		}
-	}
-	return
-}
-
 // plotholeReadAll returns the whole content of the given tables.
 func plotholeReadAll(db *sql.DB, tables []string) (out plotholeContent, err error) {
 	for _, t := range tables {
@@ -1355,71 +1147,6 @@ func plotholeReadAll(db *sql.DB, tables []string) (out plotholeContent, err erro
 	return out, nil
 }
 
-func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, changed bool, ok bool) {
-	plan := env.plan
-	out = plotholeOut{Type: "idempotency", Action: job.action, Args: job.firstArgs}
-	wk, err := env.worker(w)
-	if err != nil {
-		out.InfraErr = "idem open: " + err.Error()
-		return out, false, false
-	}
-	if err := env.setState(wk, job.dump); err != nil {
-		out.InfraErr = "idem restore: " + err.Error()
-		return out, false, false
-	}
-	db, rec := wk.db, wk.rec
-	for name := range job.bad {
-		rec.pre[name] = true
-	}
-	act := plan.Actions[job.action]
-	out.Ctx = act.Ctx
-	_, before := plotholeKey(db, plan)
-	beforeSnap, err := plotholeReadAll(db, env.tabs)
-	if err != nil {
-		out.InfraErr = "idem snap: " + err.Error()
-		return out, false, false
-	}
-	rec.mu.Lock()
-	rec.yieldN, rec.yieldAt = 0, 0
-	rec.mu.Unlock()
-	rec.on.Store(true)
-	baseCtx := env.actionCtx(context.Background(), job.clockStep, act.Ctx)
-	outcome := plotholeInvokeEntry(baseCtx, plan.TimeoutMS, act.Entry, db, nil, job.resolvedArgs)
-	out.Err, out.InfraErr, out.Panic = outcome.err, outcome.infraErr, outcome.panicMsg
-	rec.on.Store(false)
-	rec.mu.Lock()
-	out.Viol = append([]plotholeViolation(nil), rec.viol...)
-	logCopy := append([]string(nil), rec.log...)
-	rec.mu.Unlock()
-	if out.InfraErr != "" {
-		return out, false, false
-	}
-	_, after := plotholeKey(db, plan)
-	afterSnap, err := plotholeReadAll(db, env.tabs)
-	if err != nil {
-		out.InfraErr = "idem snap: " + err.Error()
-		return out, false, false
-	}
-	changed = afterSnap.String() != beforeSnap.String()
-	if changed || len(out.Viol) > 0 {
-		out.Changed = changed
-		out.Before = before
-		out.After = after
-		out.Log = logCopy
-	}
-	return out, changed, true
-}
-
-func (env *plotholeEnv) call(db *sql.DB, ctx context.Context, timeoutMS int, act plotholeAction, clockStep int) (args string, err string, ok bool) {
-	nowStr := env.clockTime(clockStep).Format(time.RFC3339)
-	argv, argStr, good := plotholeResolveArgs(act.Args, nowStr, plotholeSQLiteFetcher(db, env.plan.TablePKs, nil))
-	if !good {
-		return "", "", false
-	}
-	errStr, callOK := plotholeInvokePair(ctx, timeoutMS, act, db, nil, argv)
-	return argStr, errStr, callOK
-}
-
 // runPair runs action a from node; at a's k-th yield point (k>0) it pauses a, runs b to the
 // end, then resumes a. k=0 runs a to the end and then b (sequential a;b).
 func (env *plotholeEnv) runPair(w int, node *plotholeNode, a, b, k int) (res plotholeOut, ok bool) {
@@ -1429,13 +1156,11 @@ func (env *plotholeEnv) runPair(w int, node *plotholeNode, a, b, k int) (res plo
 	if err != nil {
 		return res, false
 	}
-	if env.setState(wk, node.dump) != nil {
+	if env.place(wk, node.dump) != nil {
 		return res, false
 	}
-	db, rec := wk.db, wk.rec
-	for name := range node.bad {
-		rec.pre[name] = true
-	}
+	rec := wk.rec
+	rec.start(node.bad, 0)
 	paused, resume := make(chan struct{}), make(chan struct{})
 	rec.mu.Lock()
 	rec.yieldN, rec.yieldAt, rec.paused, rec.resume = 0, k, paused, resume
@@ -1449,13 +1174,13 @@ func (env *plotholeEnv) runPair(w int, node *plotholeNode, a, b, k int) (res plo
 	}
 	doneA := make(chan done, 1)
 	go func() {
-		x, e, o := env.call(db, ctxA, 2*plan.TimeoutMS, plan.Actions[a], node.ClockStep)
+		x, e, o := env.call(wk, ctxA, 2*plan.TimeoutMS, plan.Actions[a], node.ClockStep)
 		doneA <- done{x, e, o}
 	}()
 	runB := func() bool {
 		ctxB, cancelB := context.WithTimeout(env.clockCtx(context.Background(), node.ClockStep), time.Duration(plan.TimeoutMS)*time.Millisecond)
 		defer cancelB()
-		x, e, o := env.call(db, ctxB, plan.TimeoutMS, plan.Actions[b], node.ClockStep)
+		x, e, o := env.call(wk, ctxB, plan.TimeoutMS, plan.Actions[b], node.ClockStep)
 		res.ArgsB = x
 		if e != "" {
 			res.Err += " | B: " + e
@@ -1565,48 +1290,6 @@ func plotholeInitEnv(t *testing.T, plan *plotholePlan) (*plotholeEnv, func()) {
 
 func (env *plotholeEnv) defaultWorkers() int { return 8 }
 func (env *plotholeEnv) maxYields() int      { return 8 }
-
-func (env *plotholeEnv) inspectLoadedSeed(wk *plotholeWorker, name string, initial bool, pendingCovers []plotholeCover) (plotholeSeedLoad, string) {
-	db := wk.db
-	dbKey, pretty := plotholeKey(db, env.plan)
-	rootKey, _ := plotholeKeyOf(db, env.plan, env.plan.RootTables, false)
-	bad := map[string]bool{}
-	for _, inv := range env.plan.Invariants {
-		if len(plotholeDBIDs(db, inv.SQL)) > 0 {
-			bad[inv.Name] = true
-		}
-	}
-	var coverHits map[string][]string
-	var coverErrs map[string]string
-	if initial && len(bad) == 0 && len(pendingCovers) > 0 {
-		coverHits, coverErrs = env.evalCovers(db, pendingCovers)
-	}
-	var rowCounts map[string]int
-	if initial && len(env.plan.MaxRows) > 0 {
-		rowCounts = map[string]int{}
-		for t := range env.plan.MaxRows {
-			var n int
-			if db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM %q", t)).Scan(&n) == nil {
-				rowCounts[t] = n
-			}
-		}
-	}
-	dump, err := env.state(wk)
-	if err != nil {
-		return plotholeSeedLoad{}, name + ": state: " + err.Error()
-	}
-	return plotholeSeedLoad{
-		dbKey:     dbKey,
-		pretty:    pretty,
-		focus:     plotholeFocus(db, env.plan),
-		root:      rootKey,
-		dump:      dump,
-		bad:       bad,
-		coverHits: coverHits,
-		coverErrs: coverErrs,
-		rowCounts: rowCounts,
-	}, ""
-}
 
 func (env *plotholeEnv) loadSeed(w int, s plotholeSeed, pendingCovers []plotholeCover) (plotholeSeedLoad, string, error) {
 	wk, err := env.worker(w)
