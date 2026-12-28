@@ -875,5 +875,10 @@ func (r *plotholeRunner) emitSummary(reachExpanded, reachQueued, reachDepthCut, 
 	for i, st := range r.stats {
 		r.enc.Encode(plotholeOut{Type: "stat", Action: i, Stats: st.summary()})
 	}
-	r.enc.Encode(plotholeOut{Type: "done", Stats: map[string]any{"states": len(r.nodes), "viol_count": r.violCount, "reach_viol_count": r.reachViol, "reach_expanded": reachExpanded, "reach_queued": reachQueued, "reach_depth_cut": reachDepthCut, "fault_runs": r.faultRuns, "race_runs": raceRuns, "race_states": raceStates, "partial": plotholePartial.Load()}})
+	for _, inv := range r.plan.Invariants {
+		if msg := plotholeUnjudged.get(inv.Name); msg != "" {
+			r.enc.Encode(plotholeOut{Type: "unjudged", Cover: inv.Name, Err: msg})
+		}
+	}
+	r.enc.Encode(plotholeOut{Type: "done", Stats: map[string]any{"states": len(r.nodes), "viol_count": r.violCount, "reach_viol_count": r.reachViol, "reach_expanded": reachExpanded, "reach_queued": reachQueued, "reach_depth_cut": reachDepthCut, "fault_runs": r.faultRuns, "race_runs": raceRuns, "race_states": raceStates, "locked_checks": plotholeUnjudged.locked(), "partial": plotholePartial.Load()}})
 }

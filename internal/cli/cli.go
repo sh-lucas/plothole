@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -123,7 +124,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	if cmd == "check" {
 		only = fs.String("only", "", "override: comma-separated invariant names to check")
-		format = fs.String("format", "", "override: output format (text or json)")
+		format = fs.String("format", "", "override: output format (text, json or markdown)")
 		reach = fs.Int("reach", 0, "override: reachability search depth (0 = off)")
 		reachStates = fs.Int("reach-states", 0, "override: max states expanded by reachability")
 		maxRuns = fs.Int("max-runs", 0, "override: max runs budget")
@@ -163,7 +164,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return failErr(err)
 		}
-		if err := plothole.InspectSeedsWithOpts(stdout, &plothole.Analysis{P: p}, cfg.CheckOpts()); err != nil {
+		if err := plothole.InspectSeeds(stdout, &plothole.Analysis{P: p}, cfg.CheckOpts()); err != nil {
 			return failErr(err)
 		}
 		return 0
@@ -189,7 +190,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		printWriters(stdout, a, fs.Arg(0))
 		return 0
 	case "seeds":
-		if err := plothole.InspectSeedsWithOpts(stdout, a, cfg.CheckOpts()); err != nil {
+		if err := plothole.InspectSeeds(stdout, a, cfg.CheckOpts()); err != nil {
 			return failErr(err)
 		}
 		return 0
@@ -248,8 +249,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		}
 		if setFlags["format"] {
 			f := strings.ToLower(strings.TrimSpace(*format))
-			if f != "text" && f != "json" {
-				return failErr(fmt.Errorf("-format must be text or json, got %q", *format))
+			if !slices.Contains(plothole.OutputFormats, f) {
+				return failErr(fmt.Errorf("-format must be one of %s, got %q", strings.Join(plothole.OutputFormats, ", "), *format))
 			}
 			outFmt = f
 		}
@@ -295,9 +296,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			return failErr(err)
 		}
 		var fmtErr error
-		if outFmt == "json" {
+		switch outFmt {
+		case "json":
 			fmtErr = plothole.FormatJSON(stdout, rep)
-		} else {
+		case "markdown":
+			fmtErr = plothole.FormatMarkdown(stdout, rep)
+		default:
 			fmtErr = plothole.FormatText(stdout, rep)
 		}
 		if fmtErr != nil {

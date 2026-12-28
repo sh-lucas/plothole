@@ -1,0 +1,50 @@
+name: plothole
+description: Check SQL state invariants of a Go + sqlc module by running its real code
+branding:
+  icon: database
+  color: purple
+inputs:
+  config:
+    description: Path to plothole.yaml, from the workspace
+    default: plothole.yaml
+  args:
+    description: Extra flags for `plothole check`, split as a shell does (for example `-timeout 5m`)
+    default: ""
+runs:
+  using: composite
+  steps:
+    # plothole reads the module with the Go it was built with, and compiles it with the same one. So
+    # it is built here, with the version the module asks for or the one plothole needs, whichever is
+    # newer. setup-go turns toolchain downloads off, hence GOTOOLCHAIN.
+    - name: Build plothole
+      shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        SOURCE: ${{ github.action_path }}
+      run: |
+        if [ ! -f "$CONFIG" ]; then
+          echo "::error::plothole: no config file at $CONFIG"
+          exit 2
+        fi
+        module=$(sed -n "s/^module:[[:space:]]*[\"']\{0,1\}\([^\"'#]*\).*/\1/p" "$CONFIG" | sed 's/[[:space:]]*$//' | head -n 1)
+        version=$(cd "$(dirname "$CONFIG")" && cd "${module:-.}" && GOTOOLCHAIN=auto go env GOVERSION)
+        cd "$SOURCE"
+        GOTOOLCHAIN="${version%% *}+auto" GOWORK=off GOFLAGS= go build -buildvcs=false -o "$RUNNER_TEMP/plothole" ./cmd/plothole
+    - name: Run plothole check
+      shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        ARGS: ${{ inputs.args }}
+      run: |
+        args=()
+        words=$(printf '%s' "$ARGS" | xargs -n 1 printf '%s\n') # splits as a shell does, quotes included
+        while IFS= read -r word; do
+          [ -z "$word" ] || args+=("$word")
+        done <<<"$words"
+        report="$RUNNER_TEMP/plothole.md"
+        code=0
+        "$RUNNER_TEMP/plothole" check -c "$CONFIG" "${args[@]}" -format markdown >"$report" || code=$?
+        [ -s "$report" ] || printf '## plothole ⚠️ could not run\n\nThe job log says why.\n' >"$report"
+        cat "$report"
+        cat "$report" >>"$GITHUB_STEP_SUMMARY"
+        exit "$code"

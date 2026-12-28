@@ -1084,12 +1084,10 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 			if !inv.Promise {
 				continue
 			}
-			r, err := conn.QueryContext(ctx, inv.SQL)
+			some, err := anyRow(ctx, conn, inv.SQL)
 			if err != nil {
 				return false, fmt.Errorf("leaves %s: %w", inv.Name, err)
 			}
-			some := r.Next()
-			r.Close()
 			if some {
 				return true, nil
 			}
@@ -1192,12 +1190,10 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 			}
 			if ok {
 				for _, inv := range checkAt[i] {
-					r, err := conn.QueryContext(ctx, inv.SQL)
+					bad, err := anyRow(ctx, conn, inv.SQL)
 					if err != nil {
 						return fmt.Errorf("invariant %s: %w", inv.Name, err)
 					}
-					bad := r.Next()
-					r.Close()
 					if bad {
 						ok = false
 						break
@@ -1302,12 +1298,10 @@ func (g *SeedGen) Generate(db *sql.DB) ([]Seed, *SeedSpace, error) {
 				}
 				if ok {
 					for _, inv := range checkAt[i] {
-						r, err := conn.QueryContext(ctx, inv.SQL)
+						bad, err := anyRow(ctx, conn, inv.SQL)
 						if err != nil {
 							return false, fmt.Errorf("invariant %s: %w", inv.Name, err)
 						}
-						bad := r.Next()
-						r.Close()
 						if bad {
 							ok = false
 							break
@@ -1537,4 +1531,15 @@ func attachPrePG(ctx context.Context, conn *sql.Conn, s *Schema) error {
 		}
 	}
 	return nil
+}
+
+// anyRow reports whether a query returns a row. Some drivers only tell on the first read that a
+// query failed.
+func anyRow(ctx context.Context, conn *sql.Conn, q string) (bool, error) {
+	rows, err := conn.QueryContext(ctx, q)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	return rows.Next(), rows.Err()
 }

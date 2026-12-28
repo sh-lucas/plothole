@@ -3,7 +3,6 @@ package plothole
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -499,8 +498,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	if stderr == nil {
 		stderr = os.Stderr
 	}
-	engine := ResolveEngine(o.Engine, a.P)
-	if engine == "postgres" {
+	if ResolveEngine(o.Engine, a.P) == "postgres" {
 		if !a.usesPgx() {
 			return nil, fmt.Errorf("postgres engine requires github.com/jackc/pgx/v5 in target go.mod")
 		}
@@ -512,21 +510,16 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		return nil, err
 	}
 	invs, covers := spec.Invariants, spec.Covers
-	var fileSeeds []Seed
-	if len(o.SeedFiles) > 0 {
-		fileSeeds, err = LoadSeedFiles(o.SeedFiles)
-		if err != nil {
-			return nil, err
-		}
-	}
 	// The state space (cone, root, legal pre-states) always comes from every invariant: -only
 	// narrows what is checked and reported, not what the search can see. A table that gates an
 	// entrypoint is often referenced by another invariant only; dropping it from the abstract
 	// state would freeze it and hide paths the full run finds.
-	allInvs := slices.Clone(invs)
-	for _, l := range spec.Leaves { // what a promise reads is part of the state too
-		allInvs = append(allInvs, &Invariant{Name: l.Name, SQL: l.SQL, Refs: l.Refs, Promise: true})
+	st, err := a.openStates(o, spec)
+	if err != nil {
+		return nil, err
 	}
+	defer st.close()
+	engine, schema, space, seeds, files, now, colValues := st.engine, st.schema, st.space, st.seeds, st.files, st.now, st.colValues
 	if o.Only != "" {
 		keep := map[string]bool{}
 		for _, n := range strings.Split(o.Only, ",") {
@@ -553,157 +546,8 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		}
 		covers = fc
 	}
-	files, err := a.P.SchemaSQLText()
-	if err != nil {
-		return nil, err
-	}
-
-	var (
-		schema   *Schema
-		pgEnv    *pgRunEnv
-		adminDSN string
-		dsnEnv   string
-		seeds    []Seed
-		space    *SeedSpace
-	)
-	colValues := map[string][]string{}
-	for k, v := range o.ColumnValues {
-		colValues[strings.ToLower(k)] = v
-	}
-	now := time.Now().UTC().Truncate(time.Second)
-	var entryRe, excludeRe *regexp.Regexp
-	if o.Entries != "" {
-		if entryRe, err = regexp.Compile(o.Entries); err != nil {
-			return nil, fmt.Errorf("entries.include: %w", err)
-		}
-	}
-	if o.EntriesExclude != "" {
-		if excludeRe, err = regexp.Compile(o.EntriesExclude); err != nil {
-			return nil, fmt.Errorf("entries.exclude: %w", err)
-		}
-	}
-	var relevant []*Entry
-	inserted := map[string]bool{} // tables a checked entrypoint inserts into
-	selectEntries := func(sg *SeedGen) error {
-		sp, err := sg.Space()
-		if err != nil {
-			return err
-		}
-		cone := map[string]bool{}
-		for _, ct := range sp.Tables {
-			cone[ct.T.Name] = true
-		}
-		sg.Inserted = inserted
-		addSideWrites(sg.S, a.Entries)
-		for _, e := range a.Entries {
-			if entryRe != nil && !entryRe.MatchString(e.Key) {
-				continue
-			}
-			if excludeRe != nil && excludeRe.MatchString(e.Key) {
-				continue
-			}
-			if !entryWritesAny(e, cone) {
-				continue
-			}
-			relevant = append(relevant, e)
-			for _, w := range e.Writes {
-				if w.DML.Kind == "INSERT" {
-					sg.Inserted[w.DML.Table] = true
-				}
-			}
-		}
-		return nil
-	}
-
-	if engine == "postgres" {
-		dsnEnv = o.Postgres.DSNEnv
-		if dsnEnv == "" {
-			dsnEnv = "PLOTHOLE_PG_DSN"
-		}
-		adminDSN = os.Getenv(dsnEnv)
-		if strings.TrimSpace(adminDSN) == "" {
-			return nil, fmt.Errorf("postgres DSN environment variable %s is not set", dsnEnv)
-		}
-		var pgErr error
-		pgEnv, schema, pgErr = NewPGRunEnv(context.Background(), adminDSN, files)
-		if pgErr != nil {
-			return nil, pgErr
-		}
-		defer pgEnv.Cleanup()
-		expandSpecViews(schema, allInvs, covers, spec.Leaves)
-		sg := &SeedGen{
-			S:            schema,
-			Invs:         allInvs,
-			Dialect:      "postgres",
-			Now:          now.Format("2006-01-02 15:04:05"),
-			MaxChildren:  2,
-			MaxSeeds:     o.MaxSeeds,
-			MaxCand:      20000,
-			Pref:         CodePrefs(a.P),
-			Inserts:      a.P.inserts(),
-			ColumnValues: colValues,
-		}
-		if err := selectEntries(sg); err != nil {
-			return nil, err
-		}
-		if o.OnlySeedFiles {
-			space, err = sg.Space()
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			sdb, closeSeedDB, err := pgEnv.OpenSeedDB(context.Background())
-			if err != nil {
-				return nil, err
-			}
-			seeds, space, err = sg.Initials(sdb)
-			closeSeedDB()
-			if err != nil {
-				return nil, err
-			}
-		}
-	} else {
-		var sdb *sql.DB
-		schema, sdb, err = LoadSchema(files)
-		if err != nil {
-			return nil, err
-		}
-		defer sdb.Close()
-		expandSpecViews(schema, allInvs, covers, spec.Leaves)
-		sg := &SeedGen{
-			S:            schema,
-			Invs:         allInvs,
-			Dialect:      "sqlite",
-			Now:          now.Format("2006-01-02 15:04:05"),
-			MaxChildren:  2,
-			MaxSeeds:     o.MaxSeeds,
-			MaxCand:      2000000,
-			Pref:         CodePrefs(a.P),
-			Inserts:      a.P.inserts(),
-			ColumnValues: colValues,
-		}
-		if err := selectEntries(sg); err != nil {
-			return nil, err
-		}
-		if o.OnlySeedFiles {
-			space, err = sg.Space()
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			seeds, space, err = sg.Initials(sdb)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-	if len(fileSeeds) > 0 {
-		seeds = append(append([]Seed(nil), fileSeeds...), seeds...)
-		space.Initial += len(fileSeeds)
-		space.Kept = len(seeds)
-	}
 	_, stateTables, focusTables := buildStateTables(space, colValues)
-	parents := trackParents(schema, stateTables, inserted)
+	parents := trackParents(schema, stateTables, st.inserted)
 	numBuckets := map[string]map[string][]float64{}
 	if len(o.NumericBuckets) > 0 {
 		bkeys := make([]string, 0, len(o.NumericBuckets))
@@ -758,7 +602,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			}
 		}()
 	}
-	h, err := a.generate(work, relevant, engine, o.Guards)
+	h, err := a.generate(work, st.entries, engine, o.Guards)
 	if err != nil {
 		return nil, err
 	}
@@ -881,7 +725,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		run := exec.CommandContext(ctx, bin, "-test.run", "^TestPlothole$", "-test.v", "-test.timeout", "0")
 		run.Dir = work
 		if engine == "postgres" {
-			run.Env = sanitizedChildEnv(dsnEnv, "PLOTHOLE_PG_ADMIN_DSN="+pgEnv.ResolvedAdminDSN())
+			run.Env = sanitizedChildEnv(st.dsnEnv, "PLOTHOLE_PG_ADMIN_DSN="+st.pg.ResolvedAdminDSN())
 		} else {
 			run.Env = sanitizedChildEnv("")
 		}
@@ -984,8 +828,8 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		MaxViolEx:        3,
 	}
 	if engine == "postgres" {
-		pl.PGTemplateDB = pgEnv.TemplateDB
-		pl.PGPrefix = pgEnv.Prefix
+		pl.PGTemplateDB = st.pg.TemplateDB
+		pl.PGPrefix = st.pg.Prefix
 		pl.TopoTables = schema.TopoOrder()
 		intraTx := true
 		if o.Postgres.IntraTxRaces != nil {
@@ -1080,8 +924,8 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		if n < 1 {
 			n = 1
 		}
-		if n < len(fileSeeds) {
-			n = len(fileSeeds)
+		if n < st.fileSeeds {
+			n = st.fileSeeds
 		}
 		if n < len(seeds) {
 			seeds = seeds[:n] // file seeds are first and preserved; synthetic prefix stays stratified
@@ -1147,6 +991,11 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	if o.Guards {
 		rep := &Report{SchemaVersion: ReportSchemaVersion, ContextNotes: h.ctxNotes, Entrypoints: len(h.entries)}
 		rep.Guards = res.reportGuards(h.guards, a.P.Queries, actions, focusColumns(space), a)
+		for _, inv := range invs {
+			if msg := res.unjudged[inv.Name]; msg != "" {
+				rep.ContextNotes = append(rep.ContextNotes, fmt.Sprintf("the query of %s failed in some state, so a rule it watches may show as unwatched: %s", inv.Name, oneLine(msg)))
+			}
+		}
 		if res.partial {
 			rep.ContextNotes = append(rep.ContextNotes, "the time budget ran out: more time trips more rules (-timeout)")
 		}
@@ -1334,133 +1183,6 @@ func (b *syncBuffer) Bytes() []byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]byte(nil), b.buf.Bytes()...)
-}
-
-// InspectSeeds enumerates the pre-state space for invFile and prints a summary to w.
-func InspectSeeds(w io.Writer, a *Analysis, invFile string, colValues ...map[string][]string) error {
-	var cv map[string][]string
-	if len(colValues) > 0 {
-		cv = colValues[0]
-	}
-	return InspectSeedsWithOpts(w, a, CheckOpts{InvFile: invFile, ColumnValues: cv})
-}
-
-// InspectSeedsWithOpts enumerates the pre-state space using engine/postgres settings from o.
-func InspectSeedsWithOpts(w io.Writer, a *Analysis, o CheckOpts) error {
-	if w == nil {
-		w = os.Stdout
-	}
-	invs, err := ParseInvariants(o.InvFile)
-	if err != nil {
-		return err
-	}
-	var fileSeeds []Seed
-	if len(o.SeedFiles) > 0 {
-		fileSeeds, err = LoadSeedFiles(o.SeedFiles)
-		if err != nil {
-			return err
-		}
-	}
-	files, err := a.P.SchemaSQLText()
-	if err != nil {
-		return err
-	}
-	engine := ResolveEngine(o.Engine, a.P)
-	colValues := map[string][]string{}
-	for k, v := range o.ColumnValues {
-		colValues[strings.ToLower(k)] = v
-	}
-	t0 := time.Now()
-	var (
-		seeds []Seed
-		sp    *SeedSpace
-	)
-	if engine == "postgres" {
-		dsnEnv := o.Postgres.DSNEnv
-		if dsnEnv == "" {
-			dsnEnv = "PLOTHOLE_PG_DSN"
-		}
-		adminDSN := os.Getenv(dsnEnv)
-		if strings.TrimSpace(adminDSN) == "" {
-			return fmt.Errorf("postgres DSN environment variable %s is not set", dsnEnv)
-		}
-		pgEnv, s, err := NewPGRunEnv(context.Background(), adminDSN, files)
-		if err != nil {
-			return err
-		}
-		defer pgEnv.Cleanup()
-		expandSpecViews(s, invs, nil, nil)
-		g := &SeedGen{S: s, Invs: invs, Dialect: "postgres", Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 20000, Inserts: a.P.inserts(), ColumnValues: colValues, Inserted: insertedBy(a.Entries)}
-		if o.OnlySeedFiles {
-			sp, err = g.Space()
-			if err != nil {
-				return err
-			}
-		} else {
-			db, closeDB, err := pgEnv.OpenSeedDB(context.Background())
-			if err != nil {
-				return err
-			}
-			defer closeDB()
-			seeds, sp, err = g.Initials(db)
-			if err != nil {
-				return err
-			}
-		}
-	} else {
-		s, db, err := LoadSchema(files)
-		if err != nil {
-			return err
-		}
-		defer db.Close()
-		g := &SeedGen{S: s, Invs: invs, Dialect: "sqlite", Now: time.Now().UTC().Format("2006-01-02 15:04:05"), MaxChildren: 2, MaxSeeds: 100000, MaxCand: 2000000, Inserts: a.P.inserts(), ColumnValues: colValues, Inserted: insertedBy(a.Entries)}
-		if o.OnlySeedFiles {
-			sp, err = g.Space()
-			if err != nil {
-				return err
-			}
-		} else {
-			seeds, sp, err = g.Initials(db)
-			if err != nil {
-				return err
-			}
-		}
-	}
-	if len(fileSeeds) > 0 {
-		seeds = append(append([]Seed(nil), fileSeeds...), seeds...)
-		sp.Initial += len(fileSeeds)
-		sp.Kept = len(seeds)
-	}
-	fmt.Fprintf(w, "root %s; catalog %v; completion %v\n", sp.Root, sp.Catalog, sp.Completion)
-	for _, ct := range sp.Tables {
-		var vs []string
-		for _, c := range ct.Vars {
-			vs = append(vs, c.Name)
-		}
-		fmt.Fprintf(w, "  %-22s parent=%-12s depth=%d vars=%v tuples=%d\n", ct.T.Name, ct.Parent, ct.Depth, vs, len(ct.Tuples))
-	}
-	fmt.Fprintf(w, "candidates %d legal %d kept %d initial %d truncated %v sampled %v in %s\n", sp.Candidates, sp.Legal, sp.Kept, sp.Initial, sp.Truncated, sp.Sampled, time.Since(t0).Round(time.Millisecond))
-	if sp.Fallback {
-		fmt.Fprintln(w, sp.bootstrapNote())
-	}
-	if len(seeds) > 0 && os.Getenv("PLOTHOLE_SHOW") != "" {
-		for _, st := range seeds[len(seeds)/2].Stmts {
-			fmt.Fprintln(w, "   ", st)
-		}
-	}
-	return nil
-}
-
-func insertedBy(entries []*Entry) map[string]bool {
-	out := map[string]bool{}
-	for _, e := range entries {
-		for _, w := range e.Writes {
-			if w.DML.Kind == "INSERT" {
-				out[w.DML.Table] = true
-			}
-		}
-	}
-	return out
 }
 
 var (
