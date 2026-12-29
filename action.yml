@@ -1,4 +1,4 @@
-name: plothole
+name: plothole-go
 description: Check SQL state invariants of a Go + sqlc module by running its real code
 branding:
   icon: database
