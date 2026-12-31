@@ -7,7 +7,8 @@
   "pg_billing": {
     "reachable": ["active_paid_is_covered", "past_due_has_open_invoice"],
     "races": ["one_live_subscription_per_customer", "one_trial_per_customer"],
-    "holds": ["one_live_subscription_per_customer", "one_trial_per_customer", "canceled_has_no_open_invoice"]
+    "holds": ["one_live_subscription_per_customer", "one_trial_per_customer", "canceled_has_no_open_invoice"],
+    "weak_holds": ["one_live_subscription_per_customer", "one_trial_per_customer"]
   },
   "dispatch": {
     "reachable": ["one_accepted_offer_per_job", "only_staff_pays"],

@@ -748,8 +748,8 @@ func TestLoadSeedReuseNoLegalTimeoutAndExplicitCtx(t *testing.T) {
 func TestReportCoverageIncludesZeroRunEntries(t *testing.T) {
 	invs := []*Invariant{{Name: "ok_inv", Doc: "always ok", Refs: &SQLRefs{Tables: []string{"t"}}}}
 	sp := &SeedSpace{Root: "t"}
-	eRan := &Entry{Key: "pkg.Svc.Ran", Writes: map[string]*Query{"q1": {DML: &DML{Table: "t"}}}}
-	eZero := &Entry{Key: "pkg.Svc.NeverResolved", Writes: map[string]*Query{"q2": {DML: &DML{Table: "t"}}}}
+	eRan := &Entry{Key: "pkg.Svc.Ran", Writes: map[string]*Query{"q1": {DML: []*DML{{Table: "t"}}}}}
+	eZero := &Entry{Key: "pkg.Svc.NeverResolved", Writes: map[string]*Query{"q2": {DML: []*DML{{Table: "t"}}}}}
 	h := &harness{
 		entries: []*Entry{eRan, eZero},
 		unwired: map[string]string{},
@@ -764,8 +764,8 @@ func TestReportCoverageIncludesZeroRunEntries(t *testing.T) {
 			0: {"runs": float64(5), "reach_runs": float64(5), "reach_ok": float64(5), "ok_wrote": float64(5)},
 			1: {"runs": float64(0), "reach_runs": float64(0), "reach_ok": float64(0), "ok_wrote": float64(0)},
 		},
-		violCount: map[string]int{},
-		reachViol: map[string]int{},
+		violCount: map[invAction]int{},
+		reachViol: map[invAction]int{},
 	}
 	rep := buildReport(invs, sp, nil, actions, h, res, time.Second, time.Second, PolicyCfg{})
 	if len(rep.Coverage) != 2 {

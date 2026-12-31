@@ -10,8 +10,9 @@ import (
 // predicates. Dialect specifics stay here so a Postgres reader can replace it later.
 
 type tok struct {
-	k string // i=ident, k=keyword-ish ident, s=string, n=number, p=param, o=operator/punct
-	v string
+	k      string // i=ident, s=string, n=number, p=param, o=operator/punct
+	v      string
+	quoted bool
 }
 
 func tokenize(sql string) []tok {
@@ -49,35 +50,35 @@ func tokenize(sql string) []tok {
 				b.WriteByte(s[j])
 				j++
 			}
-			out = append(out, tok{"s", b.String()})
+			out = append(out, tok{k: "s", v: b.String()})
 			i = j + 1
 		case c == '"' || c == '`':
 			j := strings.IndexByte(s[i+1:], c)
 			if j < 0 {
 				j = len(s) - i - 1
 			}
-			out = append(out, tok{"i", s[i+1 : i+1+j]})
+			out = append(out, tok{k: "i", v: s[i+1 : i+1+j], quoted: true})
 			i += j + 2
 		case c >= '0' && c <= '9':
 			j := i
 			for j < len(s) && (s[j] >= '0' && s[j] <= '9' || s[j] == '.') {
 				j++
 			}
-			out = append(out, tok{"n", s[i:j]})
+			out = append(out, tok{k: "n", v: s[i:j]})
 			i = j
 		case c == '?' || c == '$' || ((c == '@' || c == ':') && i+1 < len(s) && isIdentStart(s[i+1])):
 			j := i + 1
 			for j < len(s) && isIdentChar(s[j]) {
 				j++
 			}
-			out = append(out, tok{"p", s[i:j]})
+			out = append(out, tok{k: "p", v: s[i:j]})
 			i = j
 		case isIdentStart(c):
 			j := i
 			for j < len(s) && isIdentChar(s[j]) {
 				j++
 			}
-			out = append(out, tok{"i", s[i:j]})
+			out = append(out, tok{k: "i", v: s[i:j]})
 			i = j
 		default:
 			two := ""
@@ -86,11 +87,11 @@ func tokenize(sql string) []tok {
 			}
 			switch two {
 			case "<>", "!=", "<=", ">=", "||", "==", "::":
-				out = append(out, tok{"o", two})
+				out = append(out, tok{k: "o", v: two})
 				i += 2
 				continue
 			}
-			out = append(out, tok{"o", string(c)})
+			out = append(out, tok{k: "o", v: string(c)})
 			i++
 		}
 	}
@@ -99,7 +100,7 @@ func tokenize(sql string) []tok {
 	for i := 0; i < len(out); i++ {
 		if i+5 < len(out) && out[i].k == "i" && strings.EqualFold(out[i].v, "sqlc") && out[i+1].v == "." &&
 			out[i+3].v == "(" && out[i+5].v == ")" {
-			res = append(res, tok{"p", "@" + out[i+4].v})
+			res = append(res, tok{k: "p", v: "@" + out[i+4].v})
 			i += 5
 			continue
 		}
@@ -111,7 +112,7 @@ func tokenize(sql string) []tok {
 func isIdentStart(c byte) bool { return c == '_' || (c|0x20 >= 'a' && c|0x20 <= 'z') }
 func isIdentChar(c byte) bool  { return isIdentStart(c) || (c >= '0' && c <= '9') }
 
-func (t tok) is(kw string) bool { return t.k == "i" && strings.EqualFold(t.v, kw) }
+func (t tok) is(kw string) bool { return t.k == "i" && !t.quoted && strings.EqualFold(t.v, kw) }
 
 // ValExpr classifies the right-hand side of an assignment or comparison.
 type ValExpr struct {
@@ -466,40 +467,102 @@ func parseTableRef(ts []tok, i int) (string, int) {
 	return strings.ToLower(ts[i].v), i + 1
 }
 
-// tablesRead lists identifiers that follow FROM or JOIN (stripping optional schema qualifier like public.).
-func tablesRead(ts []tok) []string {
-	seen := map[string]bool{}
-	var out []string
-	for i := 0; i+1 < len(ts); i++ {
-		if ts[i].is("from") || ts[i].is("join") {
-			j := i + 1
-			if j < len(ts) && ts[j].is("only") {
-				j++
-			}
-			if j < len(ts) && ts[j].k == "i" && !isSQLKeyword(ts[j].v) {
-				n, _ := parseTableRef(ts, j)
-				if n != "" && !seen[n] {
-					seen[n] = true
-					out = append(out, n)
+// fromRef is one table of a FROM clause.
+type fromRef struct{ schema, table, alias string }
+
+// fromTables reads the tables of every FROM clause in ts, in order: the ones after a comma or a
+// JOIN, inside parentheses and in subqueries included. The FROM of IS DISTINCT FROM and of
+// EXTRACT(x FROM y) starts no list, and what is called like a function is not a table.
+func fromTables(ts []tok) []fromRef {
+	type level struct { // one per open parenthesis
+		query bool // a SELECT, UPDATE or DELETE started here, so a FROM may follow
+		list  bool // inside a FROM clause: a comma brings another table
+	}
+	levels := []level{{}}
+	var out []fromRef
+	next := false // the coming token starts an item of the list
+	for i := 0; i < len(ts); i++ {
+		t, lv, item := ts[i], &levels[len(levels)-1], next
+		next = false
+		if t.k == "o" {
+			switch t.v {
+			case "(": // FROM (a JOIN b ON ...) is still the list; a subquery there says SELECT
+				levels = append(levels, level{list: item})
+				next = item
+			case ")":
+				if len(levels) > 1 {
+					levels = levels[:len(levels)-1]
 				}
+			case ",":
+				next = lv.list
+			case ";":
+				*lv = level{}
+			}
+			continue
+		}
+		if t.k != "i" {
+			continue
+		}
+		if !t.quoted {
+			switch strings.ToLower(t.v) {
+			case "select", "update", "delete":
+				*lv = level{query: true}
+				continue
+			case "from":
+				distinct := i >= 2 && ts[i-1].is("distinct") && (ts[i-2].is("is") || ts[i-2].is("not"))
+				if lv.query && !distinct {
+					lv.list, next = true, true
+				}
+				continue
+			case "join":
+				lv.list, next = true, true
+				continue
+			case "where", "group", "having", "window", "order", "limit", "offset", "fetch", "for", "union", "except",
+				"intersect", "returning", "set", "values":
+				lv.list = false
+				continue
+			case "lateral", "only":
+				next = item
+				continue
 			}
 		}
+		if !item || (!t.quoted && isSQLKeyword(t.v)) {
+			continue
+		}
+		r := fromRef{table: strings.ToLower(t.v)}
+		if i+2 < len(ts) && ts[i+1].v == "." && ts[i+2].k == "i" {
+			r.schema, r.table = r.table, strings.ToLower(ts[i+2].v)
+			i += 2
+		}
+		if i+1 < len(ts) && ts[i+1].k == "o" && ts[i+1].v == "(" {
+			continue
+		}
+		j := i + 1
+		if j < len(ts) && ts[j].is("as") {
+			j++
+		}
+		if j < len(ts) && ts[j].k == "i" && (ts[j].quoted || !isSQLKeyword(ts[j].v)) {
+			r.alias = strings.ToLower(ts[j].v)
+		}
+		out = append(out, r)
 	}
 	return out
 }
 
-// ParseStatement returns the DML summary (nil for reads) and the tables read.
-func ParseStatement(sql string) (*DML, []string) {
+// ParseStatement returns everything a statement writes (nil for reads) and the tables it reads.
+// WITH paid AS (UPDATE ...) INSERT ... writes twice: the parts come in the order they are written.
+func ParseStatement(sql string) ([]*DML, []string) {
 	ts := tokenize(sql)
-	reads := tablesRead(ts)
-	if len(ts) == 0 || ts[0].is("select") {
-		return nil, reads
+	var writes []*DML
+	add := func(ts []tok) {
+		if d := parseDMLTokens(ts); d != nil {
+			writes = append(writes, d)
+		}
 	}
-	start := -1
-	depth := 0
-	for i := 0; i < len(ts); i++ {
-		if ts[i].k == "o" {
-			switch ts[i].v {
+	depth, main := 0, false // main: the statement itself was found
+	for i, t := range ts {
+		if t.k == "o" {
+			switch t.v {
 			case "(":
 				depth++
 			case ")":
@@ -507,50 +570,31 @@ func ParseStatement(sql string) (*DML, []string) {
 			}
 			continue
 		}
-		if depth == 0 && (ts[i].is("insert") || ts[i].is("update") || ts[i].is("delete") || ts[i].is("replace")) {
-			if ts[i].is("update") && i > 0 && ts[i-1].is("for") {
-				continue
-			}
-			start = i
-			break
+		switch {
+		case depth == 0 && t.is("select"):
+			main = true
+		case !startsWrite(ts[i:]):
+		case i > 0 && ts[i-1].k == "o" && ts[i-1].v == "(":
+			add(ts[i:matchParen(ts, i-1)])
+		case depth == 0 && !main && (i == 0 || !ts[i-1].is("for") && !ts[i-1].is("key")): // SELECT ... FOR [NO KEY] UPDATE
+			main = true
+			add(ts[i:])
 		}
 	}
-	if start < 0 {
-		// Handle data-modifying CTEs like: WITH upd AS (UPDATE t SET ... RETURNING *) SELECT ...
-		if len(ts) > 0 && ts[0].is("with") {
-			for i := 1; i < len(ts); i++ {
-				if ts[i].k == "o" && ts[i].v == "(" {
-					end := matchParen(ts, i)
-					if end > i+1 {
-						inner := ts[i+1 : end]
-						if d := parseDMLTokens(inner); d != nil {
-							var r2 []string
-							for _, t := range reads {
-								if t != d.Table {
-									r2 = append(r2, t)
-								}
-							}
-							return d, r2
-						}
-					}
-					i = end
-				}
-			}
-		}
-		return nil, reads
-	}
-	d := parseDMLTokens(ts[start:])
-	if d == nil {
-		return nil, reads
-	}
-	// the target is written, not (only) read
-	var r2 []string
-	for _, t := range reads {
-		if t != d.Table {
-			r2 = append(r2, t)
+	var reads []string
+	for _, r := range fromTables(ts) {
+		// a target is written, not (only) read
+		if !slices.Contains(reads, r.table) && !slices.ContainsFunc(writes, func(d *DML) bool { return d.Table == r.table }) {
+			reads = append(reads, r.table)
 		}
 	}
-	return d, r2
+	return writes, reads
+}
+
+// startsWrite reports whether ts begins with INSERT INTO, REPLACE INTO, UPDATE or DELETE. REPLACE
+// is also a function.
+func startsWrite(ts []tok) bool {
+	return ts[0].is("insert") || ts[0].is("update") || ts[0].is("delete") || ts[0].is("replace") && len(ts) > 1 && ts[1].is("into")
 }
 
 func parseDMLTokens(ts []tok) *DML {
@@ -671,34 +715,19 @@ type SQLRefs struct {
 func Refs(sql string) *SQLRefs {
 	ts := tokenize(sql)
 	r := &SQLRefs{Alias: map[string]string{}, Columns: map[string][]string{}}
-	seen := map[string]bool{}
-	for i := 0; i+1 < len(ts); i++ {
-		if (ts[i].is("from") || ts[i].is("join")) && ts[i+1].k == "i" && !isSQLKeyword(ts[i+1].v) {
-			t := strings.ToLower(ts[i+1].v)
-			if i+3 < len(ts) && ts[i+2].v == "." && ts[i+3].k == "i" {
-				// schema.<table> (e.g. pre.account or public.account)
-				schemaName := t
-				t = strings.ToLower(ts[i+3].v)
-				if schemaName == "pre" {
-					r.Pre = append(r.Pre, t)
-				}
-				i += 2
-			}
-			if !seen[t] {
-				seen[t] = true
-				r.Tables = append(r.Tables, t)
-			}
-			if r.Root == "" {
-				r.Root = t
-			}
-			r.Alias[t] = t
-			j := i + 2
-			if j < len(ts) && ts[j].is("as") {
-				j++
-			}
-			if j < len(ts) && ts[j].k == "i" && !isSQLKeyword(ts[j].v) {
-				r.Alias[strings.ToLower(ts[j].v)] = t
-			}
+	for _, f := range fromTables(ts) {
+		if f.schema == "pre" {
+			r.Pre = append(r.Pre, f.table)
+		}
+		if !slices.Contains(r.Tables, f.table) {
+			r.Tables = append(r.Tables, f.table)
+		}
+		if r.Root == "" {
+			r.Root = f.table
+		}
+		r.Alias[f.table] = f.table
+		if f.alias != "" {
+			r.Alias[f.alias] = f.table
 		}
 	}
 	cs := map[string]map[string]bool{}

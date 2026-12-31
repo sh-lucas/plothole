@@ -48,6 +48,7 @@ type plotholeRunner struct {
 	idemCandSeen     map[string]bool
 	idemCandPerEntry map[string]int
 	covered          map[string]bool
+	hadRows          map[string]bool // plan.Judged tables that had a row in some reached state
 	coverErrs        map[string]string
 	factID           map[string]int
 	fired            map[string][]plotholeJob               // guard or query -> calls that got to it
@@ -95,6 +96,7 @@ func newPlotholeRunner(plan *plotholePlan, env *plotholeEnv, enc *json.Encoder, 
 		idemCandSeen:     map[string]bool{},
 		idemCandPerEntry: map[string]int{},
 		covered:          map[string]bool{},
+		hadRows:          map[string]bool{},
 		coverErrs:        map[string]string{},
 	}
 }
@@ -226,6 +228,14 @@ func (r *plotholeRunner) bumpMaxRows(counts map[string]int) {
 	}
 }
 
+func (r *plotholeRunner) noteRows(rows map[string]int) {
+	for _, t := range r.plan.Judged {
+		if rows[t] > 0 {
+			r.hadRows[t] = true
+		}
+	}
+}
+
 func (r *plotholeRunner) addLoadedSeed(seedName string, initial, explicit bool, sl plotholeSeedLoad) {
 	r.recordCoverErrs(sl.coverErrs)
 	key := r.stateKey(sl.dbKey, 0)
@@ -255,6 +265,7 @@ func (r *plotholeRunner) addLoadedSeed(seedName string, initial, explicit bool, 
 	r.nodes = append(r.nodes, n)
 	if initial {
 		r.bumpMaxRows(sl.rowCounts)
+		r.noteRows(sl.rowCounts)
 		r.initial = append(r.initial, n)
 	} else {
 		r.legal = append(r.legal, n)
@@ -378,13 +389,14 @@ func (r *plotholeRunner) loadSeeds(t *testing.T) {
 const plotholeTwinRuns = 40
 
 // noteTwins counts how often a learned argument ends exactly like an earlier one of its entrypoint
-// from the same state: same rows, down to the columns the search does not track. After
+// from the same state, in the same context: same rows, down to the columns the search does not track. After
 // plotholeTwinRuns times it stops running. A refusal says nothing: another state may tell the two
 // apart.
 func (r *plotholeRunner) noteTwins(jobs []plotholeJob, results []plotholeJobResult) {
 	type at struct {
 		node  int
 		entry string
+		ctx   string // who calls: another role may end the same here and not elsewhere
 		end   string
 	}
 	seen := map[at]bool{}
@@ -401,7 +413,8 @@ func (r *plotholeRunner) noteTwins(jobs []plotholeJob, results []plotholeJobResu
 			}
 			end = res.sum
 		}
-		k := at{jobs[i].node.ID, a.Entry, end}
+		ctx, _ := json.Marshal(a.Ctx)
+		k := at{jobs[i].node.ID, a.Entry, string(ctx), end}
 		switch {
 		case !a.Extra:
 		case len(res.out.Viol) > 0 || !seen[k]:
@@ -496,7 +509,7 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 						continue
 					}
 					results[i] = r.env.run(w+1, jobs[i], grow, pendingCovers)
-					if len(results[i].newDump) > 0 && len(r.plan.Actions[jobs[i].action].Args) > 0 {
+					if results[i].newDump != nil && len(r.plan.Actions[jobs[i].action].Args) > 0 {
 						results[i].sum = plotholeDumpSum(results[i].newDump)
 					}
 				}
@@ -595,6 +608,9 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 		if !res.changed && res.effect && res.out.done() && len(res.out.Viol) == 0 && j.node.Reach {
 			r.touched[j.node.ID] = append(r.touched[j.node.ID], plotholeEff{j.action, res.yields})
 		}
+		if j.node.Reach {
+			r.noteRows(res.rows)
+		}
 		var afterNode *plotholeNode
 		if grow && res.changed && res.newKey != "" && !res.tooBig {
 			if ex := r.seen[res.newKey]; ex != nil && !ex.Reach && !r.expanded[res.newKey] {
@@ -662,7 +678,7 @@ func (r *plotholeRunner) expand(frontier []*plotholeNode, depth int, grow bool) 
 			}
 		}
 		if grow && j.node.Reach && r.plan.Actions[j.action].Idempotent &&
-			res.changed && res.out.InfraErr == "" && res.out.Err == "" && res.out.Panic == "" && len(res.out.Viol) == 0 && len(res.newDump) > 0 {
+			res.changed && res.out.InfraErr == "" && res.out.Err == "" && res.out.Panic == "" && len(res.out.Viol) == 0 && res.newDump != nil {
 			entry := r.plan.Actions[j.action].Entry
 			ck := fmt.Sprintf("%s|%d|%s|%s", entry, j.action, res.newKey, res.out.Args)
 			if !r.idemCandSeen[ck] && r.idemCandPerEntry[entry] < 16 {
@@ -880,5 +896,5 @@ func (r *plotholeRunner) emitSummary(reachExpanded, reachQueued, reachDepthCut, 
 			r.enc.Encode(plotholeOut{Type: "unjudged", Cover: inv.Name, Err: msg})
 		}
 	}
-	r.enc.Encode(plotholeOut{Type: "done", Stats: map[string]any{"states": len(r.nodes), "viol_count": r.violCount, "reach_viol_count": r.reachViol, "reach_expanded": reachExpanded, "reach_queued": reachQueued, "reach_depth_cut": reachDepthCut, "fault_runs": r.faultRuns, "race_runs": raceRuns, "race_states": raceStates, "locked_checks": plotholeUnjudged.locked(), "partial": plotholePartial.Load()}})
+	r.enc.Encode(plotholeOut{Type: "done", Stats: map[string]any{"states": len(r.nodes), "viol_count": r.violCount, "reach_viol_count": r.reachViol, "reach_expanded": reachExpanded, "reach_queued": reachQueued, "reach_depth_cut": reachDepthCut, "fault_runs": r.faultRuns, "race_runs": raceRuns, "race_states": raceStates, "locked_checks": plotholeUnjudged.locked(), "tables": r.hadRows, "partial": plotholePartial.Load()}})
 }

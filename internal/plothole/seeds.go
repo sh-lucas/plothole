@@ -19,6 +19,7 @@ type Seed struct {
 	Name    string   `json:"name"`
 	Stmts   []string `json:"stmts"`
 	Initial bool     `json:"initial,omitempty"` // root row(s) with no dependent rows: start of reachability search
+	File    string   `json:"-"`                 // the seed file it comes from
 }
 
 // coneTable is a table referenced by the invariants, placed in the row tree.

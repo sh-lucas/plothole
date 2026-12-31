@@ -671,9 +671,11 @@ func (ig *inputGen) inferIDTable(name string, t types.Type) (string, string, boo
 		seen := map[string]bool{}
 		if ig.entry != nil {
 			for _, q := range ig.entry.Writes {
-				if q.DML != nil && !seen[q.DML.Table] {
-					seen[q.DML.Table] = true
-					ordered = append(ordered, q.DML.Table)
+				for _, d := range q.DML {
+					if !seen[d.Table] {
+						seen[d.Table] = true
+						ordered = append(ordered, d.Table)
+					}
 				}
 			}
 			for _, q := range ig.entry.Reads {
@@ -734,35 +736,34 @@ func (ig *inputGen) inferIDTable(name string, t types.Type) (string, string, boo
 	}
 	score := map[string]int{}
 	for _, q := range ig.entry.Writes {
-		if q.DML == nil {
-			continue
-		}
 		wp := whereParamCols(q.SQL)
-		wt := ig.schema.Tables[q.DML.Table]
-		switch q.DML.Kind {
-		case "UPDATE", "DELETE":
-			if wt != nil {
-				if pkName, ok := cands[wt.Name]; ok {
-					if wp[pkName] {
-						score[wt.Name] += 10
-					} else {
-						score[wt.Name] += 2
+		for _, d := range q.DML {
+			wt := ig.schema.Tables[d.Table]
+			switch d.Kind {
+			case "UPDATE", "DELETE":
+				if wt != nil {
+					if pkName, ok := cands[wt.Name]; ok {
+						if wp[pkName] {
+							score[wt.Name] += 10
+						} else {
+							score[wt.Name] += 2
+						}
 					}
-				}
-				for colName := range wp {
-					if fc := wt.ByName[colName]; fc != nil && fc.FKTable != "" {
-						if _, ok := cands[fc.FKTable]; ok {
-							score[fc.FKTable] += 6
+					for colName := range wp {
+						if fc := wt.ByName[colName]; fc != nil && fc.FKTable != "" {
+							if _, ok := cands[fc.FKTable]; ok {
+								score[fc.FKTable] += 6
+							}
 						}
 					}
 				}
-			}
-		case "INSERT":
-			if wt != nil {
-				for _, fc := range wt.Columns {
-					if fc.FKTable != "" {
-						if _, ok := cands[fc.FKTable]; ok {
-							score[fc.FKTable] += 6
+			case "INSERT":
+				if wt != nil {
+					for _, fc := range wt.Columns {
+						if fc.FKTable != "" {
+							if _, ok := cands[fc.FKTable]; ok {
+								score[fc.FKTable] += 6
+							}
 						}
 					}
 				}

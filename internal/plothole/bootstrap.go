@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -19,7 +20,33 @@ import (
 // complete as the database and the invariants allow, the second as bare: "an approved installer"
 // and "one who just signed up" are different customers of the same code.
 func (g *SeedGen) Bootstrap(db *sql.DB, created map[string]bool) (Seed, []string, error) {
-	seed := Seed{Name: "reference rows", Initial: true}
+	return g.addRows(db, Seed{Name: "reference rows", Initial: true}, func(name string) bool { return !created[name] }, true)
+}
+
+// fill adds rows to tables, on top of base, and to the parents they need that base leaves empty.
+// Unlike a reference table, one of these stays empty rather than break an invariant: they are what
+// the invariants, and the promises, are about.
+func (g *SeedGen) fill(db *sql.DB, base Seed, tables []string) (Seed, []string, error) {
+	want := map[string]bool{}
+	var need func(name string)
+	need = func(name string) {
+		if t := g.S.Tables[name]; t != nil && !want[name] {
+			want[name] = true
+			for _, p := range t.requiredParents() {
+				need(p)
+			}
+		}
+	}
+	for _, t := range tables {
+		need(t)
+	}
+	base.Stmts = slices.Clone(base.Stmts)
+	return g.addRows(db, base, func(name string) bool { return want[name] }, false)
+}
+
+// addRows adds rows to the wanted tables that seed leaves empty. With relax, a table that can only
+// have rows that break an invariant gets them.
+func (g *SeedGen) addRows(db *sql.DB, seed Seed, want func(table string) bool, relax bool) (Seed, []string, error) {
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -29,6 +56,9 @@ func (g *SeedGen) Bootstrap(db *sql.DB, created map[string]bool) (Seed, []string
 	if !g.isPG() {
 		// Generate leaves the rows it hung its candidates on; they would vouch for rows that then
 		// reach the harness without them
+		if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+			return seed, nil, err
+		}
 		for _, name := range g.S.Order {
 			if !g.S.Tables[name].View {
 				if _, err := conn.ExecContext(ctx, fmt.Sprintf("DELETE FROM main.%q", name)); err != nil {
@@ -44,6 +74,11 @@ func (g *SeedGen) Bootstrap(db *sql.DB, created map[string]bool) (Seed, []string
 		return seed, nil, err
 	}
 	defer conn.ExecContext(ctx, "ROLLBACK")
+	for _, stmt := range seed.Stmts {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return seed, nil, fmt.Errorf("%s: %w", stmt, err)
+		}
+	}
 	// broken lists the invariants the rows so far violate, for the ones that can be asked
 	broken := func() map[string]bool {
 		out := map[string]bool{}
@@ -88,8 +123,15 @@ func (g *SeedGen) Bootstrap(db *sql.DB, created map[string]bool) (Seed, []string
 	var filled []string
 	for _, name := range g.S.TopoOrder() {
 		t := g.S.Tables[name]
-		if created[name] {
+		if !want(name) {
 			continue
+		}
+		if len(seed.Stmts) > 0 {
+			if has, err := anyRow(ctx, conn, "SELECT 1 FROM "+pgQuoteIdent(name)); err != nil {
+				return seed, nil, err
+			} else if has {
+				continue
+			}
 		}
 		ok := false
 		fill := func() {
@@ -104,7 +146,7 @@ func (g *SeedGen) Bootstrap(db *sql.DB, created map[string]bool) (Seed, []string
 				}
 			}
 		}
-		if fill(); !ok && strict {
+		if fill(); !ok && relax {
 			// "a tenant has three members" refuses every first tenant. The other invariants still
 			// need one; this one is reported as broken from the start.
 			strict = false

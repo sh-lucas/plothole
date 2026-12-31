@@ -111,14 +111,14 @@ func (r *plotholeRunner) runFaults() (runs int) {
 	var retries []plotholeJob
 	again := map[int]int{}
 	for i, res := range results {
-		if res.skipped || !res.faulted || res.out.Err+res.out.InfraErr+res.out.Panic == "" || len(res.newDump) == 0 {
+		if res.skipped || !res.faulted || res.out.Err+res.out.InfraErr+res.out.Panic == "" || res.newDump == nil {
 			continue
 		}
 		if same, ok := usual(i); same && ok {
 			n := *list[i].node
 			n.ID, n.dump, n.bad = -2-i, res.newDump, res.bad
 			again[i] = len(retries)
-			retries = append(retries, plotholeJob{node: &n, action: list[i].action, content: true})
+			retries = append(retries, plotholeJob{node: &n, action: list[i].action, content: true, repeat: &results[i]})
 		}
 	}
 	retried := r.runJobs(retries)
@@ -187,7 +187,7 @@ func (r *plotholeRunner) runJobs(jobs []plotholeJob) []plotholeJobResult {
 					continue
 				}
 				results[i] = r.env.run(w+1, jobs[i], true, nil)
-				if len(results[i].newDump) > 0 {
+				if results[i].newDump != nil {
 					results[i].sum = plotholeDumpSum(results[i].newDump)
 				}
 			}

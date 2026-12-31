@@ -6,6 +6,7 @@ package run
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -28,7 +29,7 @@ func (r *plotholeRunner) runLeaves() {
 	plotholePhase(r.plan, 0.6)
 	var live []*plotholeNode
 	for _, n := range r.nodes {
-		if n.Reach && len(n.bad) == 0 && len(n.dump) > 0 {
+		if n.Reach && len(n.bad) == 0 && n.dump != nil {
 			live = append(live, n)
 		}
 	}
@@ -53,10 +54,10 @@ func (r *plotholeRunner) runLeaves() {
 		look[i] = plotholeJob{node: n, action: -1, leaves: true}
 	}
 	found := r.runJobs(look)
-	at0 := map[int][][]string{} // rows of each query, by initial state
+	at0 := map[int]plotholeJobResult{} // rows of each query, by initial state
 	for i, n := range live {
 		if n.Parent < 0 {
-			at0[n.ID] = found[i].in
+			at0[n.ID] = found[i]
 		}
 	}
 	all := r.plan.Actions
@@ -71,14 +72,17 @@ func (r *plotholeRunner) runLeaves() {
 		unread := false
 		for i, res := range found {
 			unread = unread || res.skipped
-			if res.leaveErr != "" && o.Err == "" {
-				o.Err = res.leaveErr
-			}
-			root := r.rootOf(live[i]).ID
-			if li >= len(res.in) || li >= len(at0[root]) {
+			root := at0[r.rootOf(live[i]).ID]
+			if li >= len(res.in) || li >= len(root.in) {
 				continue
 			}
-			rows := slices.DeleteFunc(slices.Clone(res.in[li]), func(row string) bool { return slices.Contains(at0[root][li], row) })
+			if msg := res.leaveErrs[li] + root.leaveErrs[li]; msg != "" { // which rows are there is unknown
+				if o.Err == "" {
+					o.Err = cmp.Or(res.leaveErrs[li], root.leaveErrs[li])
+				}
+				continue
+			}
+			rows := slices.DeleteFunc(slices.Clone(res.in[li]), func(row string) bool { return slices.Contains(root.in[li], row) })
 			// The first column says what the row is about. A job with two pending offers is in the
 			// list twice, and one of them leaves when it is there once.
 			slices.Sort(rows)
@@ -110,6 +114,7 @@ func (r *plotholeRunner) runLeaves() {
 			chunk := nodes[from:min(from+size, len(nodes))]
 			left := make([]map[string]bool, len(chunk))
 			said := make([]map[string]int, len(chunk))
+			unknown := make([]bool, len(chunk)) // the query failed after some call
 			for i := range chunk {
 				left[i], said[i] = map[string]bool{}, map[string]int{}
 			}
@@ -141,6 +146,11 @@ func (r *plotholeRunner) runLeaves() {
 					case len(res.out.Viol) > 0: // no way out, and a finding of its own
 						r.noteViolation(res.out, base[jobs[k].action], true)
 						said[i][r.plan.Actions[jobs[k].action].Entry+": breaks "+res.out.Viol[0].Inv]++
+					case res.leaveErrs[li] != "":
+						unknown[i] = true
+						if o.Err == "" {
+							o.Err = res.leaveErrs[li]
+						}
 					case res.still != nil && li < len(res.still):
 						for _, row := range byNode[chunk[i].ID].rows {
 							if plotholeCount(res.still[li], row) < plotholeCount(res.in[li], row) {
@@ -155,11 +165,14 @@ func (r *plotholeRunner) runLeaves() {
 				break // what this chunk did not try is unknown
 			}
 			for i, n := range chunk {
+				rows := byNode[n.ID].rows
+				if len(left[i]) < len(rows) && unknown[i] {
+					continue // neither stuck nor not
+				}
 				o.K++
 				if len(left[i]) > 0 {
 					moved++
 				}
-				rows := byNode[n.ID].rows
 				if len(left[i]) == len(rows) {
 					continue
 				}
@@ -172,6 +185,8 @@ func (r *plotholeRunner) runLeaves() {
 			}
 		}
 		switch {
+		case o.Err != "" && stuck < 0:
+			o.Fault = "error"
 		case len(states) == 0 && !unread:
 			o.Fault = "unseen"
 		case moved > 0 && stuck >= 0:

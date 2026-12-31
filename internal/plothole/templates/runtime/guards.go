@@ -203,23 +203,24 @@ func (r *plotholeRunner) runGuards() {
 		}
 		if rank == 2 { // the damage may only show one call later
 			var next []plotholeJob
+			var after []plotholeOut // of the first call, by next
 			from := 0
 			for i, res := range results {
-				if from == 3 || res.skipped || !res.out.done() || !res.changed || len(res.newDump) == 0 || !differs(ru.jobs[i], res) || len(res.bad) > 0 {
+				if from == 3 || res.skipped || !res.out.done() || !res.changed || res.newDump == nil || !differs(ru.jobs[i], res) {
 					continue
 				}
 				from++
 				n := *ru.jobs[i].node
 				n.ID, n.dump, n.bad, n.pretty = -2-i, res.newDump, res.bad, res.pretty
 				for _, a := range follow {
-					next = append(next, plotholeJob{node: &n, action: a})
+					next, after = append(next, plotholeJob{node: &n, action: a}), append(after, res.out)
 				}
 			}
 			for k, res := range r.runJobs(next) {
 				cut = cut || res.skipped && res.missing == ""
 				viol := slices.DeleteFunc(res.out.Viol, func(v plotholeViolation) bool { return breaksAnyway(v.Inv, next[k].action) })
 				if len(viol) > 0 {
-					o := best
+					o := after[k]
 					o.Viol = viol
 					o.Then = r.plan.Actions[next[k].action].Entry + res.out.Args
 					take(4, "caught", o)

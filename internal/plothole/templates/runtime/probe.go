@@ -85,7 +85,7 @@ func (r *plotholeRunner) runSession(t *testing.T) {
 		}
 		r.plan.DeadlineMS = start.UnixMilli() + cmd.BudgetMS
 		stats := r.ask(cmd, asked)
-		if err := reply.Encode(map[string]any{"stats": stats, "states": len(r.nodes)}); err != nil {
+		if err := reply.Encode(map[string]any{"stats": stats, "states": len(r.nodes), "tables": r.hadRows}); err != nil {
 			t.Fatal(err)
 		}
 	}

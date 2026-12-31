@@ -22,7 +22,7 @@ import (
 
 func TestSQLParseStringParensAndClassify(t *testing.T) {
 	// String literals containing '(' or ')' must not corrupt parenthesis depth.
-	d, _ := ParseStatement(`INSERT INTO notes (a, b, c) VALUES ('(', ')', 'ok')`)
+	d, _ := parseOne(t, `INSERT INTO notes (a, b, c) VALUES ('(', ')', 'ok')`)
 	if d == nil || d.Kind != "INSERT" || d.Table != "notes" {
 		t.Fatalf("unexpected DML: %+v", d)
 	}
@@ -145,8 +145,8 @@ func TestReportMissingNodeNoPanic(t *testing.T) {
 		nodes:     map[int]*rNode{}, // intentionally missing From=99
 		viols:     []*rOut{{Type: "viol", From: 99, Action: 0, Viol: []rViol{{Inv: "r1", Rows: []string{"1"}, At: 1}}, Log: []string{"UpdateT"}}},
 		stats:     map[int]map[string]any{0: {"runs": float64(1)}},
-		violCount: map[string]int{"r1|0": 1},
-		reachViol: map[string]int{},
+		violCount: map[invAction]int{{"r1", 0}: 1},
+		reachViol: map[invAction]int{},
 	}
 	rep := buildReport(invs, sp, nil, actions, h, res, time.Second, time.Second, PolicyCfg{FailOn: []string{"reachable", "race"}})
 	if err := FormatText(&buf, rep); err != nil {
@@ -291,8 +291,8 @@ func TestReportHasInfraError(t *testing.T) {
 				"infra_errs": map[string]any{},
 			},
 		},
-		violCount: map[string]int{},
-		reachViol: map[string]int{},
+		violCount: map[invAction]int{},
+		reachViol: map[invAction]int{},
 		partial:   true,
 	}
 	rep := buildReport(invs, sp, nil, actions, h, res, time.Second, time.Second, PolicyCfg{
@@ -1108,7 +1108,7 @@ func TestParseCheckDomainsPostgresNormalization(t *testing.T) {
 
 func TestSQLParsePostgresFeatures(t *testing.T) {
 	// Qualified table + cast + RETURNING
-	d, _ := ParseStatement(`UPDATE public.account SET status = 'closed'::account_status WHERE id = $1::uuid RETURNING id`)
+	d, _ := parseOne(t, `UPDATE public.account SET status = 'closed'::account_status WHERE id = $1::uuid RETURNING id`)
 	if d == nil || d.Kind != "UPDATE" || d.Table != "account" {
 		t.Fatalf("UPDATE public.account: %+v", d)
 	}
@@ -1120,13 +1120,13 @@ func TestSQLParsePostgresFeatures(t *testing.T) {
 	}
 
 	// WITH ... UPDATE
-	d2, reads2 := ParseStatement(`WITH target AS (SELECT id FROM public.account WHERE id = $1 FOR UPDATE) UPDATE public.account SET balance = balance - $2 WHERE id IN (SELECT id FROM target)`)
+	d2, reads2 := parseOne(t, `WITH target AS (SELECT id FROM public.account WHERE id = $1 FOR UPDATE) UPDATE public.account SET balance = balance - $2 WHERE id IN (SELECT id FROM target)`)
 	if d2 == nil || d2.Kind != "UPDATE" || d2.Table != "account" {
 		t.Fatalf("WITH ... UPDATE: %+v (reads=%v)", d2, reads2)
 	}
 
 	// Data-modifying CTE: WITH u AS (INSERT INTO public.entry ...) SELECT * FROM u
-	d3, _ := ParseStatement(`WITH ins AS (INSERT INTO public.entry (account_id, amount) VALUES ($1, $2) RETURNING id) SELECT id FROM ins`)
+	d3, _ := parseOne(t, `WITH ins AS (INSERT INTO public.entry (account_id, amount) VALUES ($1, $2) RETURNING id) SELECT id FROM ins`)
 	if d3 == nil || d3.Kind != "INSERT" || d3.Table != "entry" {
 		t.Fatalf("WITH (INSERT) SELECT: %+v", d3)
 	}
@@ -1371,8 +1371,8 @@ func TestReportIdempotencyPolicyAndFormat(t *testing.T) {
 		stats: map[int]map[string]any{
 			0: {"runs": float64(2)},
 		},
-		violCount: map[string]int{},
-		reachViol: map[string]int{},
+		violCount: map[invAction]int{},
+		reachViol: map[invAction]int{},
 	}
 
 	// Without "idempotency" in fail_on, report must not fail.
@@ -1657,14 +1657,11 @@ func Expire(ctx context.Context, conn *sql.DB, now time.Time) (int, error) {
 		t.Fatalf("expected jobs.Expire wired cleanly; wired=%d unwired=%v", len(h.entries), h.unwired)
 	}
 	// Verify generated wrapper passes db handle and clock/args directly.
-	var genSrc string
-	for _, lp := range h.overlay {
-		if strings.HasSuffix(lp, "jobs.go") {
-			b, _ := os.ReadFile(lp)
-			genSrc = string(b)
-		}
+	genSrc, err := os.ReadFile(h.overlay[filepath.Join(dir, "jobs", "zz_plothole_gen.go")])
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(genSrc, "Expire(") {
+	if !strings.Contains(string(genSrc), "Expire(") {
 		t.Fatalf("expected wrapper calling Expire(...), got:\n%s", genSrc)
 	}
 }
@@ -1884,7 +1881,7 @@ func TestInputGenColDomainScopedToEntry(t *testing.T) {
 	// Entry only touches ciclo, NOT instalador.
 	entry := &Entry{
 		Key:       "ciclos.Service.Check",
-		Writes:    map[string]*Query{"q1": {DML: &DML{Kind: "UPDATE", Table: "ciclo"}}},
+		Writes:    map[string]*Query{"q1": {DML: []*DML{{Kind: "UPDATE", Table: "ciclo"}}}},
 		Reads:     map[string]*Query{"q2": {Reads: []string{"ciclo"}}},
 		StrConsts: map[string]bool{"conferencia": true, "pagamento": true},
 	}
@@ -2067,7 +2064,7 @@ UPDATE job SET status = 'running', attempts = attempts + 1
 FROM next_job
 WHERE job.id = next_job.id
 RETURNING job.id;`
-	d, reads := ParseStatement(q)
+	d, reads := parseOne(t, q)
 	if d == nil || d.Kind != "UPDATE" || d.Table != "job" {
 		t.Fatalf("expected UPDATE on job, got d=%+v reads=%v", d, reads)
 	}
@@ -2078,7 +2075,7 @@ RETURNING job.id;`
 
 	// SELECT ... FOR UPDATE OF u, p must be parsed as a read, not an UPDATE on table "of".
 	selForUpd := `SELECT u.id FROM service_profiles p JOIN users u ON u.id = p.user_id WHERE p.client_id = $1 FOR UPDATE OF u, p;`
-	d2, reads2 := ParseStatement(selForUpd)
+	d2, reads2 := parseOne(t, selForUpd)
 	if d2 != nil {
 		t.Fatalf("expected nil DML for SELECT ... FOR UPDATE OF, got %+v", d2)
 	}
@@ -2415,7 +2412,7 @@ func TestInputGenHTTPPathParamAndPhone(t *testing.T) {
 	defer db.Close()
 	entry := &Entry{
 		Key:    "api.Handler.QueueEdit",
-		Writes: map[string]*Query{"q1": {DML: &DML{Kind: "INSERT", Table: "profile_changes"}}},
+		Writes: map[string]*Query{"q1": {DML: []*DML{{Kind: "INSERT", Table: "profile_changes"}}}},
 		Reads:  map[string]*Query{"q2": {Reads: []string{"profiles", "profile_changes"}}},
 	}
 	ig := newInputGen(s, entry, nil, nil, nil, "profiles")

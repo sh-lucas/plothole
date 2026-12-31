@@ -43,7 +43,7 @@ func LoadSeedFiles(paths []string) ([]Seed, error) {
 				}
 			}
 			seenNames[name] = true
-			out = append(out, Seed{Name: name, Stmts: stmts, Initial: true})
+			out = append(out, Seed{Name: name, Stmts: stmts, Initial: true, File: path})
 			continue
 		}
 
@@ -66,7 +66,7 @@ func LoadSeedFiles(paths []string) ([]Seed, error) {
 				return fmt.Errorf("seed file %s: duplicate seed name %q", path, curName)
 			}
 			seenNames[fullName] = true
-			out = append(out, Seed{Name: fullName, Stmts: stmts, Initial: true})
+			out = append(out, Seed{Name: fullName, Stmts: stmts, Initial: true, File: path})
 			body = nil
 			return nil
 		}

@@ -21,6 +21,7 @@ type Project struct {
 	Sets       []*SQLCSet
 	Queries    map[string]*Query // key: generated package path + "." + query name
 	SchemaSQL  []string          // schema files, in apply order
+	Hooks      map[string]string // external hook files: the path in the module each stands for -> the file
 }
 
 // SQLCSet is one entry of sqlc.yaml (sql: [...]).
@@ -40,7 +41,7 @@ type Query struct {
 	PkgPath string
 	File    string
 	Line    int
-	DML     *DML // nil for reads
+	DML     []*DML // everything the statement writes; none for reads
 	Reads   []string
 }
 

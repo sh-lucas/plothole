@@ -73,6 +73,7 @@ type plotholePlan struct {
 	NumericBuckets   map[string]map[string][]float64 `json:"numeric_buckets,omitempty"`
 	Seeds            []plotholeSeed                  `json:"seeds"`
 	Faults           bool                            `json:"faults,omitempty"`
+	Judged           []string                        `json:"judged,omitempty"`  // tables the invariants read and the code should fill
 	Session          bool                            `json:"session,omitempty"` // answer probe commands instead of checking
 	Actions          []plotholeAction                `json:"actions"`
 	Depth            int                             `json:"depth"`
@@ -118,7 +119,7 @@ type plotholeNode struct {
 	root      string
 	novel     bool
 	prio      int
-	rows      map[string]int // of the tables in plan.MaxRows, when a call led here
+	rows      map[string]int // of the tables in plan.MaxRows and plan.Judged, when a call led here
 	dump      plotholeDumpData
 	bad       map[string]bool
 	facts     []int        // see plotholeRunner.factsOf
@@ -144,6 +145,7 @@ type plotholeOut struct {
 	ArgsB    string                     `json:"args_b,omitempty"`
 	CtxB     map[string]json.RawMessage `json:"ctx_b,omitempty"`
 	K        int                        `json:"k,omitempty"`
+	Paused   string                     `json:"paused,omitempty"` // race: the statement A was about to run
 	Seq      bool                       `json:"seq,omitempty"`
 	Changed  bool                       `json:"changed,omitempty"`
 	Cover    string                     `json:"cover,omitempty"`
@@ -162,9 +164,10 @@ func (o plotholeOut) done() bool { return o.Err == "" && o.Panic == "" && o.Infr
 type plotholeJob struct {
 	node    *plotholeNode
 	action  int
-	fault   int  // 1-based statement that fails; 0 for none
-	leaves  bool // evaluate plan.Leaves before and after the call
-	content bool // compare the whole database before and after (res.delta)
+	fault   int                // 1-based statement that fails; 0 for none
+	leaves  bool               // evaluate plan.Leaves before and after the call
+	content bool               // compare the whole database before and after (res.delta)
+	repeat  *plotholeJobResult // use the arguments this run resolved: on another state a reference may name another row
 }
 
 const plotholeBulk = 20 // rows over the limit that one call may add
@@ -203,7 +206,7 @@ type plotholeJobResult struct {
 	coverHits    map[string][]string
 	coverErrs    map[string]string
 	in, still    [][]string // rows of each plan.Leaves query before and after the call
-	leaveErr     string
+	leaveErrs    []string   // the error of each of those queries, before or after: its rows say nothing then
 }
 
 type plotholeIdemJob struct {

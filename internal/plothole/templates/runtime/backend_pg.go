@@ -151,7 +151,8 @@ func (t *plotholePGTracer) trackPID(ctx context.Context, pid uint32) {
 	r.mu.Unlock()
 }
 
-func (t *plotholePGTracer) yield(ctx context.Context, pid uint32, kind string) {
+// yield is called before every statement, label being its name in the log.
+func (t *plotholePGTracer) yield(ctx context.Context, pid uint32, kind, label string) {
 	r := t.rec
 	if r == nil || ctx == nil || ctx.Value(plotholeAKey{}) == nil {
 		return
@@ -167,6 +168,9 @@ func (t *plotholePGTracer) yield(ctx context.Context, pid uint32, kind string) {
 	}
 	r.yieldN++
 	hit := r.yieldAt > 0 && r.yieldN == r.yieldAt
+	if hit {
+		r.pausedAt = label
+	}
 	paused, resume := r.paused, r.resume
 	if hit && r.on.Load() {
 		r.log = append(r.log, "‖")
@@ -212,7 +216,7 @@ func (t *plotholePGTracer) fault(conn *pgx.Conn, pid uint32) {
 	hit := r.faultAt > 0 && !r.faulted && len(r.log) == r.faultAt
 	if hit {
 		r.faulted = true
-		r.inTx[pid] = false
+		delete(r.inTx, pid)
 	}
 	r.mu.Unlock()
 	if hit && conn != nil && conn.PgConn() != nil {
@@ -248,8 +252,9 @@ func (t *plotholePGTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, 
 		pid = conn.PgConn().PID()
 	}
 	t.trackPID(ctx, pid)
-	kind := plotholeStmt(data.SQL, true).kind
-	t.yield(ctx, pid, kind)
+	info := plotholeStmt(data.SQL, true)
+	kind := info.kind
+	t.yield(ctx, pid, kind, info.label)
 	t.noteSQL(data.SQL)
 	t.fault(conn, pid)
 	return context.WithValue(ctx, plotholeQueryMetaKey{}, plotholeQueryMeta{kind: kind, pid: pid})
@@ -293,7 +298,11 @@ func (t *plotholePGTracer) TraceBatchStart(ctx context.Context, conn *pgx.Conn, 
 		pid = conn.PgConn().PID()
 	}
 	t.trackPID(ctx, pid)
-	t.yield(ctx, pid, "write")
+	n := 0
+	if data.Batch != nil {
+		n = data.Batch.Len() // which queries is not exported by every pgx v5
+	}
+	t.yield(ctx, pid, "write", fmt.Sprintf("a batch of %d", n))
 	return context.WithValue(ctx, plotholeBatchMetaKey{}, &plotholeBatchMeta{pid: pid})
 }
 
@@ -328,12 +337,12 @@ func (t *plotholePGTracer) TraceCopyFromStart(ctx context.Context, conn *pgx.Con
 		pid = conn.PgConn().PID()
 	}
 	t.trackPID(ctx, pid)
-	t.yield(ctx, pid, "write")
 	tbl := strings.ToLower(data.TableName.Sanitize())
 	if i := strings.LastIndexByte(tbl, '.'); i >= 0 {
 		tbl = tbl[i+1:]
 	}
 	tbl = strings.Trim(tbl, `"`)
+	t.yield(ctx, pid, "write", "COPY "+tbl)
 	t.rec.mu.Lock()
 	t.rec.wrote = true
 	if plotholeKnown[tbl] {
@@ -418,7 +427,7 @@ func plotholePGSnapshot(ctx context.Context, pool *pgxpool.Pool, preTables []str
 }
 
 func plotholePGDump(ctx context.Context, pool *pgxpool.Pool, topoTables []string) ([]plotholeTableDump, error) {
-	var out []plotholeTableDump
+	out := []plotholeTableDump{} // nil means that there is no dump, not that the database is empty
 	for _, t := range topoTables {
 		var js string
 		q := fmt.Sprintf(`SELECT COALESCE(json_agg(r), '[]'::json)::text FROM (SELECT * FROM public.%s) r`, plotholePGQuoteIdent(t))
@@ -1206,11 +1215,7 @@ func (env *plotholeEnv) runPair(w int, node *plotholeNode, a, b, k int) (res plo
 	if dA.err != "" {
 		res.Err = "A: " + dA.err + res.Err
 	}
-	rec.mu.Lock()
-	res.Viol = append([]plotholeViolation(nil), rec.viol...)
-	res.Log = append([]string(nil), rec.log...)
-	rec.yieldAt = 0
-	rec.mu.Unlock()
+	env.raceResult(wk, node, &res)
 	return res, dA.ok && okB
 }
 

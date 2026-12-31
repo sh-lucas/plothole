@@ -160,7 +160,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 	t0 := time.Now()
 	if cmd == "seeds" && os.Getenv("PLOTHOLE_FAST") != "" {
-		p, err := plothole.LoadProject(cfg.Module)
+		p, err := cfg.LoadProject()
 		if err != nil {
 			return failErr(err)
 		}
@@ -170,7 +170,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	p, err := plothole.LoadProject(cfg.Module)
+	p, err := cfg.LoadProject()
 	if err != nil {
 		return failErr(err)
 	}
@@ -322,7 +322,9 @@ func printEntries(w io.Writer, a *plothole.Analysis) {
 	for _, e := range a.Entries {
 		var ws []string
 		for _, q := range e.Writes {
-			ws = append(ws, q.DML.Table+"("+strings.Join(q.DML.Columns(), ",")+")")
+			for _, d := range q.DML {
+				ws = append(ws, d.Table+"("+strings.Join(d.Columns(), ",")+")")
+			}
 		}
 		sort.Strings(ws)
 		ws = dedupe(ws)
@@ -336,30 +338,31 @@ func printWriters(w io.Writer, a *plothole.Analysis, target string) {
 	byEntry := map[string][]row{}
 	for _, e := range a.Entries {
 		for _, s := range e.Sites {
-			d := s.Query.DML
-			if d == nil || d.Table != table {
-				continue
-			}
-			val := ""
-			if col != "" {
-				found := false
-				for _, as := range d.Set {
-					if strings.TrimPrefix(as.Col, "upsert:") == col {
-						found = true
-						val = as.Val.Text
-						if as.Val.Kind == "const" {
-							val = "'" + val + "'"
-						}
-					}
-				}
-				if !found && d.Kind != "DELETE" {
+			for _, d := range s.Query.DML {
+				if d.Table != table {
 					continue
 				}
-				if d.Kind == "DELETE" {
-					val = "(delete)"
+				val := ""
+				if col != "" {
+					found := false
+					for _, as := range d.Set {
+						if strings.TrimPrefix(as.Col, "upsert:") == col {
+							found = true
+							val = as.Val.Text
+							if as.Val.Kind == "const" {
+								val = "'" + val + "'"
+							}
+						}
+					}
+					if !found && d.Kind != "DELETE" {
+						continue
+					}
+					if d.Kind == "DELETE" {
+						val = "(delete)"
+					}
 				}
+				byEntry[e.Key] = append(byEntry[e.Key], row{val, s.Pos, s.Query.Name})
 			}
-			byEntry[e.Key] = append(byEntry[e.Key], row{val, s.Pos, s.Query.Name})
 		}
 	}
 	keys := make([]string, 0, len(byEntry))

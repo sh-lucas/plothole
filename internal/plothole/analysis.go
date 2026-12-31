@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
@@ -50,7 +51,8 @@ type Site struct {
 }
 
 type Entry struct {
-	Key       string
+	Key       string // pkg.Type.Method; the package's path in the module comes first when that is not unique
+	Pos       string // file:line of its declaration
 	Fn        *ssa.Function
 	Recv      *types.Named
 	Method    *types.Func
@@ -76,12 +78,17 @@ func pinGoToolchain() {
 
 func Analyze(p *Project) (*Analysis, error) {
 	pinGoToolchain()
+	overlay, err := p.hookOverlay()
+	if err != nil {
+		return nil, err
+	}
 	cfg := &packages.Config{
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports |
 			packages.NeedDeps | packages.NeedTypes | packages.NeedSyntax | packages.NeedTypesInfo | packages.NeedModule,
 		Dir:        p.Dir,
 		BuildFlags: []string{"-tags=plothole"},
 		Tests:      false,
+		Overlay:    overlay,
 	}
 	pkgs, err := packages.Load(cfg, "./...")
 	if err != nil {
@@ -90,11 +97,14 @@ func Analyze(p *Project) (*Analysis, error) {
 	var errs []string
 	packages.Visit(pkgs, nil, func(pk *packages.Package) {
 		for _, e := range pk.Errors {
-			errs = append(errs, e.Error())
+			errs = append(errs, p.hookPaths(e.Error()))
 		}
 	})
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("package errors: %s", strings.Join(errs[:min(5, len(errs))], "; "))
+	}
+	if err := p.hooksCompiled(pkgs); err != nil {
+		return nil, err
 	}
 	prog, ssaPkgs := ssautil.AllPackages(pkgs, ssa.InstantiateGenerics)
 	prog.Build()
@@ -242,6 +252,12 @@ func (a *Analysis) inGenFile(pos token.Pos) bool {
 	return a.genFiles[a.Prog.Fset.Position(pos).Filename]
 }
 
+// inHook reports whether pos lies in an external hook file. What those files declare is wiring, not
+// the code under check.
+func (a *Analysis) inHook(pos token.Pos) bool {
+	return len(a.P.Hooks) > 0 && pos.IsValid() && a.P.Hooks[a.Prog.Fset.Position(pos).Filename] != ""
+}
+
 // hasHandWritten reports whether an sqlc output package declares anything outside its
 // generated files.
 func (a *Analysis) hasHandWritten(pkg *types.Package) bool {
@@ -291,7 +307,7 @@ func (a *Analysis) findEntries() {
 		names := sp.Pkg.Scope().Names()
 		for _, name := range names {
 			obj := sp.Pkg.Scope().Lookup(name)
-			if a.GenPkgs[sp.Pkg.Path()] && a.inGenFile(obj.Pos()) {
+			if a.GenPkgs[sp.Pkg.Path()] && a.inGenFile(obj.Pos()) || a.inHook(obj.Pos()) {
 				continue
 			}
 			if f, ok := obj.(*types.Func); ok {
@@ -309,8 +325,7 @@ func (a *Analysis) findEntries() {
 				if fn == nil || fn.Blocks == nil {
 					continue
 				}
-				e := &Entry{Fn: fn, Recv: nil, Method: f, Pkg: sp.Pkg,
-					Key: fmt.Sprintf("%s.%s", sp.Pkg.Name(), f.Name())}
+				e := &Entry{Fn: fn, Method: f, Pkg: sp.Pkg}
 				a.reach(e)
 				if len(e.Writes) > 0 {
 					a.Entries = append(a.Entries, e)
@@ -332,7 +347,7 @@ func (a *Analysis) findEntries() {
 			for i := 0; i < ms.Len(); i++ {
 				sel := ms.At(i)
 				m := sel.Obj().(*types.Func)
-				if !m.Exported() || m.Pkg() != sp.Pkg {
+				if !m.Exported() || m.Pkg() != sp.Pkg || a.inHook(m.Pos()) {
 					continue
 				}
 				if a.GenPkgs[sp.Pkg.Path()] && a.inGenFile(m.Pos()) {
@@ -346,8 +361,7 @@ func (a *Analysis) findEntries() {
 				if fn == nil || fn.Blocks == nil {
 					continue
 				}
-				e := &Entry{Fn: fn, Recv: named, Method: m, Pkg: sp.Pkg,
-					Key: fmt.Sprintf("%s.%s.%s", sp.Pkg.Name(), named.Obj().Name(), m.Name())}
+				e := &Entry{Fn: fn, Recv: named, Method: m, Pkg: sp.Pkg}
 				a.reach(e)
 				if len(e.Writes) > 0 {
 					a.Entries = append(a.Entries, e)
@@ -356,7 +370,32 @@ func (a *Analysis) findEntries() {
 		}
 	}
 	a.findHTTPEntries()
+	a.assignKeys()
+}
+
+// assignKeys names the entrypoints once all are known: pkg.Type.Method, or, for every one of
+// those that share that name, internal/admin/pkg.Type.Method.
+func (a *Analysis) assignKeys() {
+	n := map[string]int{}
+	for _, e := range a.Entries {
+		e.Pos = a.pos(e.Method.Pos())
+		n[e.shortKey()]++
+	}
+	for _, e := range a.Entries {
+		if e.Key = e.shortKey(); n[e.Key] > 1 {
+			e.Key = strings.TrimPrefix(e.Pkg.Path(), a.P.ModulePath+"/") + "." + e.name()
+		}
+	}
 	sort.Slice(a.Entries, func(i, j int) bool { return a.Entries[i].Key < a.Entries[j].Key })
+}
+
+func (e *Entry) shortKey() string { return e.Pkg.Name() + "." + e.name() }
+
+func (e *Entry) name() string {
+	if e.Recv != nil {
+		return e.Recv.Obj().Name() + "." + e.Method.Name()
+	}
+	return e.Method.Name()
 }
 
 // implementations returns module and sqlc-generated methods named `name` on types implementing iface.
@@ -395,6 +434,9 @@ func (a *Analysis) pos(p token.Pos) string {
 	if !ps.IsValid() {
 		return "?"
 	}
+	if src := a.P.Hooks[ps.Filename]; src != "" {
+		ps.Filename = src
+	}
 	rel, err := filepath.Rel(a.P.Dir, ps.Filename)
 	if err != nil {
 		rel = ps.Filename
@@ -417,13 +459,41 @@ func isRawSQLPkg(pkgPath string) bool {
 		pkgPath == "github.com/jackc/pgx/v5/pgxpool"
 }
 
-func isRawSQLInterface(t types.Type) bool {
-	if n, ok := types.Unalias(t).(*types.Named); ok && n.Obj().Pkg() != nil {
-		if isRawSQLPkg(n.Obj().Pkg().Path()) {
-			return true
+// isRawSQLCall reports whether calling m on a t runs SQL text: t is an interface of a database
+// package, or one the module declares over it, like the DBTX sqlc generates, whose methods return
+// what the database package returns.
+func isRawSQLCall(t types.Type, m *types.Func) bool {
+	if !sqlExecMethods[m.Name()] {
+		return false
+	}
+	fromDB := func(t types.Type) bool {
+		t = types.Unalias(t)
+		if p, ok := t.(*types.Pointer); ok {
+			t = types.Unalias(p.Elem())
+		}
+		n, ok := t.(*types.Named)
+		return ok && n.Obj().Pkg() != nil && (isRawSQLPkg(n.Obj().Pkg().Path()) || n.Obj().Pkg().Path() == "github.com/jackc/pgx/v5/pgconn")
+	}
+	if fromDB(t) {
+		return true
+	}
+	sig, ok := m.Type().(*types.Signature)
+	return ok && sig.Results().Len() > 0 && fromDB(sig.Results().At(0).Type())
+}
+
+// pkgPath is the package fn was written in: an instance of a generic function has none itself.
+func pkgPath(fn *ssa.Function) string {
+	for fn.Pkg == nil {
+		switch {
+		case fn.Origin() != nil:
+			fn = fn.Origin()
+		case fn.Parent() != nil:
+			fn = fn.Parent()
+		default:
+			return ""
 		}
 	}
-	return false
+	return fn.Pkg.Pkg.Path()
 }
 
 // reach walks the module code reachable from e.Fn: static calls, closures created on the way,
@@ -478,11 +548,11 @@ func (a *Analysis) reach(e *Entry) {
 							if k, ok := arg.(*ssa.Const); ok && k.Value != nil && k.Value.Kind() == constant.String {
 								sqlText := constant.StringVal(k.Value)
 								d, reads := ParseStatement(sqlText)
-								if d != nil && d.Table != "" {
+								if len(d) > 0 {
 									key := "raw:" + a.pos(ins.Pos())
 									q := a.rawQ[key]
 									if q == nil {
-										q = &Query{Name: key, Cmd: "raw", SQL: sqlText, PkgPath: fn.Pkg.Pkg.Path(), File: a.pos(ins.Pos()), DML: d, Reads: reads}
+										q = &Query{Name: key, Cmd: "raw", SQL: sqlText, PkgPath: pkgPath(fn), File: a.pos(ins.Pos()), DML: d, Reads: reads}
 										a.rawQ[key] = q
 									}
 									e.Writes[key] = q
@@ -492,7 +562,7 @@ func (a *Analysis) reach(e *Entry) {
 						}
 					}
 					if c.IsInvoke() {
-						if sqlExecMethods[c.Method.Name()] && isRawSQLInterface(c.Value.Type()) {
+						if isRawSQLCall(c.Value.Type(), c.Method) {
 							recordRawSQL()
 							continue
 						}
@@ -502,7 +572,7 @@ func (a *Analysis) reach(e *Entry) {
 								if q := a.QueryFns[impl]; q != nil {
 									site := Site{Query: q, Pos: a.pos(ins.Pos()), Fn: fn.String()}
 									e.Sites = append(e.Sites, site)
-									if q.DML != nil {
+									if len(q.DML) > 0 {
 										e.Writes[q.Key()] = q
 									} else {
 										e.Reads[q.Key()] = q
@@ -521,7 +591,7 @@ func (a *Analysis) reach(e *Entry) {
 					if q := a.QueryFns[callee]; q != nil {
 						site := Site{Query: q, Pos: a.pos(ins.Pos()), Fn: fn.String()}
 						e.Sites = append(e.Sites, site)
-						if q.DML != nil {
+						if len(q.DML) > 0 {
 							e.Writes[q.Key()] = q
 						} else {
 							e.Reads[q.Key()] = q
@@ -543,7 +613,7 @@ func (a *Analysis) reach(e *Entry) {
 // trigger or cascade.
 func (e *Entry) WritesTable(table string) bool {
 	for _, q := range e.Writes {
-		if q.DML.Table == table {
+		if slices.ContainsFunc(q.DML, func(d *DML) bool { return d.Table == table }) {
 			return true
 		}
 	}
@@ -555,9 +625,11 @@ func (e *Entry) WriteTableList() []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, q := range e.Writes {
-		if q.DML != nil && q.DML.Table != "" && !seen[q.DML.Table] {
-			seen[q.DML.Table] = true
-			out = append(out, q.DML.Table)
+		for _, d := range q.DML {
+			if !seen[d.Table] {
+				seen[d.Table] = true
+				out = append(out, d.Table)
+			}
 		}
 	}
 	sort.Strings(out)

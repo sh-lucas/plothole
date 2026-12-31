@@ -97,6 +97,9 @@ func (a *Analysis) instrument(entries []*Entry, guards bool, work, reg string, o
 	for _, p := range pkgs {
 		for _, f := range p.Syntax {
 			name := p.Fset.File(f.Pos()).Name()
+			if a.P.Hooks[name] != "" {
+				continue // compiled as it is: the rules of the hooks are not the code's
+			}
 			src, err := os.ReadFile(name)
 			if err != nil {
 				continue // cgo output
@@ -178,7 +181,7 @@ func (a *Analysis) instrument(entries []*Entry, guards bool, work, reg string, o
 				last = e.at
 			}
 			b.Write(src[last:])
-			local := filepath.Join(work, "guards", strings.ReplaceAll(strings.TrimPrefix(name, a.P.Dir+"/"), "/", "__"))
+			local := filepath.Join(work, "guards", strings.TrimPrefix(name, a.P.Dir+"/"))
 			if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
 				return nil, err
 			}

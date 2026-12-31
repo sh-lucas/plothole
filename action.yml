@@ -37,9 +37,10 @@ runs:
         ARGS: ${{ inputs.args }}
       run: |
         args=()
-        words=$(printf '%s' "$ARGS" | xargs -n 1 printf '%s\n') # splits as a shell does, quotes included
+        # xargs splits as a shell does, quotes included; the "x" keeps an empty word from vanishing
+        words=$(printf '%s\n' "$ARGS" | xargs -r -n 1 printf 'x%s\n')
         while IFS= read -r word; do
-          [ -z "$word" ] || args+=("$word")
+          [ -z "$word" ] || args+=("${word#x}")
         done <<<"$words"
         report="$RUNNER_TEMP/plothole.md"
         code=0

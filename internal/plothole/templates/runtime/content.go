@@ -128,10 +128,26 @@ func plotholeHasRow(rows []plotholeRowData, table, col, val string) bool {
 
 var plotholeDigits = regexp.MustCompile(`\d+`)
 
-// extra returns the rows d added and deleted that have no equal in o. A sequence moves on even
-// when the insert that used it was undone, so a new row may have another number in o: its number
-// is matched by order, there and in what refers to it, a text such as {"order_id":7} included.
-func (c plotholeCompare) extra(d, o plotholeDelta) (add, del []plotholeRowData) {
+var plotholeNumber = regexp.MustCompile(`^-?\d+(\.\d+)?([eE][+-]?\d+)?$`)
+
+// isNew reports whether val names a row of table that d created.
+func (c plotholeCompare) isNew(d plotholeDelta, table, val string) bool {
+	pk := c.pks[table]
+	return slices.ContainsFunc(d.add, func(r plotholeRowData) bool {
+		return r.table == table && slices.ContainsFunc(r.cols, func(col string) bool {
+			i := slices.Index(r.cols, col)
+			// a reference may be to another unique column, but a number there may be anything
+			key := len(pk) == 1 && pk[0] == col || !plotholeNumber.MatchString(val)
+			return r.vals[i] == val && key && !plotholeHasRow(d.del, table, col, val)
+		})
+	})
+}
+
+// cells returns what decides whether a value of a column in d stands for another one in o. A
+// sequence moves on even when the insert that used it was undone, so a new row may have another
+// number in o: its number is matched by order, there and in what refers to it, a text such as
+// {"order_id":7} included.
+func (c plotholeCompare) cells(d, o plotholeDelta) func(table, col, a, b string) bool {
 	mine, other := c.newIDs(d), c.newIDs(o)
 	to := map[string]map[int]int{}
 	for t, l := range mine {
@@ -149,18 +165,26 @@ func (c plotholeCompare) extra(d, o plotholeDelta) (add, del []plotholeRowData) 
 	for t := range to {
 		all = append(all, t)
 	}
-	cell := func(table, col, a, b string) bool {
-		if a == b || c.unstable[table+"."+col] && a != "NULL" && b != "NULL" {
+	return func(table, col, a, b string) bool {
+		if a == b {
 			return true
+		}
+		ref := c.fks[table][col]
+		if c.unstable[table+"."+col] && a != "NULL" && b != "NULL" {
+			// the id of a row just created may be random; which of the old rows it names may not
+			return ref == "" || renamed([]string{ref}, a, b) || c.isNew(d, ref, a) && c.isNew(o, ref, b)
 		}
 		if pk := c.pks[table]; len(pk) == 1 && pk[0] == col {
 			return renamed([]string{table}, a, b)
 		}
-		if t := c.fks[table][col]; t != "" {
-			return renamed([]string{t}, a, b)
+		if ref != "" {
+			return renamed([]string{ref}, a, b)
 		}
 		if _, err := strconv.Atoi(a); err == nil { // a number is a reference only if its name says so
 			return (strings.HasSuffix(strings.ToLower(col), "_id") || strings.HasSuffix(col, "Id") || strings.HasSuffix(col, "ID")) && renamed(all, a, b)
+		}
+		if plotholeNumber.MatchString(a) { // 10.5 is not a text with two numbers in it
+			return false
 		}
 		if plotholeDigits.ReplaceAllString(a, "0") != plotholeDigits.ReplaceAllString(b, "0") {
 			return false
@@ -173,6 +197,11 @@ func (c plotholeCompare) extra(d, o plotholeDelta) (add, del []plotholeRowData) 
 		}
 		return true
 	}
+}
+
+// extra returns the rows d added and deleted that have no equal in o.
+func (c plotholeCompare) extra(d, o plotholeDelta) (add, del []plotholeRowData) {
+	cell := c.cells(d, o)
 	without := func(rows, others []plotholeRowData) (out []plotholeRowData) {
 		used := make([]bool, len(others))
 		for i, r := range rows {
@@ -212,10 +241,40 @@ func (c plotholeCompare) same(d, o plotholeDelta) bool {
 	return len(add)+len(del) == 0
 }
 
-// shares reports whether d left something that o leaves too.
+// shares reports whether d left something that o leaves too: a row, or a column of an updated row.
 func (c plotholeCompare) shares(d, o plotholeDelta) bool {
 	add, del := c.extra(d, o)
-	return len(add) < len(d.add) || len(d.add) == 0 && len(del) < len(d.del)
+	if len(add) < len(d.add) || len(d.add) == 0 && len(del) < len(d.del) {
+		return true
+	}
+	cell := c.cells(d, o)
+	for _, r := range d.add {
+		was, now := c.version(d.del, r), c.version(o.add, r)
+		if was == nil || now == nil {
+			continue
+		}
+		for i, col := range r.cols {
+			// a new time or random value says that something changed, not that it is the usual change
+			if !c.unstable[r.table+"."+col] && r.vals[i] != was.vals[i] && now.vals[i] != was.vals[i] && cell(r.table, col, r.vals[i], now.vals[i]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// version returns the row of rows with r's primary key.
+func (c plotholeCompare) version(rows []plotholeRowData, r plotholeRowData) *plotholeRowData {
+	pk := c.pks[r.table]
+	for k, o := range rows {
+		if len(pk) > 0 && o.table == r.table && slices.Equal(o.cols, r.cols) && !slices.ContainsFunc(pk, func(col string) bool {
+			i := slices.Index(r.cols, col)
+			return i < 0 || o.vals[i] != r.vals[i]
+		}) {
+			return &rows[k]
+		}
+	}
+	return nil
 }
 
 // lacks describes what d changed and o did not, only in tables the state shown to the user does

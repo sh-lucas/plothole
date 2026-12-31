@@ -108,17 +108,20 @@ type probeFunc func(grow, actions []planAction, near [][]int, width []int, sprea
 type synthesizer struct {
 	entries []*synthEntry
 	probe   probeFunc
-	limit   int    // boundary variants kept per entrypoint
-	slow    bool   // an engine that restores states over the network: fewer states per question
-	cut     string // why learning stopped early
-	until   time.Time
-	keep    time.Duration // of the time until then, what the boundary step may need
-	log     func(format string, args ...any)
+	// refill starts probe over with one more initial state, when some table never had a row
+	refill func() (bool, error)
+	limit  int    // boundary variants kept per entrypoint
+	slow   bool   // an engine that restores states over the network: fewer states per question
+	cut    string // why learning stopped early
+	until  time.Time
+	keep   time.Duration // of the time until then, what the boundary step may need
+	log    func(format string, args ...any)
 }
 
 const (
 	synthBeam   = 4
 	synthRounds = 30
+	synthAgain  = 6 // the same, after a refill
 	synthPerEnt = 40
 	synthWays   = 5  // rounds that look for new ways
 	synthFresh  = 12 // argument lists kept because they work in a new way, per entrypoint
@@ -590,6 +593,9 @@ type probeJob struct {
 // runProbe asks the harness about jobs. Arguments accepted since the last probe go along to build
 // the states the jobs run from.
 func (y *synthesizer) runProbe(name string, jobs []probeJob) error {
+	if len(jobs) == 0 {
+		return nil
+	}
 	var grow []planAction
 	for _, s := range y.entries {
 		for i, c := range s.accepted {
@@ -598,9 +604,6 @@ func (y *synthesizer) runProbe(name string, jobs []probeJob) error {
 				grow = append(grow, s.action(c))
 			}
 		}
-	}
-	if len(jobs) == 0 {
-		return nil
 	}
 	left := time.Until(y.until)
 	if name != "boundary" {
@@ -657,6 +660,7 @@ type session struct {
 	enc    *json.Encoder
 	dec    *json.Decoder
 	out    *os.File
+	tables map[string]bool // plan.Judged tables that had rows in some state so far
 }
 
 func startSession(newRun func(plan, time.Duration) (*exec.Cmd, context.CancelFunc, error), pl plan, kill time.Duration) (*session, error) {
@@ -692,6 +696,7 @@ func (s *session) ask(grow, actions []planAction, near [][]int, width []int, spr
 	var ans struct {
 		Stats  []map[string]any `json:"stats"`
 		States int              `json:"states"`
+		Tables map[string]bool  `json:"tables"`
 	}
 	if err := s.dec.Decode(&ans); err != nil {
 		return nil, 0, s.died(err)
@@ -699,6 +704,7 @@ func (s *session) ask(grow, actions []planAction, near [][]int, width []int, spr
 	if len(ans.Stats) != len(actions) {
 		return nil, 0, fmt.Errorf("probe answered %d of %d actions", len(ans.Stats), len(actions))
 	}
+	s.tables = ans.Tables
 	r := &results{stats: map[int]map[string]any{}}
 	for i, st := range ans.Stats {
 		r.stats[i] = st
@@ -860,13 +866,76 @@ func (y *synthesizer) run() error {
 	if err := y.runProbe("first guess", jobs); err != nil {
 		return err
 	}
+	if err := y.repair(synthRounds); err != nil {
+		return err
+	}
+	for range refillRounds {
+		if y.refill == nil {
+			break
+		}
+		if more, err := y.refill(); err != nil {
+			return err
+		} else if !more {
+			break
+		}
+		if err := y.again(); err != nil {
+			return err
+		}
+	}
+	return y.vary()
+}
+
+// again asks the entrypoints that refused everything once more, from the start: with rows in a
+// table that was empty, the first guess may already do.
+func (y *synthesizer) again() error {
+	old := map[*synthEntry]synthEntry{}
+	var jobs []probeJob
+	for _, s := range y.entries {
+		s.grown = map[*candidate]bool{} // the new states grow from the initial ones again
+		if len(s.accepted) > 0 {
+			continue
+		}
+		old[s] = *s
+		s.tried, s.res, s.sigs = map[string]*candidate{}, map[string]probeRes{}, map[string]bool{}
+		s.beam, s.quiet, s.stuck = nil, nil, false
+		for _, c := range s.static {
+			s.add(c)
+			jobs = append(jobs, probeJob{s: s, c: c})
+		}
+	}
+	err := y.runProbe("first guess again", jobs)
+	if err == nil {
+		err = y.repair(synthAgain)
+	}
+	for s, was := range old { // what they answered before still counts
+		for k, c := range was.tried {
+			if s.tried[k] == nil {
+				s.tried[k], s.res[k] = c, was.res[k]
+			} else if s.res[k].runs == 0 {
+				s.res[k] = was.res[k]
+			}
+		}
+		for _, c := range was.beam {
+			if len(s.accepted) == 0 && !slices.Contains(s.beam, c) {
+				s.beam = append(s.beam, c)
+			}
+		}
+		if s.quiet == nil {
+			s.quiet = was.quiet
+		}
+	}
+	return err
+}
+
+// repair changes the arguments of the entrypoints that accept none, one step at a time.
+func (y *synthesizer) repair(rounds int) error {
 	idle := 0
-	for round := 1; round <= synthRounds && idle < 2; round++ {
+	for round := 1; round <= rounds && idle < 2; round++ {
 		if y.until.Add(-y.keep).Before(time.Now()) {
 			y.cut = "learning arguments ran out of time while some entrypoints still refused everything"
 			break
 		}
-		jobs = nil
+		var jobs []probeJob
 		before := y.progress()
 		open := 0
 		for _, s := range y.entries {
@@ -918,6 +987,12 @@ func (y *synthesizer) run() error {
 			idle = 0
 		}
 	}
+	return nil
+}
+
+// vary tries what is one step from the arguments that work, and picks what the check runs.
+func (y *synthesizer) vary() error {
+	var jobs []probeJob
 	// What is accepted is varied further while it keeps opening new ways through the code: an offer
 	// to nobody in particular leads to the whole search for candidates.
 	for round := 1; round <= synthWays; round++ {

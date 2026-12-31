@@ -14,7 +14,7 @@ import (
 
 // states is the database a run starts from: its schema, the entrypoints that matter to the
 // invariants and the pre-states. check and seeds both get it from openStates, so what seeds shows
-// is what check uses.
+// is what check uses. Only check runs the code, so only it can add what refill finds missing.
 type states struct {
 	engine    string
 	files     []string // schema SQL
@@ -28,6 +28,8 @@ type states struct {
 	now       time.Time
 	pg        *pgRunEnv // nil on SQLite
 	dsnEnv    string    // the variable that held the DSN
+	gen       *SeedGen
+	openDB    func() (*sql.DB, func(), error) // where the generator tries its candidates
 	close     func()
 }
 
@@ -79,8 +81,6 @@ func (a *Analysis) openStates(o CheckOpts, spec *Spec) (st *states, err error) {
 		return st, err
 	}
 
-	// where the generator tries its candidates
-	var openDB func() (*sql.DB, func(), error)
 	maxCand := 2000000
 	if st.engine == "postgres" {
 		maxCand = 20000
@@ -95,14 +95,14 @@ func (a *Analysis) openStates(o CheckOpts, spec *Spec) (st *states, err error) {
 			return st, err
 		}
 		st.close = st.pg.Cleanup
-		openDB = func() (*sql.DB, func(), error) { return st.pg.OpenSeedDB(context.Background()) }
+		st.openDB = func() (*sql.DB, func(), error) { return st.pg.OpenSeedDB(context.Background()) }
 	} else {
 		var db *sql.DB
 		if st.schema, db, err = LoadSchema(st.files); err != nil {
 			return st, err
 		}
 		st.close = func() { db.Close() }
-		openDB = func() (*sql.DB, func(), error) { return db, func() {}, nil }
+		st.openDB = func() (*sql.DB, func(), error) { return db, func() {}, nil }
 	}
 
 	judged := spec.judged()
@@ -120,6 +120,7 @@ func (a *Analysis) openStates(o CheckOpts, spec *Spec) (st *states, err error) {
 		ColumnValues: st.colValues,
 		Inserted:     st.inserted,
 	}
+	st.gen = g
 	if st.space, err = g.Space(); err != nil {
 		return st, err
 	}
@@ -134,8 +135,10 @@ func (a *Analysis) openStates(o CheckOpts, spec *Spec) (st *states, err error) {
 		}
 		st.entries = append(st.entries, e)
 		for _, w := range e.Writes {
-			if w.DML.Kind == "INSERT" {
-				st.inserted[w.DML.Table] = true
+			for _, d := range w.DML {
+				if d.Kind == "INSERT" {
+					st.inserted[d.Table] = true
+				}
 			}
 		}
 	}
@@ -147,7 +150,7 @@ func (a *Analysis) openStates(o CheckOpts, spec *Spec) (st *states, err error) {
 	} else {
 		var db *sql.DB
 		var done func()
-		if db, done, err = openDB(); err != nil {
+		if db, done, err = st.openDB(); err != nil {
 			return st, err
 		}
 		st.seeds, st.space, err = g.Initials(db)

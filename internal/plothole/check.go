@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"go/types"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -82,6 +83,7 @@ type plan struct {
 	NumericBuckets   map[string]map[string][]float64 `json:"numeric_buckets,omitempty"`
 	Seeds            []Seed                          `json:"seeds"`
 	Session          bool                            `json:"session,omitempty"`
+	Judged           []string                        `json:"judged,omitempty"`
 	Faults           bool                            `json:"faults,omitempty"`
 	Guards           bool                            `json:"guards,omitempty"`
 	Actions          []planAction                    `json:"actions"`
@@ -149,6 +151,7 @@ type harness struct {
 	standIns       map[string][]string // entry key -> interfaces it uses through a zero-value stub
 	hasSeedHooks   bool
 	seedHooks      []string
+	seedHookPos    map[string]string // seed hook -> file:line of its PlotholeSeed
 }
 
 func (a *Analysis) pkgDirs() map[string]string {
@@ -162,7 +165,8 @@ func (a *Analysis) pkgDirs() map[string]string {
 }
 
 func (a *Analysis) generate(work string, entries []*Entry, engine string, guards bool) (*harness, error) {
-	h := &harness{dir: work, overlay: map[string]string{}, unwired: map[string]string{}, standIns: map[string][]string{}}
+	h := &harness{dir: work, overlay: map[string]string{}, unwired: map[string]string{}, standIns: map[string][]string{}, seedHookPos: map[string]string{}}
+	maps.Copy(h.overlay, a.P.Hooks)
 	dirs := a.pkgDirs()
 	gens := map[*types.Package]*codeGen{}
 	bodies := map[*types.Package]*strings.Builder{}
@@ -363,6 +367,7 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string, guards
 			reg, seedName, ctxParam, ctxPkg, dbParam, sqlPkg, pgParam, call)
 		h.hasSeedHooks = true
 		h.seedHooks = append(h.seedHooks, seedName)
+		h.seedHookPos[seedName] = a.pos(fn.Pos())
 		h.ctxNotes = append(h.ctxNotes, fmt.Sprintf("seed hook %s.%s", sp.Pkg.Path(), note))
 	}
 	if err := os.MkdirAll(work, 0o755); err != nil {
@@ -391,8 +396,7 @@ func (a *Analysis) generate(work string, entries []*Entry, engine string, guards
 			return nil, fmt.Errorf("no directory for %s", p.Path())
 		}
 		src := g.file(bodies[p].String())
-		name := strings.ReplaceAll(strings.TrimPrefix(p.Path(), a.P.ModulePath+"/"), "/", "_") + ".go"
-		local := filepath.Join(work, "pkgs", name)
+		local := filepath.Join(work, "pkgs", strings.TrimPrefix(p.Path(), a.P.ModulePath+"/"), "gen.go")
 		if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
 			return nil, err
 		}
@@ -507,6 +511,9 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	}
 	spec, err := ParseSpec(o.InvFile)
 	if err != nil {
+		return nil, err
+	}
+	if err := ambiguousInputs(a.Entries, o.ExplicitInputs); err != nil {
 		return nil, err
 	}
 	invs, covers := spec.Invariants, spec.Covers
@@ -705,7 +712,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	build.Dir = a.P.Dir
 	if out, err := build.CombinedOutput(); err != nil {
 		keepWork = true
-		return nil, fmt.Errorf("harness build failed (kept in %s):\n%s", work, out)
+		return nil, fmt.Errorf("harness build failed (kept in %s):\n%s", work, a.P.hookPaths(string(out)))
 	}
 	runCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
@@ -807,6 +814,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		MaxRows:          maxRows,
 		Schema:           files,
 		StateTables:      stateTables,
+		Judged:           st.judged(),
 		FocusTables:      focusTables,
 		RootTables:       map[string][]string{space.Root: focusTables[space.Root]},
 		LogTables:        o.LogTables,
@@ -860,6 +868,8 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		pl.Covers = append(pl.Covers, planCover{Name: c.Name, SQL: c.SQL})
 	}
 	var learned []ReportArguments
+	keep := st.fileSeeds                            // how many of the first seeds max_runs cannot cut
+	more, had := &refill{st: st}, map[string]bool{} // had: the judged tables that got a row
 	if (o.Synthesize || o.ArgsOnly) && len(synths) > 0 {
 		budget := 5 * time.Minute
 		if o.Timeout > 0 {
@@ -885,9 +895,45 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 			return nil, err
 		}
 		y.probe = sess.ask
+		if o.Reach > 0 && !o.OnlySeedFiles {
+			y.refill = func() (bool, error) {
+				maps.Copy(had, sess.tables)
+				changed, err := more.next(had)
+				if err != nil {
+					h.ctxNotes = append(h.ctxNotes, "no initial state for the tables that stayed empty: "+oneLine(err.Error()))
+				}
+				if !changed || y.until.Add(-y.keep).Before(time.Now()) {
+					return false, nil
+				}
+				if err := sess.close(); err != nil {
+					sess = nil
+					return false, err
+				}
+				again := pp
+				again.Seeds = append(slices.Clone(pp.Seeds), *more.seed)
+				if sess, err = startSession(newRun, again, time.Until(y.until)+time.Minute); err != nil {
+					return false, err
+				}
+				y.probe = sess.ask
+				return true, nil
+			}
+		}
 		err = y.run()
-		if cerr := sess.close(); err == nil {
-			err = cerr
+		if sess != nil {
+			maps.Copy(had, sess.tables)
+			if cerr := sess.close(); err == nil {
+				err = cerr
+			}
+		}
+		if more.seed != nil {
+			at := 0
+			for at < len(seeds) && seeds[at].Initial {
+				at++
+			}
+			seeds = slices.Insert(slices.Clone(seeds), at, *more.seed)
+			keep = max(keep, at) + 1
+			space.Initial++
+			space.Kept++
 		}
 		if err != nil {
 			// what was learned so far still stands; the check itself will show a broken harness
@@ -909,7 +955,7 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		}
 	}
 	if o.ArgsOnly {
-		rep := &Report{SchemaVersion: ReportSchemaVersion, Arguments: learned, ContextNotes: h.ctxNotes}
+		rep := &Report{SchemaVersion: ReportSchemaVersion, Arguments: learned, ContextNotes: append(h.ctxNotes, more.notes(had)...)}
 		if space.Fallback {
 			rep.ContextNotes = append(rep.ContextNotes, space.bootstrapNote())
 		}
@@ -924,11 +970,11 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		if n < 1 {
 			n = 1
 		}
-		if n < st.fileSeeds {
-			n = st.fileSeeds
+		if n < keep {
+			n = keep
 		}
 		if n < len(seeds) {
-			seeds = seeds[:n] // file seeds are first and preserved; synthetic prefix stays stratified
+			seeds = seeds[:n] // file seeds and what refill added are first and preserved; synthetic prefix stays stratified
 		}
 	}
 	clockActionIdx := -1
@@ -940,6 +986,10 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		if clockStepMS <= 0 {
 			clockStepMS = 1
 		}
+	}
+	entryOf := map[string]*Entry{}
+	for _, e := range h.entries {
+		entryOf[e.Key] = e
 	}
 	for _, l := range spec.Leaves {
 		if o.Only != "" || o.Guards {
@@ -954,7 +1004,8 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 		}
 		var writers []int
 		for i, act := range actions {
-			writes := slices.ContainsFunc(l.Refs.Tables, func(t string) bool { return slices.Contains(act.WriteTables, t) })
+			e := entryOf[act.Entry] // the clock is no entrypoint
+			writes := e != nil && slices.ContainsFunc(l.Refs.Tables, e.WritesTable)
 			if writes {
 				writers = append(writers, i)
 			}
@@ -988,6 +1039,8 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	maps.Copy(had, res.tables)
+	h.ctxNotes = append(h.ctxNotes, more.notes(had)...)
 	if o.Guards {
 		rep := &Report{SchemaVersion: ReportSchemaVersion, ContextNotes: h.ctxNotes, Entrypoints: len(h.entries)}
 		rep.Guards = res.reportGuards(h.guards, a.P.Queries, actions, focusColumns(space), a)
@@ -1003,10 +1056,14 @@ func RunCheck(a *Analysis, o CheckOpts) (*Report, error) {
 	}
 	rep := buildReportWithCovers(invs, covers, space, seeds, actions, h, res, time.Since(t0), time.Since(tb), o.Policy)
 	rep.RaceStats.IntraTx = pl.IntraTxRaces
-	rep.addLeaves(spec.Leaves, res, actions, focusColumns(space), o.Policy)
+	rep.addLeaves(spec.Leaves, res, actions, h.entries, focusColumns(space), o.Policy)
+	rep.addInitialStates(seeds, h, a.P.Dir)
 	rep.Arguments = learned
 	if space.Fallback {
 		rep.ContextNotes = append(rep.ContextNotes, space.bootstrapNote())
+	}
+	if !o.Synthesize && o.Reach > 0 && !o.OnlySeedFiles {
+		rep.Warnings = append(rep.Warnings, st.emptyWarnings(res.tables)...)
 	}
 	rep.Warnings = append(rep.Warnings, validateOptsAgainstSchema(schema, a.Entries, o)...)
 	return rep, nil
@@ -1097,6 +1154,32 @@ func buildStateTables(space *SeedSpace, colValues map[string][]string) (map[stri
 		stateTables[ct.T.Name] = cols
 	}
 	return cone, stateTables, focusTables
+}
+
+// ambiguousInputs refuses an inputs: key that several entrypoints share: guessing one would leave
+// the others without the arguments the person thinks they gave.
+func ambiguousInputs(entries []*Entry, inputs map[string][][]any) error {
+	keys := make([]string, 0, len(inputs))
+	for k := range inputs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		var options []string
+		for _, e := range entries {
+			if e.Key == k {
+				options = nil
+				break
+			}
+			if e.shortKey() == k {
+				options = append(options, e.Key)
+			}
+		}
+		if len(options) > 0 {
+			return fmt.Errorf("inputs: %q names more than one entrypoint; use one of: %s", k, strings.Join(options, ", "))
+		}
+	}
+	return nil
 }
 
 func validateOptsAgainstSchema(schema *Schema, entries []*Entry, o CheckOpts) []string {
@@ -1205,13 +1288,15 @@ func hasImplicitSideEffects(schemaFiles []string) bool {
 func (p *Project) onlyInserts(table string) bool {
 	found := false
 	for _, q := range p.Queries {
-		if q.DML == nil || !strings.EqualFold(q.DML.Table, table) {
-			continue
+		for _, d := range q.DML {
+			if !strings.EqualFold(d.Table, table) {
+				continue
+			}
+			if d.Kind != "INSERT" || d.Upsert {
+				return false
+			}
+			found = true
 		}
-		if q.DML.Kind != "INSERT" || q.DML.Upsert {
-			return false
-		}
-		found = true
 	}
 	return found
 }
@@ -1219,8 +1304,10 @@ func (p *Project) onlyInserts(table string) bool {
 func (p *Project) inserts() []*DML {
 	var out []*DML
 	for _, q := range p.Queries {
-		if q.DML != nil && q.DML.Kind == "INSERT" {
-			out = append(out, q.DML)
+		for _, d := range q.DML {
+			if d.Kind == "INSERT" {
+				out = append(out, d)
+			}
 		}
 	}
 	return out

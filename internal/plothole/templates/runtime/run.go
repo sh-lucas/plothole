@@ -6,7 +6,9 @@ package run
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,10 +35,11 @@ type plotholeRecBase struct {
 	wroteAfter bool // a write took effect after the injected failure
 	// interleaving: statements by the marked (A) context are yield points; at the yieldAt-th one A
 	// pauses (closes paused) until resume is closed
-	yieldN  int
-	yieldAt int
-	paused  chan struct{}
-	resume  chan struct{}
+	yieldN   int
+	yieldAt  int
+	pausedAt string // the statement A pauses before
+	paused   chan struct{}
+	resume   chan struct{}
 }
 
 func newPlotholeRecBase(invs []plotholeInv) plotholeRecBase {
@@ -54,7 +57,7 @@ func (r *plotholeRecBase) start(bad map[string]bool, fault int) {
 	}
 	r.wrote, r.effect, r.uncounted = false, false, false
 	r.faultAt, r.faulted, r.wroteAfter = fault, false, false
-	r.yieldN, r.yieldAt = 0, 0
+	r.yieldN, r.yieldAt, r.pausedAt = 0, 0, ""
 }
 
 // judge evaluates the invariants on what was just committed.
@@ -182,10 +185,13 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 		if !j.leaves {
 			return nil
 		}
-		for _, l := range plan.Leaves {
+		if res.leaveErrs == nil {
+			res.leaveErrs = make([]string, len(plan.Leaves))
+		}
+		for i, l := range plan.Leaves {
 			rows, err := wk.ids(l.SQL, plotholeLeaveRows)
-			if err != nil {
-				res.leaveErr = l.Name + ": " + err.Error()
+			if err != nil && res.leaveErrs[i] == "" {
+				res.leaveErrs[i] = err.Error()
 			}
 			out = append(out, rows)
 		}
@@ -204,10 +210,16 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	act := plan.Actions[j.action]
 	res.out.Ctx = act.Ctx
 	nowStr := env.clockTime(j.node.ClockStep).Format(time.RFC3339)
-	args, argStr, ok := plotholeResolveArgs(act.Args, nowStr, wk.fetch(plan, wk.idCache))
-	if !ok {
-		res.skipped, res.missing = true, argStr
-		return
+	var args []json.RawMessage
+	var argStr string
+	if j.repeat != nil {
+		args, argStr = j.repeat.resolvedArgs, j.repeat.out.Args
+	} else {
+		var ok bool
+		if args, argStr, ok = plotholeResolveArgs(act.Args, nowStr, wk.fetch(plan, wk.idCache)); !ok {
+			res.skipped, res.missing = true, argStr
+			return
+		}
 	}
 	res.resolvedArgs = args
 	res.out.Args = argStr
@@ -234,6 +246,9 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 	}
 	rec.mu.Unlock()
 	if !wrote && !inTx && res.out.Panic == "" && res.out.InfraErr == "" && len(res.out.Viol) == 0 {
+		if j.fault != 0 {
+			res.out.Before, res.out.After = before, before
+		}
 		return // nothing was written: the worker still holds j.node's state
 	}
 	wk.clean = false
@@ -259,6 +274,14 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 		res.out.Before = before
 		res.out.After = after
 	}
+	res.rows = map[string]int{}
+	if needDump && res.effect { // the state does not show these, so a new row there may not count as a change
+		for _, t := range plan.Judged {
+			if len(plan.StateTables[t]) == 0 {
+				res.rows[t], _ = wk.count(t)
+			}
+		}
+	}
 	coverable := j.node.Reach && len(pendingCovers) > 0 && res.out.InfraErr == "" && res.out.Panic == "" && len(res.out.Viol) == 0
 	if (res.changed || !res.delta.empty()) && needDump {
 		res.newDBKey = afterKey
@@ -272,7 +295,6 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 			}
 			return
 		}
-		res.rows = map[string]int{}
 		for t, mx := range plan.MaxRows {
 			n, err := wk.count(t)
 			if err != nil {
@@ -285,6 +307,10 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 			if plotholeTooBig(n, j.node.rows[t], mx) {
 				res.tooBig = true
 			}
+		}
+		if err := wk.countJudged(plan, res.rows); err != nil {
+			res.tooBig, res.out.InfraErr = true, err.Error()
+			return
 		}
 		res.focus, _ = wk.key(plan, plan.FocusTables, false)
 		res.root, _ = wk.key(plan, plan.RootTables, false)
@@ -301,6 +327,20 @@ func (env *plotholeEnv) run(w int, j plotholeJob, needDump bool, pendingCovers [
 		}
 	}
 	return
+}
+
+// countJudged adds to rows the tables of plan.Judged it does not have.
+func (wk *plotholeWorker) countJudged(plan *plotholePlan, rows map[string]int) error {
+	for _, t := range plan.Judged {
+		if _, ok := rows[t]; !ok {
+			n, err := wk.count(t)
+			if err != nil {
+				return fmt.Errorf("count %s: %w", t, err)
+			}
+			rows[t] = n
+		}
+	}
+	return nil
 }
 
 // runIdem repeats a call, arguments included, on the state it left.
@@ -354,13 +394,31 @@ func (env *plotholeEnv) runIdem(w int, job plotholeIdemJob) (out plotholeOut, ch
 // call runs one side of an interleaving.
 func (env *plotholeEnv) call(wk *plotholeWorker, ctx context.Context, timeoutMS int, act plotholeAction, clockStep int) (args string, err string, ok bool) {
 	nowStr := env.clockTime(clockStep).Format(time.RFC3339)
+	wk.rec.on.Store(false) // looking up the arguments is not part of the call; the other side is paused or done
 	argv, argStr, good := plotholeResolveArgs(act.Args, nowStr, wk.fetch(env.plan, nil))
+	wk.rec.on.Store(true)
 	if !good {
 		return "", "", false
 	}
 	db, pg := wk.handles()
 	errStr, callOK := plotholeInvokePair(ctx, timeoutMS, act, db, pg, argv)
 	return argStr, errStr, callOK
+}
+
+// raceResult fills in what a finished interleaving left behind. The state is only read when the
+// interleaving broke something: there are thousands of them.
+func (env *plotholeEnv) raceResult(wk *plotholeWorker, node *plotholeNode, res *plotholeOut) {
+	rec := wk.rec
+	rec.mu.Lock()
+	res.Viol = append([]plotholeViolation(nil), rec.viol...)
+	res.Log = append([]string(nil), rec.log...)
+	res.Paused = rec.pausedAt
+	rec.yieldAt = 0
+	rec.mu.Unlock()
+	if res.K > 0 && len(res.Viol) > 0 {
+		res.Before = node.pretty
+		_, res.After = wk.key(env.plan, env.plan.StateTables, true)
+	}
 }
 
 func (env *plotholeEnv) inspectLoadedSeed(wk *plotholeWorker, name string, initial bool, pendingCovers []plotholeCover) (sl plotholeSeedLoad, seedErr string) {
@@ -372,7 +430,7 @@ func (env *plotholeEnv) inspectLoadedSeed(wk *plotholeWorker, name string, initi
 	if initial && len(sl.bad) == 0 && len(pendingCovers) > 0 {
 		sl.coverHits, sl.coverErrs = env.evalCovers(wk, pendingCovers)
 	}
-	if initial && len(plan.MaxRows) > 0 {
+	if initial {
 		sl.rowCounts = map[string]int{}
 		for t := range plan.MaxRows {
 			n, err := wk.count(t)
@@ -380,6 +438,9 @@ func (env *plotholeEnv) inspectLoadedSeed(wk *plotholeWorker, name string, initi
 				return plotholeSeedLoad{}, name + ": count " + t + ": " + err.Error()
 			}
 			sl.rowCounts[t] = n
+		}
+		if err := wk.countJudged(plan, sl.rowCounts); err != nil {
+			return plotholeSeedLoad{}, name + ": " + err.Error()
 		}
 	}
 	dump, err := env.dump(wk)

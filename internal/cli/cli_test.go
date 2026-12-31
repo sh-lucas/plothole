@@ -220,3 +220,31 @@ policy:
 		t.Fatalf("expected HARNESS ERROR in output:\n%s", out.String())
 	}
 }
+
+// Every command loads the hooks: one for a package that is not there stops them all.
+func TestEveryCommandLoadsTheHooks(t *testing.T) {
+	ordersDir, err := filepath.Abs(filepath.Join("..", "..", "testdata", "orders"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tmp, "hooks", "odrers"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(tmp, "plothole.yaml")
+	for path, content := range map[string]string{
+		filepath.Join(tmp, "hooks", "odrers", "h.go"): "package orders\n",
+		cfg: "version: 1\nmodule: " + ordersDir + "\ninvariants: " + ordersDir + "/invariants.sql\nhooks: hooks\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"entries"}, {"writers", "orders.status"}, {"seeds"}, {"args"}, {"guards"}, {"check"}} {
+		var out, errBuf bytes.Buffer
+		args = append([]string{args[0], "-c", cfg}, args[1:]...)
+		if code := Run(args, &out, &errBuf); code != 2 || !strings.Contains(errBuf.String(), "hooks: ") {
+			t.Errorf("%s exited %d: %s", args[0], code, errBuf.String())
+		}
+	}
+}

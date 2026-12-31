@@ -55,7 +55,8 @@ type plotholeRec struct {
 // txOpen reports whether a transaction is open; r.mu is held.
 func (r *plotholeRec) txOpen() bool { return r.openTx > 0 }
 
-func (c *plotholeConn) yield(ctx context.Context) {
+// yield is called before every statement; q is its text.
+func (c *plotholeConn) yield(ctx context.Context, q string) {
 	r := c.rec
 	if r == nil || c.inTx || ctx == nil || ctx.Value(plotholeAKey{}) == nil {
 		return
@@ -63,6 +64,9 @@ func (c *plotholeConn) yield(ctx context.Context) {
 	r.mu.Lock()
 	r.yieldN++
 	hit := r.yieldAt > 0 && r.yieldN == r.yieldAt
+	if hit {
+		r.pausedAt = plotholeStmt(q, false).label
+	}
 	paused, resume := r.paused, r.resume
 	if hit && r.on.Load() {
 		r.log = append(r.log, "‖")
@@ -369,7 +373,7 @@ func (c *plotholeConn) Begin() (driver.Tx, error) {
 }
 
 func (c *plotholeConn) BeginTx(ctx context.Context, o driver.TxOptions) (driver.Tx, error) {
-	c.yield(ctx)
+	c.yield(ctx, "BEGIN")
 	var tx driver.Tx
 	var err error
 	if b, ok := c.c.(driver.ConnBeginTx); ok {
@@ -395,7 +399,7 @@ func (c *plotholeConn) ExecContext(ctx context.Context, q string, args []driver.
 		return nil, driver.ErrSkip
 	}
 	q = plotholeJournal(q)
-	c.yield(ctx)
+	c.yield(ctx, q)
 	kind := c.note(q)
 	if err := c.fault(); err != nil {
 		return nil, err
@@ -413,7 +417,7 @@ func (c *plotholeConn) QueryContext(ctx context.Context, q string, args []driver
 		return nil, driver.ErrSkip
 	}
 	q = plotholeJournal(q)
-	c.yield(ctx)
+	c.yield(ctx, q)
 	kind := c.note(q)
 	if err := c.fault(); err != nil {
 		return nil, err
@@ -543,7 +547,7 @@ func (s *plotholeDrvStmt) Query(args []driver.Value) (driver.Rows, error) {
 }
 
 func (s *plotholeDrvStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
-	s.c.yield(ctx)
+	s.c.yield(ctx, s.q)
 	kind := s.c.note(s.q)
 	if err := s.c.fault(); err != nil {
 		return nil, err
@@ -567,7 +571,7 @@ func (s *plotholeDrvStmt) ExecContext(ctx context.Context, args []driver.NamedVa
 }
 
 func (s *plotholeDrvStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
-	s.c.yield(ctx)
+	s.c.yield(ctx, s.q)
 	kind := s.c.note(s.q)
 	if err := s.c.fault(); err != nil {
 		return nil, err
@@ -1209,11 +1213,7 @@ func (env *plotholeEnv) runPair(w int, node *plotholeNode, a, b, k int) (res plo
 	if dA.err != "" {
 		res.Err = "A: " + dA.err + res.Err
 	}
-	rec.mu.Lock()
-	res.Viol = append([]plotholeViolation(nil), rec.viol...)
-	res.Log = append([]string(nil), rec.log...)
-	rec.yieldAt = 0
-	rec.mu.Unlock()
+	env.raceResult(wk, node, &res)
 	return res, dA.ok && okB
 }
 

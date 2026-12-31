@@ -39,14 +39,18 @@ Output (excerpt):
 
 ```text
 VIOLATED (reachable)  shipped_requires_confirmed_payment — An order can only reach 'shipped' with a confirmed payment.
-  by orders.Service.Ship — 12 of 106 runs broke it (10 from reachable states)
-    reach: initial state i0 → orders.Service.Create() → orders.Service.Pay(1) → orders.Service.Refund(1)
-    pre:   orders(status=paid×1) orders(status=pending×1) payment(status=refunded order_id=1×1)
-    call:  orders.Service.Ship(1)
+  by orders.Service.Ship — 19 of 137 runs broke it (15 from reachable states)
+    reach: initial state i0 → orders.Service.Pay(1) → orders.Service.Refund(1)
+    pre:   orders(status=paid×1) payment(status=refunded order_id=1×1)
+    call:  orders.Service.Ship(1) @ orders/orders.go:79
     ran:   BEGIN → GetOrder → SetOrderStatus → COMMIT → ⟂   (⟂ = first commit where it fails)
-    post:  orders(status=pending×1) orders(*status=shipped×1) payment(status=refunded order_id=1×1)   (* = changed)
+    post:  orders(*status=shipped×1) payment(status=refunded order_id=1×1)   (* = changed)
     rows:  1
     writes before ⟂: SetOrderStatus @ orders/orders.go:88
+
+STARTING STATES of the findings above
+  i0:
+    INSERT INTO "orders" ("id","status") VALUES (1,'pending')
 ```
 
 Each handler looks reasonable on its own (`Pay` confirms the payment and marks the order `paid`, `Ship` checks `status == "paid"`), but `Refund` marks the payment `refunded` without updating `orders.status`. Without writing a single test case, `plothole` executes the real Go code and finds the multi-step sequence `Pay(1) → Refund(1) → Ship(1)` that violates the invariant.
@@ -168,6 +172,7 @@ version: 1
 module: .
 engine: auto # auto | sqlite | postgres (auto inspects sqlc.yaml)
 invariants: invariants.sql
+hooks: "" # directory of wiring hooks kept apart from the code, e.g. ../hooks or _hooks
 
 postgres:
   dsn_env: PLOTHOLE_PG_DSN # env var name only (plain-text DSNs are disallowed)
@@ -177,7 +182,7 @@ postgres:
 
 entries:
   include: "" # regexp over pkg.Type.Method
-  exclude: "" # regexp over pkg.Type.Method
+  exclude: "" # regexp over pkg.Type.Method, or internal/admin/pkg.Type.Method when two packages share that name
 
 seeds:
   # Optional real SQL seed files (single seed per file or `-- name:` blocks inside a file)
@@ -238,7 +243,7 @@ output:
 
 ### Invariants File Format
 
-Each invariant is a named SQL violation query that must return **0 rows** when the rule holds. The first column identifies the offending row.
+Each invariant is a named SQL violation query that must return **0 rows** when the rule holds. The first column identifies the offending row. Names are unique and cannot contain `|` or `,`.
 
 ```sql
 -- name: balance_matches_ledger
@@ -273,6 +278,8 @@ For every reached state with such a row, some call must make the row leave the q
 
 `inputs:` is optional. Plothole starts from the types, the schema and the texts the code compares a field with (including maps and lists of valid values), then reads each refusal to decide what to change next, and finally tries boundary values: a repeated id, blank text, more than the stored balance. `plothole args` shows the result. An entrypoint that rejects everything needs an entry in `inputs:`, a `PlotholeSeed` hook, or a dependency it was not given.
 
+When no call ever creates a row in a table the invariants read, although one inserts there (it needs a file, or a service that is not running), the search also starts from a second initial state with made-up rows in that table, shown as `filled: <table>`. The report says so, and the rules about that table stay `HOLDS (weak)`.
+
 ## Failing Statements
 
 `check` repeats working calls and makes one SQL statement fail at a time, comparing the whole database with what the call leaves normally:
@@ -291,11 +298,13 @@ Columns that differ between two identical runs (times, random codes) are ignored
 
 ## Reading the Verdicts
 
+Every finding, in text and in Markdown, has what is needed to repeat it: the starting state, the calls that lead there, the call with its arguments and `file:line`, the statements that ran, and the state before and after. A race also names the statement `A` was paused before; a failing statement, where the code runs it. `STARTING STATES` shows how each one cited is created: its SQL, the seed file or the `PlotholeSeed` hook. The JSON report has every statement (`initial_states`), the text at most 12 of each.
+
 - `VIOLATED (reachable)` comes with a call trace from an initial state that replays: a real bug, or a missing precondition.
 - `VIOLATED (only from legal pre-states ...)` starts from a synthetic state that satisfies every invariant but was not reached from an initial one. It may be unreachable in practice; read it as a lead.
 - `HOLDS (in scope)` means no run broke the invariant **and** every entrypoint that writes a table it reads completed at least once from a reachable state with a write (a call that succeeds without writing, like an empty batch, does not count), and the run did not stop at its time budget.
-- `HOLDS (weak)` means no run broke it, but the search did not get far enough to say much: some of those entrypoints never completed with a write, did so only from synthetic pre-states, could not be wired, an applicable `-- cover:` milestone was never reached, or the run hit `search.timeout`.
-- `NOT CHECKED` means the query of the invariant itself failed on some state (a cast, a division by zero, malformed JSON), so nothing can be said about it. The run exits `2`, or `1` when another finding already fails it: fix the query.
+- `HOLDS (weak)` means no run broke it, but the search did not get far enough to say much: some of those entrypoints never completed with a write, did so only from synthetic pre-states, could not be wired, an applicable `-- cover:` milestone was never reached, the run hit `search.timeout`, or the rule does break when a statement fails, a call is repeated or two calls race.
+- `NOT CHECKED` means the query of the invariant, or of the `-- leaves:` promise, itself failed on some state (a cast, a division by zero, malformed JSON), so nothing can be said about it. The run exits `2`, or `1` when another finding already fails it: fix the query.
 - Neither `HOLDS` is a proof: the search is bounded. When it stops at `search.reach_states` with states left, the reachability line says so (`budget exhausted with N reachable states unexpanded`); with balances, counters or timestamps that is the normal case, so it does not make a hold weak by itself. The report lists which, and `COVERAGE` shows each entrypoint's top failure (usually the precondition the search could not satisfy). Add `weak` to `policy.fail_on` to fail CI when coverage regresses.
 
 ## Real-World Schema & Wiring Support
@@ -313,6 +322,11 @@ Columns that differ between two identical runs (times, random codes) are ignored
   - `func PlotholeSeed(db *sql.DB) error` (or `(ctx, db)` / `(pool)` / `(ctx, pool)`) — seeds a real initial state in Go before reachability search (can be combined with `seeds.only_files: true`)
   - `func PlotholeContext(ctx context.Context, db *sql.DB) context.Context` (or `(ctx)` / `(ctx, pool)`) — populates context values before each entrypoint call
   - `func PlotholeRequest(r *http.Request, db *sql.DB) *http.Request` (or `(r)` / `(r, pool)`) — customizes `*http.Request` (e.g. `BasicAuth`, `Authorization`, cookies, `Origin`) before invoking `net/http` handlers
+- **Hooks Outside the Module (`hooks:`)**: to leave the module untouched, put those files in a directory that mirrors it and name it in `plothole.yaml`: `hooks/internal/store/wire.go` is compiled as if it were `internal/store/wire.go`, so it sees unexported fields and the helpers of other hook files.
+  - The directory goes outside the module, or under one Go ignores (`_hooks`, `.plothole`, `testdata`); anywhere else `./...` would compile it as a package.
+  - Files only add to packages the module already has: a path without a Go package, the name of an existing file, a `_test.go` file and `package main` are refused, and so is a file its build tags leave out.
+  - They can only import what the module's `go.mod` already provides.
+  - What they declare is wiring: never an entrypoint, never a rule in `plothole guards`.
 - **PostgreSQL (`pgx/v5`)**:
   - Set `PLOTHOLE_PG_DSN` (or the env var named by `postgres.dsn_env`) to a PostgreSQL instance where `plothole` can create and drop isolated `plothole_<runid>_*` databases.
   - Child harness processes receive a sanitized environment (all `PG*`, `DATABASE_URL`, and `dsn_env` stripped) and only connect to isolated per-worker databases cloned from a template DB.

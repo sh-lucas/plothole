@@ -55,57 +55,63 @@ func MarkdownFindings(w io.Writer, r *Report) error {
 		add(false, "NOT CHECKED", u.Invariant, "its query failed: "+oneLine(u.Err))
 	}
 	for _, v := range r.Violations {
-		var by []string
-		var best *ReportExample
-		for i := range v.By {
-			by = append(by, v.By[i].Entry)
-			for k := range v.By[i].Examples {
-				ex := &v.By[i].Examples[k]
-				if ex.Reachable == v.Reachable && (best == nil || len(ex.Trace) < len(best.Trace)) {
-					best = ex
-				}
+		var by, lines []string
+		steps := 0 // of the shortest way there
+		if v.Doc != "" {
+			lines = append(lines, v.Doc)
+		}
+		for _, b := range v.By {
+			by = append(by, b.Entry)
+			best := b.best()
+			if best == nil {
+				continue
+			}
+			if n := len(best.Trace) + 1; best.Reachable && (steps == 0 || n < steps) {
+				steps = n
+			}
+			lines = append(lines, b.heading())
+			for _, l := range best.lines(b.EntryPos) {
+				lines = append(lines, "  "+l)
 			}
 		}
 		finding, where := "VIOLATED (legal pre-state only)", strings.Join(by, ", ")
 		if v.Reachable {
 			finding = "VIOLATED (reachable)"
-			if best != nil {
-				where += fmt.Sprintf(" (%d steps)", len(best.Trace)+1)
+			if steps > 0 {
+				where += fmt.Sprintf(" (%d steps)", steps)
 			}
 		}
 		add(v.Ignored, finding, v.Invariant, where)
-		if best != nil {
-			reach := markdownPath(best.Seed, best.Trace)
-			if !best.Reachable {
-				reach = "none found (legal pre-state " + best.Seed + ")"
-			}
-			explain(v.Invariant, "reach: "+reach, "pre:   "+best.Pre,
-				"call:  "+callString(best.Call, best.Args, best.Ctx), "post:  "+best.Post+"   (* = changed)", "rows:  "+strings.Join(best.Rows, ", "))
+		if len(lines) > 0 {
+			explain(v.Invariant, lines...)
 		}
 	}
 	for _, x := range r.Races {
 		add(x.Ignored, "RACE", x.Invariant, x.EntryA+" ‖ "+x.EntryB)
-		explain(x.Invariant+" (race)", "reach: "+markdownPath(x.Seed, x.Trace), "A:     "+callString(x.EntryA, x.ArgsA, x.CtxA),
-			"B:     "+callString(x.EntryB, x.ArgsB, x.CtxB), "ran:   "+strings.Join(x.Ran, " → ")+"   (‖ = B runs here)")
+		explain(x.Invariant+" (race)", x.lines()...)
 	}
 	for _, f := range r.Faults {
-		kind := map[string]string{"invariant": "VIOLATED (when a statement fails)", "partial": "HALF WRITTEN", "saved": "WRITTEN TWICE", "other": "CHANGED ANYWAY", "swallowed": "SWALLOWED"}[f.Kind]
-		add(false, kind, strings.Join(f.Violations, ", "), f.Entry+" when "+f.Statement+" fails")
-		if f.Kind == "invariant" {
-			explain(strings.Join(f.Violations, ", ")+" (when a statement fails)", "reach: "+markdownPath(f.Seed, f.Trace),
-				"call:  "+callString(f.Entry, f.Args, f.Ctx), "ran:   "+strings.Join(f.Ran, " → "), fmt.Sprintf("fails: statement %d, %s", f.At, f.Statement), "post:  "+f.Post)
-		}
+		tag, what := f.verdict()
+		add(false, tag, strings.Join(f.Violations, ", "), f.Entry+" when "+f.Statement+" fails")
+		explain(tag+": "+what, f.lines()...)
 	}
 	for _, x := range r.Idempotency {
 		add(false, "NON-IDEMPOTENT", strings.Join(x.Violations, ", "), x.Entry)
-		explain(x.Entry+" (repeated)", "reach: "+markdownPath(x.Seed, x.Trace), "call:  "+callString(x.Entry, x.Args, x.Ctx), "pre:   "+x.Pre, "post:  "+x.Post)
+		explain("NON-IDEMPOTENT: "+x.heading(), x.lines()...)
 	}
 	for _, l := range r.Leaves {
-		kind := map[string]string{"leaves": "LEAVES", "stuck": "STUCK", "never": "NEVER LEAVES", "unseen": "LEAVES (unseen)", "cut": "LEAVES (unfinished)"}[l.Kind]
-		add(false, kind, l.Name, fmt.Sprintf("%d states tried", l.States))
-		if len(l.Rows) > 0 {
-			explain(l.Name, "reach: "+markdownPath(l.Seed, l.Trace), "row:   "+strings.Join(l.Rows, ", "), "state: "+l.State)
+		tag, what := l.verdict()
+		add(false, tag, l.Name, what)
+		if lines := l.lines(); len(lines) > 0 {
+			explain(l.Name, lines...)
 		}
+	}
+	if len(r.InitialStates) > 0 {
+		var lines []string
+		for _, st := range r.InitialStates {
+			lines = append(lines, st.lines()...)
+		}
+		explain("starting states of the findings", lines...)
 	}
 	for _, c := range r.Covers {
 		if c.Err != "" {
@@ -156,8 +162,16 @@ func MarkdownFindings(w io.Writer, r *Report) error {
 	return err
 }
 
-func markdownPath(seed string, trace []string) string {
-	return strings.Join(append([]string{"initial state " + seed}, trace...), " → ")
+// best is the shortest example, a reachable one if there is any.
+func (by ReportViolationBy) best() *ReportExample {
+	var best *ReportExample
+	for i := range by.Examples {
+		ex := &by.Examples[i]
+		if best == nil || ex.Reachable && !best.Reachable || ex.Reachable == best.Reachable && len(ex.Trace) < len(best.Trace) {
+			best = ex
+		}
+	}
+	return best
 }
 
 // markdownCell keeps text from the target from ending the cell or being read as markup.

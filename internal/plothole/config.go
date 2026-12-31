@@ -27,6 +27,7 @@ type Config struct {
 	Engine     string             `yaml:"engine"`
 	Postgres   PostgresCfg        `yaml:"postgres"`
 	Invariants string             `yaml:"invariants"`
+	Hooks      string             `yaml:"hooks"`
 	Entries    EntriesCfg         `yaml:"entries"`
 	Seeds      SeedsCfg           `yaml:"seeds"`
 	Inputs     map[string][][]any `yaml:"inputs"`
@@ -191,6 +192,12 @@ func (c *Config) applyDefaultsAndValidate() error {
 	c.Module = resolveRel(c.Dir, c.Module)
 	if c.Invariants != "" {
 		c.Invariants = resolveRel(c.Dir, c.Invariants)
+	}
+	if c.Hooks != "" {
+		c.Hooks = resolveRel(c.Dir, c.Hooks)
+		if err := checkHooksDir(c.Hooks, c.Module); err != nil {
+			return fmt.Errorf("hooks: %w", err)
+		}
 	}
 	if c.Output.ArtifactsDir != "" {
 		c.Output.ArtifactsDir = resolveRel(c.Dir, c.Output.ArtifactsDir)

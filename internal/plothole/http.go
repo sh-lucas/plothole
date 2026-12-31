@@ -372,12 +372,12 @@ func (a *Analysis) findHTTPEntries() {
 		pattern    string
 		pathParams []string
 	}
-	byKey := map[string]routeInfo{}
-	keyOf := func(t httpTarget) string {
-		if t.recv != nil {
-			return t.pkg.Name() + "." + t.recv.Obj().Name() + "." + t.obj.Name()
+	// several routes may lead to one handler: the first is kept
+	var routes []routeInfo
+	add := func(ri routeInfo) {
+		if !slices.ContainsFunc(routes, func(o routeInfo) bool { return o.tgt.fn == ri.tgt.fn && o.tgt.recv == ri.tgt.recv }) {
+			routes = append(routes, ri)
 		}
-		return t.pkg.Name() + "." + t.obj.Name()
 	}
 
 	// 1. Scan ServeMux.HandleFunc / ServeMux.Handle / http.HandleFunc / http.Handle calls
@@ -423,10 +423,7 @@ func (a *Analysis) findHTTPEntries() {
 					continue
 				}
 				method, pattern, pathParams := parseServeMuxPattern(constant.StringVal(pk.Value))
-				k := keyOf(tgt)
-				if _, exists := byKey[k]; !exists {
-					byKey[k] = routeInfo{tgt: tgt, method: method, pattern: pattern, pathParams: pathParams}
-				}
+				add(routeInfo{tgt: tgt, method: method, pattern: pattern, pathParams: pathParams})
 			}
 		}
 	}
@@ -459,47 +456,26 @@ func (a *Analysis) findHTTPEntries() {
 				if fn == nil || fn.Blocks == nil {
 					continue
 				}
-				tgt := httpTarget{fn: fn, recv: named, obj: m, pkg: sp.Pkg}
-				k := keyOf(tgt)
-				if _, exists := byKey[k]; !exists {
-					byKey[k] = routeInfo{tgt: tgt, method: "POST", pattern: "/"}
-				}
+				add(routeInfo{tgt: httpTarget{fn: fn, recv: named, obj: m, pkg: sp.Pkg}, method: "POST", pattern: "/"})
 			}
 		}
 	}
 
-	if len(byKey) == 0 {
+	if len(routes) == 0 {
 		return
 	}
 	jsonHelpers := a.findJSONDecodeHelpers()
-	existing := map[string]bool{}
-	for _, e := range a.Entries {
-		existing[e.Key] = true
-	}
-	keys := make([]string, 0, len(byKey))
-	for k := range byKey {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		if existing[k] {
+	for _, ri := range routes {
+		if a.inHook(ri.tgt.obj.Pos()) || a.inHook(ri.tgt.recv.Obj().Pos()) {
 			continue
 		}
-		ri := byKey[k]
-		e := &Entry{
-			Key:    k,
-			Fn:     ri.tgt.fn,
-			Recv:   ri.tgt.recv,
-			Method: ri.tgt.obj,
-			Pkg:    ri.tgt.pkg,
-		}
+		e := &Entry{Fn: ri.tgt.fn, Recv: ri.tgt.recv, Method: ri.tgt.obj, Pkg: ri.tgt.pkg}
 		a.reach(e)
 		if len(e.Writes) == 0 {
 			continue
 		}
 		e.HTTP = a.inspectHTTPMeta(e, ri.method, ri.pattern, ri.pathParams, jsonHelpers)
 		a.Entries = append(a.Entries, e)
-		existing[k] = true
 	}
 }
 

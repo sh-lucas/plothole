@@ -54,7 +54,8 @@ func ParseInvariants(path string) ([]*Invariant, error) {
 
 // ParseSpec reads the `-- name: X` (invariants), `-- cover: Y` (states the search must reach) and
 // `-- leaves: Z` (rows that must not get stuck) blocks of path. Comment lines right after a header
-// are its doc, except `-- for: invariant, ...` in a cover and `-- by: entrypoint, ...` in a leaves.
+// are its doc, except `-- for: invariant, ...` in a cover and `-- by: entrypoint, ...` in a leaves,
+// which may also come after a blank line.
 func ParseSpec(path string) (*Spec, error) {
 	src, err := os.ReadFile(path)
 	if err != nil {
@@ -64,6 +65,7 @@ func ParseSpec(path string) (*Spec, error) {
 		kind, name, doc string
 		list            []string // for, by
 		body            []string
+		gap             bool // a blank line followed the header: later comments are not its doc
 	}
 	var blocks []*block
 	var cur *block
@@ -80,11 +82,19 @@ func ParseSpec(path string) (*Spec, error) {
 			if len(fields) == 0 {
 				return nil, fmt.Errorf("%s: empty -- %s: header", path, header)
 			}
+			// -only and the directives separate names with commas; "|" is reserved for reports
+			if strings.ContainsAny(fields[0], "|,") {
+				return nil, fmt.Errorf("%s: -- %s: %q: a name cannot have \"|\" or \",\"", path, header, fields[0])
+			}
 			cur = &block{kind: header, name: fields[0]}
 			blocks = append(blocks, cur)
 			continue
 		}
 		if cur == nil {
+			continue
+		}
+		if t == "" && len(cur.body) == 0 {
+			cur.gap = true
 			continue
 		}
 		if strings.HasPrefix(t, "--") && len(cur.body) == 0 {
@@ -101,6 +111,9 @@ func ParseSpec(path string) (*Spec, error) {
 				}
 				continue
 			}
+			if cur.gap {
+				continue
+			}
 			cur.doc = strings.TrimSpace(cur.doc + " " + strings.TrimSpace(strings.TrimPrefix(t, "--")))
 			continue
 		}
@@ -112,6 +125,9 @@ func ParseSpec(path string) (*Spec, error) {
 		sql := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.Join(b.body, "\n")), ";"))
 		if b.kind == "name" {
 			if sql != "" {
+				if kindOf[b.name] == "invariant" {
+					return nil, fmt.Errorf("%s: duplicate -- name: %q", path, b.name)
+				}
 				spec.Invariants = append(spec.Invariants, &Invariant{Name: b.name, Doc: b.doc, SQL: sql, Refs: Refs(sql)})
 				kindOf[b.name] = "invariant"
 			}

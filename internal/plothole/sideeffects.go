@@ -64,8 +64,10 @@ func addSideWrites(s *Schema, entries []*Entry) {
 	for _, e := range entries {
 		e.side = map[string]bool{}
 		for _, q := range e.Writes {
-			for t := range s.sideWrites(q.DML.Kind, q.DML.Table) {
-				e.side[t] = true
+			for _, d := range q.DML {
+				for t := range s.sideWrites(d.Kind, d.Table) {
+					e.side[t] = true
+				}
 			}
 		}
 	}

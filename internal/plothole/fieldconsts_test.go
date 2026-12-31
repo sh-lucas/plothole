@@ -172,7 +172,7 @@ func TestOnlyInserts(t *testing.T) {
 	p := &Project{Queries: map[string]*Query{}}
 	for i, d := range []*DML{{Kind: "INSERT", Table: "log"}, {Kind: "INSERT", Table: "job"},
 		{Kind: "UPDATE", Table: "job"}, {Kind: "INSERT", Table: "stock", Upsert: true}} {
-		p.Queries[string(rune('a'+i))] = &Query{DML: d}
+		p.Queries[string(rune('a'+i))] = &Query{DML: []*DML{d}}
 	}
 	for table, want := range map[string]bool{"log": true, "job": false, "stock": false, "nobody": false} {
 		if p.onlyInserts(table) != want {
